@@ -451,7 +451,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
             (done, total) => progress?.('annotations', done, total), privacy);
         const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot, privacy });
         progress?.('markup', 1, 1);
-        return format => format === 'html' ? [title + '.zip', zipFiles([[title + '.html', html]])]
+        return format => format === 'html' ? [title + '.zip', zipFiles([[title + '.html', html]], new Date())]
             : [title + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || publicKey, radius: radius || 1, html })];
     }
     function branchFlatText(key) {

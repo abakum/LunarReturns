@@ -16,7 +16,9 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
 });
 
 // EPUB requires a ZIP container with mimetype first and stored without extra fields.
-function zipFiles(files) {
+function zipFiles(files, modified) {
+    const date = modified ? ((modified.getFullYear() - 1980) << 9) | ((modified.getMonth() + 1) << 5) | modified.getDate() : 33;
+    const time = modified ? (modified.getHours() << 11) | (modified.getMinutes() << 5) | (modified.getSeconds() >> 1) : 0;
     const entries = files.map(([path, text]) => {
         const name = encoder.encode(path), data = encoder.encode(text);
         let crc = 0xffffffff;
@@ -33,11 +35,11 @@ function zipFiles(files) {
     for (const { name, data, size, method, crc } of entries) {
         const version = method ? 20 : 10;
         const flags = name.some(byte => byte > 127) ? 0x0800 : 0;
-        u32(local, 0x04034b50); u16(local + 4, version); u16(local + 8, method); u16(local + 12, 33); u32(local + 14, crc);
+        u32(local, 0x04034b50); u16(local + 4, version); u16(local + 8, method); u32(local + 10, (date << 16) | time); u32(local + 14, crc);
         u16(local + 6, flags);
         u32(local + 18, data.length); u32(local + 22, size); u16(local + 26, name.length);
         bytes.set(name, local + 30); bytes.set(data, local + 30 + name.length);
-        u32(central, 0x02014b50); u16(central + 4, version); u16(central + 6, version); u16(central + 10, method); u16(central + 14, 33);
+        u32(central, 0x02014b50); u16(central + 4, version); u16(central + 6, version); u16(central + 10, method); u32(central + 12, (date << 16) | time);
         u16(central + 8, flags);
         u32(central + 16, crc); u32(central + 20, data.length); u32(central + 24, size);
         u16(central + 28, name.length); u32(central + 42, local); bytes.set(name, central + 46);

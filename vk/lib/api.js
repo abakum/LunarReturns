@@ -4,7 +4,7 @@ const VK_API = "https://api.vk.com/method/";
 const VK_VERSION = "5.199";
 
 function createVkApi(token, logRaw) {
-    return async function vkApi(method, params) {
+    return async function vkApi(method, params, signal) {
         // undefined-параметры не передаём вовсе: URLSearchParams превратил бы их
         // в строки «undefined» (ВК показывает их как текст сообщения); вложенные
         // объекты (клавиатуры) — строкуем
@@ -17,11 +17,12 @@ function createVkApi(token, logRaw) {
         if (logRaw) console.log(">> " + method, qs.toString().replace(/access_token=[^&]+/, "access_token=…"));
         // POST с form-body — как в vksdk/pinguin: клавиатуры в query string
         // (GET) ВК портит («unknown fields» на каждой кнопке)
+        const timeout = AbortSignal.timeout(30000);
         const res = await fetch(VK_API + method, {
             method: "POST",
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
             body: qs,
-            signal: AbortSignal.timeout(30000)
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout
         });
         if (!res.ok) throw new Error(method + " HTTP " + res.status);
         const body = await res.json();

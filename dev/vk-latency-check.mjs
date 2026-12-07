@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const A = 2000000001, B = 2000000002;
 const dualOnly = process.argv.includes('--dual');
+const uploadOnly = process.argv.includes('--upload-only');
     const preload = 'data:text/javascript,' + encodeURIComponent(`
     const http = globalThis.fetch;
     const origin = process.env.LR_BENCH_ORIGIN;
@@ -71,6 +72,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
     const tmp = await mkdtemp(join(tmpdir(), 'lr-vk-latency-'));
     const log = [], changed = new EventEmitter(), messages = new Map();
     let origin, child, exited, ts = 1, cmid = 100, heldSend, heldUpload, docId = 0;
+    const uploadReplies = [];
     const add = (kind, fields = {}) => {
         const entry = { kind, ...fields, index: log.length };
         log.push(entry);
@@ -96,7 +98,13 @@ async function bench(name, run, logging = true, large = false, dual = false) {
             const bytes = Buffer.concat(chunks);
             const filename = bytes.subarray(0, bytes.indexOf('\r\n\r\n')).toString().match(/filename="([^"]+)"/)?.[1];
             const file = String(++docId);
-            add('upload', { bytes: bytes.length, filename, peer: Number(url.searchParams.get('peer')), file });
+            res.on('close', () => { if (!res.writableEnded) add('upload_aborted', { file }); });
+            add('upload', { bytes: bytes.length, filename, peer: Number(url.searchParams.get('peer')), file, at: Date.now() });
+            if (uploadReplies.length) {
+                const reply = uploadReplies.shift();
+                if (typeof reply === 'number') { res.statusCode = reply; return res.end('Gateway Timeout'); }
+                return json({ error: reply });
+            }
             const send = () => json({ file });
             if (heldUpload === true) heldUpload = send;
             else send();
@@ -151,8 +159,8 @@ async function bench(name, run, logging = true, large = false, dual = false) {
             return json({ error: { error_code: 100, error_msg: 'Unexpected method: ' + method } });
         }
     });
-    const wait = async (kind, test = () => true) => {
-        const signal = AbortSignal.timeout(dual ? 240000 : large ? 90000 : 10000);
+    const wait = async (kind, test = () => true, timeout = dual ? 240000 : large ? 90000 : 10000) => {
+        const signal = AbortSignal.timeout(timeout);
         for (;;) {
             const hit = log.find(e => e.kind === kind && test(e));
             if (hit) return hit;
@@ -200,6 +208,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         await run({ wait, takePoll, deliver, push, timing, handler, child, log,
             holdSend: () => { heldSend = true; }, releaseSend: () => heldSend(),
             holdUpload: () => { heldUpload = true; }, releaseUpload: () => heldUpload(),
+            failUploads: (...replies) => uploadReplies.push(...replies),
         });
         assert.equal(log.find(e => e.kind === 'unexpected' || e.kind === 'exit' || e.kind === 'child_error'), undefined);
         console.log('OK', name);
@@ -218,7 +227,62 @@ async function bench(name, run, logging = true, large = false, dual = false) {
     }
 }
 
-if (!dualOnly) {
+if (!dualOnly) await bench('document upload retries and cancellation through /html', async s => {
+    const ged = '0 HEAD\n0 @I1@ INDI\n1 NAME Bench Hero\n1 BIRT\n2 DATE 1 JAN 1950\n'
+        + '0 @I2@ INDI\n1 NAME Other Person\n1 BIRT\n2 DATE 1 JAN 1970\n'
+        + '0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n0 TRLR';
+    await s.push(message(A, 1, ged));
+    await s.handler('handler_done', A, 1);
+    s.failUploads(504, 'no_file', 'no_file_no_tmp_dir');
+    await s.push(message(A, 2, '/html'));
+    const attempts = [];
+    let previousDots;
+    for (let i = 0; i < 4; i++) {
+        const previous = attempts.at(-1);
+        const upload = await s.wait('upload', e => !previous || e.index > previous.index, 25000);
+        if (previous) {
+            assert.ok(upload.at - previous.at >= 9900 && upload.at - previous.at < 15000);
+            const dots = s.log.filter(e => e.kind === 'text_edit' && e.index > previous.index && e.index < upload.index && /^⏳\.+$/.test(e.text));
+            assert.equal(dots.length, 1);
+            assert.ok(dots[0].keyboard.buttons.flat().some(b => b.action.label === '❌'));
+            if (previousDots) assert.equal(dots[0].text, previousDots + '.');
+            previousDots = dots[0].text;
+        }
+        attempts.push(upload);
+    }
+    await s.handler('handler_done', A, 2);
+    assert.ok(s.log.some(e => e.kind === 'text_edit' && e.attachment === `doc-99_${attempts.at(-1).file}`));
+
+    for (const [id, inFlight] of [[3, false], [4, true]]) {
+        const since = s.log.length;
+        if (inFlight) s.holdUpload();
+        else s.failUploads('no_file');
+        await s.push(message(A, id, '/html'));
+        const indicator = await s.wait('send', e => e.index >= since && e.text === '⏳');
+        const upload = await s.wait('upload', e => e.index >= since);
+        if (!inFlight) await s.wait('output', e => e.index > upload.index && /ged upload attempt 1.*no_file/.test(e.line));
+        const button = indicator.keyboard.buttons.flat().find(b => b.action.label === '❌');
+        assert.ok(button);
+        const event_id = 'cancel-upload-' + id;
+        await s.push({ type: 'message_event', group_id: 99, object: {
+            peer_id: A, user_id: 123, conversation_message_id: indicator.cmid, event_id, payload: button.action.payload,
+        } });
+        assert.equal((await s.wait('toast', e => e.event_id === event_id)).text, 'работа отменена');
+        if (inFlight) await s.wait('upload_aborted', e => e.file === upload.file, 3000);
+        await s.wait('timing', e => e.stage === 'handler_done' && e.peer === A && e.cmid === id, 3000);
+        assert.ok(!s.log.some(e => e.index > upload.index && (e.kind === 'upload' || e.attachment === `doc-99_${upload.file}`)));
+    }
+
+    s.releaseUpload();
+    const since = s.log.length;
+    s.failUploads(400);
+    await s.push(message(A, 5, '/html'));
+    await s.wait('timing', e => e.stage === 'handler_done' && e.peer === A && e.cmid === 5, 3000);
+    assert.equal(s.log.filter(e => e.index >= since && e.kind === 'upload').length, 1);
+    assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.text === 'Не удалось выгрузить HTML.'));
+});
+
+if (!dualOnly && !uploadOnly) {
 await bench('independent chats, ordered within chat, shared send queue', async s => {
     s.holdSend();
     await s.push(message(A, 1, '/html1'));
@@ -386,7 +450,7 @@ await bench('large focus HTML export and two commands through Long Poll', async 
 }, true, true);
 }
 
-for (const cancel of [null, A, B, 'command', 'bell']) await bench(cancel ? `cancel ${cancel === A ? 'running' : cancel === B ? 'queued' : cancel} VK work` : 'two simultaneous fifth-radius VK HTML exports', async s => {
+if (!uploadOnly) for (const cancel of [null, A, B, 'command', 'bell']) await bench(cancel ? `cancel ${cancel === A ? 'running' : cancel === B ? 'queued' : cancel} VK work` : 'two simultaneous fifth-radius VK HTML exports', async s => {
     await s.push(message(A, 1, '/html1'), message(B, 1, '/html1'));
     await Promise.all([A, B].map(peer => s.handler('handler_done', peer, 1)));
     await s.push(message(A, 2, 'Bench Hero 1850-01-01'), message(B, 2, 'Second Hero 1850-01-01'));

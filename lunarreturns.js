@@ -1171,7 +1171,7 @@ async function sendExportFile(peerId, head, msgId, convMsgId, op, input, toFile,
             const { title, file } = await runExportStep(peerId, op, { ...input, head, publicExport: true }, undefined, signal, progress);
             signal?.throwIfAborted();
             text = title;
-            attachment = await vkUploadDoc(peerId, ...toFile(file, title));
+            attachment = await vkUploadDoc(peerId, ...toFile(file, title), signal, () => progress?.(true));
         } catch (e) {
             signal?.throwIfAborted();
             console.error(op + ':', e.message);
@@ -1185,51 +1185,42 @@ async function sendExportFile(peerId, head, msgId, convMsgId, op, input, toFile,
 }
 
 // Повтор загрузки использует новый upload_url; docs.save повторяется при сетевом сбое.
-async function vkUploadDoc(peerId, title, content) {
-    let j = null, lastErr = null;
+async function vkUploadDoc(peerId, title, content, signal, onRetry) {
+    const { setTimeout: delay } = require('node:timers/promises');
     // таймаут по размеру: 10 с + ~1 с на КБ, кап 60 с (7 КБ → 17 с; upload
     // ~7 КБ наблюдался за 5 с, так что запас ~3×; большой PDF получает больше)
     const timeoutMs = Math.min(60000, 10000 + Math.ceil(content.length / 1024) * 1000);
-    for (let attempt = 1; attempt <= 3 && !j; attempt++) {
-        if (attempt > 1) await sleep(1500 * (attempt - 1));
-        try {
-            const up = await vkApi("docs.getMessagesUploadServer",
-                groupId ? { peer_id: peerId, group_id: groupId, type: "doc" } : { peer_id: peerId, type: "doc" });
-            const fd = new FormData();
-            fd.append("file", new Blob([content]), title);
-            const res = await fetch(up.upload_url, { method: "POST", body: fd, signal: AbortSignal.timeout(timeoutMs) });
-            const text = await res.text();
-            try {
-                j = JSON.parse(text);
-                // ответ с error («not saved» и т.п.) — тоже повод ретраить,
-                // а не сразу бросать
-                if (j.error) {
-                    lastErr = new Error("docs upload: " + JSON.stringify(j).slice(0, 120));
-                    j = null;
-                    console.error("ged upload attempt", attempt, title + ":", lastErr.message);
-                }
-            } catch {
-                lastErr = new Error("docs upload: HTTP " + res.status + " " + text.slice(0, 120).replace(/\s+/g, " "));
-                console.error("ged upload attempt", attempt, title + ":", lastErr.message);
+    const retry = async (stage, run) => {
+        for (let attempt = 1; ; attempt++) {
+            signal?.throwIfAborted();
+            try { return await run(); }
+            catch (e) {
+                signal?.throwIfAborted();
+                const transient = e.retryable || ["TimeoutError", "AbortError", "SyntaxError"].includes(e.name)
+                    || /^(fetch failed|terminated)$/i.test(e.message)
+                    || /^docs\.\w+ (?:HTTP (?:408|429|5\d\d)\b|(?:1|6|9|10|29):)/.test(e.message);
+                console.error("ged " + stage + " attempt", attempt, title + ":", e.message);
+                if (!transient || (!signal && attempt >= 3)) throw e;
+                onRetry?.();
+                await delay(10000, undefined, { signal });
             }
-        } catch (e) {
-            lastErr = e; // сеть/таймаут — повторить
-            console.error("ged upload attempt", attempt, title + ":", e.message);
         }
-    }
-    if (!j) throw lastErr || new Error("docs upload: пустой ответ");
-    if (!j.file) throw new Error("docs upload: " + JSON.stringify(j).slice(0, 200));
-    let saved;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-            saved = await vkApi("docs.save", { file: j.file, title });
-            break;
-        } catch (e) {
-            if (attempt === 3 || !(/fetch failed/i.test(e.message) || ["TimeoutError", "AbortError"].includes(e.name))) throw e;
-            console.error("ged save attempt", attempt, title + ":", e.message, "— повторяю");
-            await sleep(1500 * attempt);
-        }
-    }
+    };
+    const file = await retry('upload', async () => {
+        const up = await vkApi("docs.getMessagesUploadServer", { peer_id: peerId, group_id: groupId || undefined, type: "doc" }, signal);
+        const fd = new FormData();
+        fd.append("file", new Blob([content]), title);
+        const timeout = AbortSignal.timeout(timeoutMs);
+        const res = await fetch(up.upload_url, { method: "POST", body: fd, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+        const text = await res.text();
+        if (!res.ok) throw Object.assign(new Error("docs upload: HTTP " + res.status + " " + text.slice(0, 120).replace(/\s+/g, " ")),
+            { retryable: res.status === 408 || res.status === 429 || res.status >= 500 });
+        const result = JSON.parse(text);
+        if (result?.file && !result.error) return result.file;
+        throw Object.assign(new Error("docs upload: " + text.slice(0, 120)),
+            { retryable: ['no_file', 'no_file_no_tmp_dir', 'not saved'].includes(result?.error) || !result?.error });
+    });
+    const saved = await retry('save', () => vkApi("docs.save", { file, title }, signal));
     const d = saved.doc || (saved[0] || {}).doc;
     if (!d) throw new Error("docs.save: нет документа");
     return "doc" + d.owner_id + "_" + d.id;
@@ -1329,10 +1320,10 @@ async function withWorkerIndicator(peerId, run, indicator) {
     };
     try {
         messageId = await messagesSend(peerId, '⏳', indicator?.msgId, indicator?.convMsgId, keyboard);
-        const result = await run(control.signal, () => {
-            if (control.signal.aborted || dots >= 8 || performance.now() - last < 2000) return;
+        const result = await run(control.signal, retry => {
+            if (control.signal.aborted || (retry !== true && (dots >= 8 || performance.now() - last < 2000))) return;
             last = performance.now();
-            const message = '⏳' + '.'.repeat(++dots);
+            const message = '⏳' + '.'.repeat(Math.min(++dots, 3999));
             job.tail = job.tail.then(() => {
                 if (!control.signal.aborted) return vkApi('messages.edit', { peer_id: peerId, message_id: messageId, message, keyboard });
             }).catch(e => console.error('worker progress:', e.message));
@@ -1413,10 +1404,11 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
     };
     let showProgress = () => editProgress(head + '\n⏳' + '.'.repeat(dots));
     const onProgress = progress => {
-        if (LOG_VK_TIMINGS) vkTiming('export_progress', { peer: peerId, cmid: o.conversation_message_id,
+        const retry = progress === true;
+        if (LOG_VK_TIMINGS && !retry) vkTiming('export_progress', { peer: peerId, cmid: o.conversation_message_id,
             event_id: o.event_id || o.id, ...progress });
         const now = performance.now();
-        if (!isCurrent() || dots >= 8 || now - lastDot < 2000) return;
+        if (!isCurrent() || (!retry && (dots >= 8 || now - lastDot < 2000))) return;
         lastDot = now;
         dots++;
         void showProgress();
@@ -1450,9 +1442,14 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         }
         if (dateless && !pack.trim()) throw new Error('Пустая роспись радиуса');
         if (LOG_VK_TIMINGS && heroKey) vkTiming('focus_prepare', { ...trace, status: 'ok', ms: elapsedMs(started) });
-        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless,
+        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, onRetry: () => onProgress(true),
             progress: (text, attachments) => {
-                showProgress = () => editProgress(text + '.'.repeat(dots), attachments());
+                showProgress = () => {
+                    const suffix = '.'.repeat(Math.min(dots, 3997));
+                    const preview = text.length + suffix.length <= 4000 ? text
+                        : text.slice(0, 4000 - suffix.length - 3).trimEnd() + '…\n⏳';
+                    return editProgress(preview + suffix, attachments());
+                };
                 return showProgress();
             } });
     } catch (e) {
@@ -1501,7 +1498,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
             if (!file || !isCurrent()) return;
             tier = 'upload';
             if (timing) started = performance.now();
-            const attachment = await vkUploadDoc(peerId, ...file);
+            const attachment = await vkUploadDoc(peerId, ...file, offload?.control.signal, offload?.onRetry);
             if (!isCurrent()) return;
             atts.push(attachment);
             if (timing) vkTiming('export_stage', { ...timing, format: label, phase: tier, status: 'ok', ms: elapsedMs(started) });

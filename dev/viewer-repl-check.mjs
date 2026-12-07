@@ -109,7 +109,7 @@ globalThis.fetch = async (url, options) => {
     const file = options?.body?.get?.('file');
     if (file && fail && file.name.endsWith('.' + fail)) {
         fs.appendFileSync(process.env.LR_VK_TRACE, JSON.stringify({ method: 'injected', filename: file.name }) + '\\n');
-        return new Response(JSON.stringify({ error: 'injected ' + fail + ' delivery' }));
+        return Response.json({ error: 'injected ' + fail + ' delivery' }, { status: 400 });
     }
     return originalFetch(url, options);
 };
@@ -121,6 +121,7 @@ function run(platform, name, commands, failure = '', {
     const prefix = path.join(tmp, platform + '-' + name);
     const db = path.join(tmp, platform + '-' + database);
     const trace = prefix + '.jsonl';
+    const startedAt = Date.now();
     const result = spawnSync(process.execPath, ['--require', preload,
         platform === 'tg' ? 'dev/repl.mjs' : 'dev/vk-repl.mjs', ...(fresh ? ['--fresh'] : []),
         ...(chat ? ['--chat', String(chat)] : []),
@@ -145,7 +146,7 @@ function run(platform, name, commands, failure = '', {
             const split = bytes.indexOf('\r\n\r\n');
             const end = bytes.lastIndexOf('\r\n--');
             const name = bytes.subarray(0, split).toString().match(/filename="([^"]+)"/)[1];
-            return { name, bytes: bytes.subarray(split + 4, end) };
+            return { name, bytes: bytes.subarray(split + 4, end), startedAt };
         });
     return { log, events, files };
 }
@@ -204,6 +205,11 @@ function readHtml(platform, file, title) {
         assert.equal(bytes.readUInt32LE(central), 0x02014b50);
         assert.equal(bytes.readUInt32LE(central + 42), 0);
         assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+        const dosTime = bytes.readUInt16LE(10), dosDate = bytes.readUInt16LE(12);
+        assert.equal(bytes.readUInt32LE(central + 12), bytes.readUInt32LE(10));
+        const modified = new Date(1980 + (dosDate >> 9), ((dosDate >> 5) & 15) - 1, dosDate & 31,
+            dosTime >> 11, (dosTime >> 5) & 63, (dosTime & 31) * 2);
+        assert.ok(modified >= file.startedAt - 2000 && modified <= Date.now(), `Unexpected HTML mtime: ${modified}`);
         const length = bytes.readUInt16LE(26);
         const name = Buffer.from(title + '.html');
         assert.deepEqual(bytes.subarray(30, 30 + length), name);
@@ -721,6 +727,16 @@ for (const platform of ['tg', 'vk']) {
     assert.match(radii.log, /Отправьте переключатель без ответа/);
     assert.ok(bellTexts.some(text => text.startsWith('/html#1 /fynny0\n') && text.includes('Ничего не найдено')), radii.log);
     assert.doesNotMatch(radii.log, /Ежедневные оповещения о годовщинах (?:включены|выключены)|🧬 (?:GEDCOM|EPUB|PDF|HTML):/);
+    if (platform === 'vk') {
+        const zip = radii.files.find(f => f.name.endsWith('.zip'));
+        assert.ok(zip, radii.log);
+        const dir = fs.mkdtempSync(path.join(tmp, 'unzip-'));
+        const archive = path.join(dir, 'html.zip');
+        fs.writeFileSync(archive, zip.bytes);
+        execFileSync('unzip', ['-q', archive, '-d', dir]);
+        const { mtimeMs } = fs.statSync(path.join(dir, zip.name.replace(/\.zip$/, '.html')));
+        assert.ok(mtimeMs >= zip.startedAt - 2000 && mtimeMs <= Date.now());
+    }
     for (const [format, ext] of Object.entries(formatsByExtension)) {
         const files = radii.files.filter(f => f.name.endsWith(ext));
         assert.equal(files.length, format === 'html' ? 7 : 6, radii.log);
