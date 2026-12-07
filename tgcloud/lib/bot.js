@@ -49,16 +49,16 @@ export async function patchSetting(chatId, key, value) {
 }
 
 // inline-клавиатура настроек (личка): 🗑 (удалить всё) + колокольчик (список) + религии (🔔/🔕) + ❌
-// раскладка как в VK relKeyboard: [🗑, 🔔, orth, islam] / [bud, cath, jud, ❌];
+// раскладка как в VK relKeyboard: действия, затем пять подписок в два ряда и ❌;
 // колокольчик всегда 🔔: ручной список не зависит от подписки на годовщины.
 export function relMarkup(chatId, s) {
     const btn = (text, data) => ({ text, callback_data: data });
     const rel = key => btn(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), "rel:" + key);
     return {
         inline_keyboard: [
-            [btn("🗑", "del"), btn("🔔", "bell"), btn("🧬", "tree"), btn("-+=", "flat"), rel("orth")],
-            [rel("islam"), rel("bud"), rel("cath"), rel("jud")],
-            [btn("❌", "close")]
+            [btn("🗑", "del"), btn("🔔", "bell"), btn("🧬", "tree"), btn("-+=", "flat")],
+            [rel("orth"), rel("islam"), rel("bud")],
+            [rel("cath"), rel("jud"), btn("❌", "close")]
         ]
     };
 }

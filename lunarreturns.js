@@ -1619,7 +1619,7 @@ function setChatSetting(peerId, key, value) {
     return normalizeSettings(row.config)[key];
 }
 
-// клавиатура: по 4 кнопки в ряд, последняя — ❌ (закрыть, красная);
+// клавиатура лички: действия, затем пять подписок в два ряда и ❌;
 // состояние — 🔔 (вкл) / 🔕 (выкл);
 // подпись колокольчика — подписка: 🔔 вкл (список по ММ-ДД) / 🔕 выкл (по ГГГГММДД)
 function relKeyboard(peerId) {
@@ -1632,8 +1632,9 @@ function relKeyboard(peerId) {
     return JSON.stringify({
         inline: true,
         buttons: [
-            [mk("🗑", { c: "del" }, "secondary"), mk("🔔", { c: "bell" }, "secondary"), mk("🧬", { c: "tree" }, "secondary"), mk("-+=", { c: "flat" }, "secondary"), mk("❌", { c: "close" }, "secondary")],
-            [btn("orth"), btn("islam"), btn("bud"), btn("cath"), btn("jud")]
+            [mk("🗑", { c: "del" }, "secondary"), mk("🔔", { c: "bell" }, "secondary"), mk("🧬", { c: "tree" }, "secondary"), mk("-+=", { c: "flat" }, "secondary")],
+            [btn("orth"), btn("islam"), btn("bud")],
+            [btn("cath"), btn("jud"), mk("❌", { c: "close" }, "secondary")]
         ]
     });
 }
