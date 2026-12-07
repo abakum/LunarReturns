@@ -255,7 +255,7 @@ export default async function (message, ctx) {
     const chatId = message.chat.id;
     const text = (message.text || "").trim();
 
-    // дроп .ged-документа → вопрос «Нет / Да / Да, с резервом» (до разбора
+    // дроп .ged-документа → вопрос «Нет / Да» (до разбора
     // команд/триггеров; сообщение может быть без текста, caption не разбираем)
     if (message.document && /\.ged$/i.test(message.document.file_name || "")) {
         await gedDrop(chatId, message.document, message.from?.id);
@@ -263,7 +263,7 @@ export default async function (message, ctx) {
     }
     // .ged.txt-документ (тексты бота) = родословная роспись -+=: в ответе на
     // триггер — сразу применяем (ветвь цитируемого срезана, роспись привита);
-    // просто дроп — те же 3 кнопки «Да/Нет/Да, с резервом», что у .ged
+    // просто дроп — то же подтверждение замены, что у .ged
     if (message.document && /\.ged\.txt$/i.test(message.document.file_name || "")) {
         await txtDrop(chatId, message.document, message.from?.id, message.reply_to_message);
         return;

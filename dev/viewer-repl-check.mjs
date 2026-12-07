@@ -248,6 +248,9 @@ function checkHiddenExports() {
         '0 @STUB@ INDI', '1 NAME Бездатный', '1 SEX F', '1 NOTE PRIVATESTUB',
         '0 @EST@ INDI', '1 NAME Оценка', '1 SEX M', '1 BIRT', '2 DATE EST 4 MAR 1736', '1 NOTE PUBLICEST',
         '0 @OLDEST@ INDI', '1 NAME Предок без даты', '1 SEX F', '1 NOTE PUBLICANCESTOR',
+        '0 @YEARANCHOR@ INDI', '1 NAME Опорный год', '1 BIRT', '2 DATE 1234',
+        '0 @ESTYEAR@ INDI', '1 NAME Оценочный год', '1 SEX F',
+        '0 @ESTMONTH@ INDI', '1 NAME Оценочный месяц',
         '0 @OLD@ INDI', '1 NAME Век', '1 BIRT', `2 DATE 7 NOV ${year - 100}`, '1 NOTE PUBLICCENTURY',
         '0 @YOUNG@ INDI', '1 NAME Безвек', '1 BIRT', `2 DATE ABT DEC ${year - 99}`, '1 NOTE PRIVATE99',
         '0 @YEAR@ INDI', '1 NAME Только год', '1 BIRT', '2 DATE 2001',
@@ -257,7 +260,9 @@ function checkHiddenExports() {
         '2 PLAC Wedding Town', '2 NOTE PRIVATEWEDDING', '1 NOTE PRIVATEFAMILY',
         '0 @F2@ FAM', '1 HUSB @LIVE@', '1 WIFE @DEAD@', '1 DIV', '2 DATE AFT 19 SEP 2020',
         '0 @F3@ FAM', '1 HUSB @EST@', '1 WIFE @OLDEST@', '1 MARR', '2 DATE 5 MAY 1756',
-        '1 NOTE PUBLICOLDFAMILY', '0 TRLR',
+        '1 NOTE PUBLICOLDFAMILY',
+        '0 @F4@ FAM', '1 HUSB @YEARANCHOR@', '1 WIFE @ESTYEAR@', '1 CHIL @ESTMONTH@', '1 MARR', '2 DATE MAY 1253',
+        '0 TRLR',
     ].join('\n'));
 
     const exact = /PRIVATE\w+|00:47|2000-01-01|1999-12-31|2003-04-08|2016-05-09|2018-08-18|2020-09-19|1 JAN 2000|8 APR 2003|9 MAY 2016|18 AUG 2018|19 SEP 2020|ABT DEC \d{4}/;
@@ -276,6 +281,7 @@ function checkHiddenExports() {
         for (const [id, expected] of [
             ['LIVE', ['2000-01-01', 2]], ['DEAD', ['1980-02-06', undefined]], ['EST', ['1736-03-04', 15]],
             ['STUB', ['1999-01-01', 17]], ['OLDEST', ['1736-03-04', 15]],
+            ['ESTYEAR', ['1234-01-01', 17]], ['ESTMONTH', ['1254-05-01', 16]],
             ['OLD', [`${year - 100}-11-07`, undefined]], ['YOUNG', [`${year - 99}-01-01`, 5]],
             ['YEAR', ['2001-01-01', 2]], ['YEARABT', ['2002-01-01', 5]],
             ['CAUSE', ['1990-02-07', undefined]],
@@ -314,6 +320,8 @@ function checkHiddenExports() {
             assert.equal(births.YOUNG, `${year - 99}-`);
             assert.equal(births.EST, '1736-03-04~');
             assert.equal(births.OLDEST, '1736-03-04~');
+            assert.equal(births.ESTYEAR, '1234~');
+            assert.equal(births.ESTMONTH, '1254-05~');
             assert.equal(births.STUB, '1999-', 'Import assigned a day-precision EST date to this spouse');
             assert.ok(annotations.DEAD.some(row => row.xref === 'LIVE' && /2000-$/.test(row.text)));
         }
@@ -399,6 +407,8 @@ function checkHiddenExports() {
         assert.match(flat, /Смерть: Y/);
         assert.match(flat, /2018= \(Wedding Town\)/);
         assert.match(flat, /Предок без даты(?: ~OLDEST)? 1736-03-04~[^\n]*PUBLICANCESTOR/);
+        assert.match(flat, /Оценочный год 1234~(?:\s|$)/);
+        assert.match(flat, /Оценочный месяц 1254-05~(?:\s|$)/);
         assert.doesNotMatch(flat, exact);
         assert.match(texts(dna), /2020-09-19>/, 'DNA chat preview still has original dates');
 

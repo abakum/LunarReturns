@@ -1534,7 +1534,7 @@ if (!VK.gedcomText(ND_CH).includes('1 FAMS'))
 {
     const ged = TGP.parseGedcom(VK.gedcomText(ND_CH));
     for (const xref of ['X1', 'X3', 'X5', 'X6'])
-        assert.equal(ged.indis.find(i => i.__xref === xref).birt.abt, 15, 'estimated child ' + xref);
+        assert.equal(ged.indis.find(i => i.__xref === xref).birt.abt, 17, 'estimated child ' + xref);
 }
 
 // ==================== 3бв. бездатные дети: сиблинг/свадьба/родитель ======
@@ -1633,25 +1633,25 @@ kidWant('Реб Н', '1900-01-01', 'техническая дата без як�
             const ged = TGP.parseGedcom(await api.gedcomText(id));
             assert.equal(rows.length, 15, platform + ': duplicate fallback children remain distinct');
             assert.ok(!rows.some(p => p.n === 'Replaced Person'), platform + ': diagnostics do not block replacement');
-            for (const [xref, name, date, death, deathAbt, deathPlace] of [
+            for (const [xref, name, date, death, deathAbt, deathPlace, abt = 15] of [
                 ['D', 'Death Limited', '2004-06-01', '2004-06-01', 0, 'Rest'],
                 ['V', 'Divorce Limited', '2004-06-01', null, 0],
                 ['C1', 'Fallback Child', '2000-01-01', '2000-01-01', 0, 'Rest'],
                 ['C2', 'Fallback Child ~C2', '2000-01-01', '2000-01-01', 3, 'Rest'],
                 ['I80', 'Before Anchor', '2001-06-01', null, 0],
-                ['I22', 'Middle Gap', '2004-06-01', null, 0],
-                ['I7', 'After Anchor', '2006-06-01', null, 0],
+                ['I22', 'Middle Gap', '2004-06-01', null, 0, undefined, 16],
+                ['I7', 'After Anchor', '2006-06-01', null, 0, undefined, 16],
                 ['G2', 'Short Gap Child', '2008-05-01', '2008-05-01', 0],
             ]) {
                 const row = rows.find(p => p.n === name);
                 assert.ok(row, platform + ': saved ' + name);
                 assert.deepEqual([row.d, row.abt, row.dd || null, row.dabt || 0],
-                    [date, 15, death, deathAbt], platform + ': saved constrained birth/death ' + xref);
+                    [date, abt, death, deathAbt], platform + ': saved constrained birth/death ' + xref);
                 const person = ged.indis.find(p => p.__xref === xref);
                 assert.ok(person, platform + ': exported xref ' + xref);
                 // GED exports clean names; xref restores the collision suffix on import.
                 assert.equal(person.name, name.replace(/ ~\S+$/, ''));
-                assert.deepEqual([person.birt.date, person.birt.abt], [date, 15], platform + ': exported EST ' + xref);
+                assert.deepEqual([person.birt.date, person.birt.abt], [date, abt], platform + ': exported EST ' + xref);
                 assert.deepEqual(person.deat && [person.deat.date, person.deat.abt || 0, person.deat.plac],
                     death ? [death, deathAbt, deathPlace] : null, platform + ': exported death ' + xref);
             }

@@ -615,45 +615,46 @@ function gedStats(g) {
 
 // Чистый каскад оценок: входные ДР неизменны, оценочные ДР и ошибки общие для ВК/ТГ.
 function gedFictiveDates(g, famRefs, resolved) {
-    const fullOf = new Map();
+    const dateOf = new Map();
     const people = new Map();
+    // Календарное значение нужно для сравнения; точность задаёт экспорт EST.
+    const eventDate = (event, date = event?.date) => date ? { date, precision: (event.abt ?? 0) % 3 } : null;
     for (const ind of g.indis) {
         if (!ind.name) continue;
         people.set(ind.__xref, ind);
-        if (ind.birt?.date) fullOf.set(ind.__xref, resolved.get(ind.__xref) || ind.birt.date);
-        else if (famRefs.has(ind.__xref)) fullOf.set(ind.__xref, null);
+        if (ind.birt?.date) dateOf.set(ind.__xref, eventDate(ind.birt, resolved.get(ind.__xref) || ind.birt.date));
+        else if (famRefs.has(ind.__xref)) dateOf.set(ind.__xref, null);
     }
-    const minDate = '0001-01-01', maxDate = '9999-12-31';
-    const earliest = dates => dates.filter(Boolean).sort()[0] || null;
-    const latest = dates => dates.filter(Boolean).sort().at(-1) || null;
-    const shift = (date, years) => {
+    const minDate = { date: '0001-01-01', precision: 0 }, maxDate = { date: '9999-12-31', precision: 0 };
+    const compare = (a, b) => a.date.localeCompare(b.date);
+    const earliest = dates => dates.filter(Boolean).sort(compare)[0] || null;
+    const latest = dates => dates.filter(Boolean).sort(compare).at(-1) || null;
+    const shift = ({ date, precision }, years) => {
         const year = Number(date.slice(0, 4)) + years;
-        if (year < 1) return '0000-12-31';
-        if (year > 9999) return '9999-12-32';
-        return datePlusYears(date, years);
+        return { date: year < 1 ? '0000-12-31' : year > 9999 ? '9999-12-32' : datePlusYears(date, years), precision };
     };
-    const day = (date, delta) => {
-        if (delta < 0 && date <= minDate) return '0000-12-31';
-        if (delta > 0 && date >= maxDate) return '9999-12-32';
-        return new Date(Date.parse(date) + delta * 86400000).toISOString().slice(0, 10);
+    const day = ({ date }, delta) => {
+        const shifted = delta < 0 && date <= minDate.date ? '0000-12-31'
+            : delta > 0 && date >= maxDate.date ? '9999-12-32'
+            : new Date(Date.parse(date) + delta * 86400000).toISOString().slice(0, 10);
+        return { date: shifted, precision: 0 };
     };
     const yearBefore = date => {
         const d = shift(date, -1);
-        return d >= minDate && shift(d, 1) > date ? day(d, -1) : d;
+        return d.date >= minDate.date && shift(d, 1).date > date.date ? day(d, -1) : d;
     };
     const byParent = new Map(), byChild = new Map(), childrenByFamily = new Map();
     const families = g.fams.map((f, i) => {
-        const children = [...new Set(f.chil)].filter(x => fullOf.has(x));
+        const children = [...new Set(f.chil)].filter(x => dateOf.has(x));
         // Переставляем только детей с входными ДР, не передвигая пропуски.
-        const dated = children.filter(x => fullOf.get(x))
-            .sort((a, b) => fullOf.get(a).localeCompare(fullOf.get(b)));
+        const dated = children.filter(x => dateOf.get(x)).sort((a, b) => compare(dateOf.get(a), dateOf.get(b)));
         let next = 0;
         const family = {
             xref: f.__xref || `#${i + 1}`,
             parents: [...new Set([f.husb, f.wife].filter(Boolean))],
-            children: children.map(x => fullOf.get(x) ? dated[next++] : x),
-            lower: f.marr?.date ? shift(f.marr.date, 1) : null,
-            upper: f.div?.date ? shift(f.div.date, 1) : null,
+            children: children.map(x => dateOf.get(x) ? dated[next++] : x),
+            lower: f.marr?.date ? shift(eventDate(f.marr), 1) : null,
+            upper: f.div?.date ? shift(eventDate(f.div), 1) : null,
         };
         childrenByFamily.set(f, family.children);
         for (const x of family.parents) {
@@ -667,21 +668,21 @@ function gedFictiveDates(g, famRefs, resolved) {
         return family;
     });
     const parentLimit = x => {
-        const first = earliest((byParent.get(x) || []).flatMap(f => f.children.map(c => c === x ? null : fullOf.get(c))));
+        const first = earliest((byParent.get(x) || []).flatMap(f => f.children.map(c => c === x ? null : dateOf.get(c))));
         return first ? shift(first, -20) : null;
     };
-    const clamp = (anchor, lower, upper) => lower > upper ? null
-        : anchor < lower ? lower : anchor > upper ? upper : anchor;
+    const clamp = (anchor, lower, upper) => lower.date > upper.date ? null
+        : anchor.date < lower.date ? lower : anchor.date > upper.date ? upper : anchor;
     const chooseChild = (x, anchor, fallback = false) => {
         const slots = byChild.get(x);
-        const death = people.get(x).deat?.date;
+        const death = eventDate(people.get(x).deat);
         const limit = parentLimit(x);
         const lower = latest([minDate, ...slots.map(({ family }) => family.lower)]);
         const upper = earliest([maxDate, death, limit, ...slots.map(({ family }) => family.upper)]);
         const older = [], younger = [];
         for (const { family, index } of slots) {
             family.children.forEach((c, i) => {
-                const date = fullOf.get(c);
+                const date = dateOf.get(c);
                 if (date && i !== index) (i < index ? older : younger).push(date);
             });
         }
@@ -689,14 +690,14 @@ function gedFictiveDates(g, famRefs, resolved) {
         const orderUpper = earliest([upper, ...younger.map(yearBefore)]);
         const ordered = clamp(anchor, orderLower, orderUpper);
         if (ordered || !fallback) return ordered;
-        if (lower <= upper) {
+        if (lower.date <= upper.date) {
             // Ближайший вариант вне годовых окон либо проекция якоря, либо граница окна.
             const gaps = [...older, ...younger].map(d => [yearBefore(d), shift(d, 1)]);
             const target = clamp(anchor, lower, upper);
-            const time = Date.parse(target);
+            const time = Date.parse(target.date);
             const candidates = [target, lower, upper, ...gaps.flat()]
-                .filter(d => d >= lower && d <= upper && gaps.every(([a, b]) => d <= a || d >= b));
-            candidates.sort((a, b) => Math.abs(Date.parse(a) - time) - Math.abs(Date.parse(b) - time) || a.localeCompare(b));
+                .filter(d => d.date >= lower.date && d.date <= upper.date && gaps.every(([a, b]) => d.date <= a.date || d.date >= b.date));
+            candidates.sort((a, b) => Math.abs(Date.parse(a.date) - time) - Math.abs(Date.parse(b.date) - time) || compare(a, b));
             return candidates[0] || clamp(anchor, latest([lower, ...older.map(d => day(d, 1))]),
                 earliest([upper, ...younger.map(d => day(d, -1))])) || target;
         }
@@ -707,17 +708,17 @@ function gedFictiveDates(g, famRefs, resolved) {
         if (f.lower) return f.lower;
         const half = latest(f.parents.flatMap(p => byParent.get(p)
             .filter(other => other !== f)
-            .flatMap(other => other.children.map(c => c === x ? null : fullOf.get(c)))));
+            .flatMap(other => other.children.map(c => c === x ? null : dateOf.get(c)))));
         if (half) return shift(half, 1);
-        const parent = latest(f.parents.map(p => p === x ? null : fullOf.get(p)));
-        return parent ? shift(parent, 20) : people.get(x).deat?.date;
+        const parent = latest(f.parents.map(p => p === x ? null : dateOf.get(p)));
+        return parent ? shift(parent, 20) : eventDate(people.get(x).deat);
     };
     const propose = (x, anchor) => {
         if (!anchor) return false;
         const date = byChild.has(x) ? chooseChild(x, anchor) : clamp(anchor, minDate,
             latest([minDate, earliest([maxDate, parentLimit(x)])]));
         if (!date) return false;
-        fullOf.set(x, date);
+        dateOf.set(x, date);
         return true;
     };
     const fillAnchored = () => {
@@ -728,21 +729,21 @@ function gedFictiveDates(g, famRefs, resolved) {
                 const kids = f.children;
                 let left = null;
                 for (let start = 0; start < kids.length;) {
-                    if (fullOf.get(kids[start])) { left = fullOf.get(kids[start++]); continue; }
+                    if (dateOf.get(kids[start])) { left = dateOf.get(kids[start++]); continue; }
                     let end = start + 1;
-                    while (end < kids.length && !fullOf.get(kids[end])) end++;
-                    let right = fullOf.get(kids[end]);
+                    while (end < kids.length && !dateOf.get(kids[end])) end++;
+                    let right = dateOf.get(kids[end]);
                     if (right) {
                         for (let i = end - 1; i >= start; i--) {
                             if (propose(kids[i], yearBefore(right))) {
-                                right = fullOf.get(kids[i]);
+                                right = dateOf.get(kids[i]);
                                 changed = true;
                             }
                         }
                     } else {
                         for (let i = start; i < end; i++) {
                             if (propose(kids[i], left ? shift(left, 1) : familyAnchor(f, kids[i]))) {
-                                left = fullOf.get(kids[i]);
+                                left = dateOf.get(kids[i]);
                                 changed = true;
                             }
                         }
@@ -750,65 +751,65 @@ function gedFictiveDates(g, famRefs, resolved) {
                     start = end;
                 }
             }
-            for (const [x, date] of fullOf) {
+            for (const [x, date] of dateOf) {
                 if (date) continue;
-                const spouse = (byParent.get(x) || []).map(f => fullOf.get(f.parents.find(p => p !== x))).find(Boolean);
+                const spouse = (byParent.get(x) || []).map(f => dateOf.get(f.parents.find(p => p !== x))).find(Boolean);
                 if (propose(x, spouse || parentLimit(x))) changed = true;
             }
         } while (changed);
     };
     fillAnchored();
     for (const [x, slots] of byChild) {
-        if (fullOf.get(x)) continue;
+        if (dateOf.get(x)) continue;
         const { family, index } = slots[0];
-        const right = family.children.slice(index + 1).map(c => fullOf.get(c)).find(Boolean);
-        const left = family.children.slice(0, index).map(c => fullOf.get(c)).findLast(Boolean);
+        const right = family.children.slice(index + 1).map(c => dateOf.get(c)).find(Boolean);
+        const left = family.children.slice(0, index).map(c => dateOf.get(c)).findLast(Boolean);
         const anchor = right ? yearBefore(right) : left ? shift(left, 1)
-            : familyAnchor(family, x) || '1900-01-01';
-        fullOf.set(x, chooseChild(x, anchor, true));
+            : familyAnchor(family, x) || { date: '1900-01-01', precision: 2 };
+        dateOf.set(x, chooseChild(x, anchor, true));
         fillAnchored();
     }
     // Новые ДР потомков могут ограничить родителя. Сдвигаем только назад и
     // ограничиваем проходы на случай циклических родословных во входном GEDCOM.
-    for (let sweep = 0; sweep < fullOf.size; sweep++) {
+    for (let sweep = 0; sweep < dateOf.size; sweep++) {
         let changed = false;
-        for (const [x, date] of fullOf) {
+        for (const [x, date] of dateOf) {
             if (!date || people.get(x).birt?.date) continue;
             const limit = parentLimit(x);
-            if (!limit || date <= limit) continue;
+            if (!limit || date.date <= limit.date) continue;
             const earlier = byChild.has(x) ? chooseChild(x, limit, true) : clamp(limit, minDate, maxDate);
-            if (earlier < date) { fullOf.set(x, earlier); changed = true; }
+            if (earlier.date < date.date) { dateOf.set(x, earlier); changed = true; }
         }
         if (!changed) break;
     }
     // Позиции CHIL подсказали якоря, но итоговый порядок задают сами даты.
     for (const { children } of families) {
-        children.sort((a, b) => fullOf.get(a).localeCompare(fullOf.get(b)));
+        children.sort((a, b) => compare(dateOf.get(a), dateOf.get(b)));
     }
     const birthOrderErrors = [];
     for (const [x, slots] of byChild) {
         const person = people.get(x);
         if (person.birt?.date) continue;
-        const date = fullOf.get(x), limit = parentLimit(x);
+        const birth = dateOf.get(x), limit = parentLimit(x), date = birth.date;
         for (const { family } of slots) {
             const reasons = new Set();
             for (const c of family.children) {
-                const sibling = fullOf.get(c);
+                const sibling = dateOf.get(c);
                 if (c === x || !sibling) continue;
-                const [older, younger] = sibling < date ? [sibling, date] : [date, sibling];
-                if (shift(older, 1) > younger) {
+                const [older, younger] = sibling.date < date ? [sibling, birth] : [birth, sibling];
+                if (shift(older, 1).date > younger.date) {
                     reasons.add('не выдержан годовой интервал между рождениями');
                     break;
                 }
             }
-            if (family.lower && date < family.lower) reasons.add('ДР раньше свадьбы + 1 год');
-            if (family.upper && date > family.upper) reasons.add('ДР позже развода + 1 год');
+            if (family.lower && date < family.lower.date) reasons.add('ДР раньше свадьбы + 1 год');
+            if (family.upper && date > family.upper.date) reasons.add('ДР позже развода + 1 год');
             if (person.deat?.date && date > person.deat.date) reasons.add('ДР позже смерти');
-            if (limit && date > limit) reasons.add('до рождения первенца меньше 20 лет');
+            if (limit && date > limit.date) reasons.add('до рождения первенца меньше 20 лет');
             if (reasons.size) birthOrderErrors.push({ xref: x, name: person.name, fam: family.xref, date, reasons: [...reasons] });
         }
     }
-    return { fullOf, birthOrderErrors, childrenByFamily };
+    return { dateOf, birthOrderErrors, childrenByFamily };
 }
 
 // ====================== РОДОСЛОВНАЯ РОСПИСЬ -+= (пакетный ввод) ======================

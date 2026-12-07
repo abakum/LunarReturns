@@ -1878,7 +1878,7 @@ export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
 
 // fam — по одному на каждый FAM файла с точными xref'ами (без слипания
 // семей ребёнка); свадьбы живут на fam — точная привязка супругов;
-// именованные дети без ДР получают оценку с учётом порядка CHIL (EST-день);
+// именованные дети без ДР получают оценку с учётом порядка CHIL;
 // бездатные супруги вне CHIL могут остаться заглушками (birtD null).
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
 export async function importGedcom(chatId, g) {
@@ -1922,18 +1922,14 @@ export async function importGedcom(chatId, g) {
         byX.set(ind.__xref, ind.__xref);
         persons++;
     }
-    const { fullOf, birthOrderErrors, childrenByFamily } = gedFictiveDates(g, famRefs, resolved);
+    const { dateOf, birthOrderErrors, childrenByFamily } = gedFictiveDates(g, famRefs, resolved);
     const dateProtectedRefs = new Set(g.fams.flatMap(f => [...f.chil, ...(f.chil.length ? [f.husb, f.wife] : [])]));
-    // второй проход: бездатные супруги и дети — фиктивная полная дата,
-    // birtAbt 15 (EST-день: в шкале PDF нет года и прожитых лет, печать —
-    // «1234-05-06~»); полная точность сохраняет round-trip .ged.txt
-    // (экспорт «EST 6 MAY 1234»); коллизия фиктивных
-    // дат детей — суффикс имени без изменения выбранной даты; безымянные — мимо
+    // Второй проход: бездатным супругам и детям — EST с точностью опоры.
     for (const ind of g.indis) {
         if (!ind.name || (ind.birt && ind.birt.date)) continue;
         if (!famRefs.has(ind.__xref)) continue;
-        const full = fullOf.get(ind.__xref) || null;
-        if (full === null) {
+        const estimated = dateOf.get(ind.__xref);
+        if (!estimated) {
             // имя заглушки — всегда «Имя ~xref»: уникальный ключ «Имя ~xref»
             // + null у всех заглушек, тёзки различимы, метка единообразна
             // в гедкоме и росписях. Метка снимается, если уже есть (round-trip:
@@ -1957,11 +1953,9 @@ export async function importGedcom(chatId, g) {
             persons++;
             continue;
         }
+        const { date: full, precision } = estimated;
         const u = await uniqueKeyOf(chatId, ind.name, full, true, !dateProtectedRefs.has(ind.__xref), ind.__xref);
-        // фиктивная ДР от супруга — всегда birtAbt 15 (EST-день, как и
-        // сдвинутый дубль): в шкале PDF у такой строки нет года и прожитых
-        // лет; полная точность — для round-trip .ged.txt
-        const uabt = 15;
+        const uabt = 15 + precision;
         if (u.name !== ind.name || u.birtD !== full)
             dups.push({ from: ind.name, to: u.name + " " + approxOut(u.birtD, uabt) });
         await db.insert(indi).values({
@@ -1973,7 +1967,7 @@ export async function importGedcom(chatId, g) {
             plac: ind.birt && ind.birt.plac ? ind.birt.plac : null,
             deatPlac: ind.deat && ind.deat.plac ? ind.deat.plac : null,
             note: ind.note ?? null,
-            birtAbt: uabt, // EST-день; коллизия у ребёнка меняет имя, не дату
+            birtAbt: uabt,
             deatAbt: (ind.deat && ind.deat.abt) || 0,
         }).run();
         byX.set(ind.__xref, ind.__xref);

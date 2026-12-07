@@ -28,6 +28,20 @@ const ged = lines => canon.parseGedcom(['0 HEAD', '1 GEDC', '2 VERS 5.5.1', ...l
 
 const cases = [
     {
+        name: 'точность опоры: год у супруга и в каскаде детей, месяц у свадьбы',
+        g: ged([
+            '0 @Y@ INDI', '1 NAME Parent', '1 BIRT', '2 DATE ABT 1234',
+            '0 @S@ INDI', '1 NAME Spouse', '0 @C1@ INDI', '1 NAME Child',
+            '0 @C2@ INDI', '1 NAME Sibling', '0 @C3@ INDI', '1 NAME Grandchild',
+            '0 @F1@ FAM', '1 HUSB @Y@', '1 WIFE @S@', '1 CHIL @C1@', '1 CHIL @C2@',
+            '0 @F2@ FAM', '1 HUSB @C2@', '1 CHIL @C3@', '1 MARR', '2 DATE MAY 1290',
+        ]),
+        resolved: new Map(),
+        want: [['Y', '1234-01-01'], ['S', '1234-01-01'], ['C1', '1254-01-01'],
+            ['C2', '1255-01-01'], ['C3', '1291-05-01']],
+        precision: [['Y', 2], ['S', 2], ['C1', 2], ['C2', 2], ['C3', 1]],
+    },
+    {
         name: 'старый стиль: сохранение даты якоря без сдвига календаря',
         g: ged([
             '0 @OS1@ INDI', '1 NAME Родитель /С/', '1 BIRT', '2 DATE 31 DEC 1899',
@@ -93,6 +107,7 @@ const cases = [
             '0 @K1@ FAM', '1 CHIL @D1@', '1 CHIL @D2@']),
         resolved: new Map(),
         want: [['D1', '1900-01-01'], ['D2', '1901-01-01']],
+        precision: [['D1', 2], ['D2', 2]],
     },
     {
         // дубль имени в файле: resolved несёт послеколлизионные (здесь —
@@ -302,10 +317,11 @@ for (const c of cases) {
     const gedBefore = JSON.stringify(c.g);
     const refsBefore = [...famRefs];
     const norm = m => [...m].sort(([a], [b]) => a.localeCompare(b));
-    const { fullOf, birthOrderErrors, childrenByFamily } = run(c.g, famRefs, c.resolved);
-    const got = norm(fullOf);
+    const { dateOf, birthOrderErrors, childrenByFamily } = run(c.g, famRefs, c.resolved);
+    const got = norm([...dateOf].map(([x, value]) => [x, value?.date ?? null]));
     const want = norm(c.want);
     assert.deepEqual(got, want, c.name + '\n  факт: ' + JSON.stringify(got));
+    if (c.precision) assert.deepEqual(norm([...dateOf].map(([x, value]) => [x, value?.precision])), norm(c.precision), c.name);
     if (c.order) assert.deepEqual(childrenByFamily.get(c.g.fams[0]), c.order, c.name);
     if (c.errors) {
         const reasons = birthOrderErrors.flatMap(e => e.reasons);
@@ -317,7 +333,7 @@ for (const c of cases) {
     assert.equal(JSON.stringify(c.g), gedBefore, c.name + ': GEDCOM мутирован');
     assert.deepEqual([...famRefs], refsBefore, c.name + ': famRefs мутирован');
     const repeated = run(c.g, famRefs, c.resolved);
-    assert.deepEqual(repeated, { fullOf, birthOrderErrors, childrenByFamily }, c.name + ': повторный вызов');
+    assert.deepEqual(repeated, { dateOf, birthOrderErrors, childrenByFamily }, c.name + ': повторный вызов');
 }
 
 console.log('A3 ged fictive-cascade expectations: OK (' + cases.length + ' сценариев)');

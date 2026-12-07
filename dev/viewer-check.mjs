@@ -658,6 +658,10 @@ try {
             }
             await search.press('Enter');
             assert.equal(await search.evaluate(node => node.value), '/Тёзка ~D27 1234~');
+            if (!switchMode) {
+                const details = datePage.locator('#chart .indi text.details');
+                await details.filter({ hasText: /^\s*оцен\.\s+1235\s*$/i }).first().waitFor();
+            }
             await search.press('Escape');
         }
     }

@@ -119,7 +119,7 @@ try {
                 [['Death Limited', '2004-06-01', 15], ['Death Sibling', '2005-06-01', 0]],
                 [['Divorce Limited', '2004-06-01', 15], ['Divorce Sibling', '2005-06-01', 0]],
                 [['Before Anchor', '2001-06-01', 15], ['Early Anchor', '2002-06-01', 0],
-                    ['Middle Gap', '2004-06-01', 15], ['Late Anchor', '2005-06-01', 16], ['After Anchor', '2006-06-01', 15]],
+                    ['Middle Gap', '2004-06-01', 16], ['Late Anchor', '2005-06-01', 16], ['After Anchor', '2006-06-01', 16]],
                 [['Short Gap Elder', '2008-01-01', 0], ['Short Gap Child', '2008-05-01', 15], ['Short Gap Younger', '2009-05-01', 0]],
                 [['Fallback Child', '2000-01-01', 15], ['Fallback Child', '2000-01-01', 15]],
             ]);
