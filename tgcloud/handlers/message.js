@@ -15,7 +15,7 @@ import {
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
     editTrigger, hasTree, NOT_FOR_GRAFT,
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
-    flatRows, sendDatelessView, isDatelessView,
+    flatRows, sendDatelessView, isDatelessView, startWork,
 } from '../lib/bot.js';
 
 async function resolveReply(chatId, reply) {
@@ -363,9 +363,7 @@ export default async function (message, ctx) {
     // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
     // отрезаем (целые строки)
     if (bm) {
-        const hold = await api.sendMessage({ chat_id: chatId, text: "🔔⏳",
-            reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
-        const finish = text => api.editMessageText({ chat_id: chatId, message_id: hold.message_id, text });
+        const { finish } = await startWork(chatId, message, "🔔⏳");
         try {
         const radius = Number(bm[1]) || 1;
         if (resolved) {
@@ -400,15 +398,13 @@ export default async function (message, ctx) {
         return;
         } catch (e) {
             console.error("bell text:", e.message);
-            await finish("Не удалось подготовить список. Попробуйте ещё раз.");
+            await finish("Не удалось подготовить список. Попробуйте ещё раз.").catch(err => console.error('bell status:', err.message));
             return;
         }
     }
 
     if (exportCommand) {
         const format = exportCommand[1].toLowerCase();
-        const hold = await api.sendMessage({ chat_id: chatId, text: (format === 'pdf' ? '🖨️' : format === 'epub' || format === 'html' ? '📖' : '🧬') + '⏳',
-            reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
         try {
         const reply = message.reply_to_message;
         const radius = exportReplyRadius(exportCommand[2], reply?.from?.is_bot ? reply.text : null);
@@ -424,16 +420,16 @@ export default async function (message, ctx) {
             const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
-                await sendPdf(chatId, head, skey, r, message.message_id, hero.xref);
+                await sendPdf(chatId, head, skey, r, message, hero.xref);
                 return;
             }
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
             const keys = focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
             if (format === 'epub' || format === 'html') {
-                await sendViewer(format, chatId, keys, head, skey, hero.xref, message.message_id);
+                await sendViewer(format, chatId, keys, head, skey, hero.xref, message);
                 return;
             }
-            await sendGedcom(chatId, keys, head, message.message_id, skey, resolved.xref ?? resolved.fx);
+            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx);
             console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
@@ -442,22 +438,19 @@ export default async function (message, ctx) {
             return;
         }
         if (format === 'epub' || format === 'html') {
-            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message.message_id);
+            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message);
             return;
         }
         if (format === 'pdf') {
-            await sendPdf(chatId, 'Древо чата', null, null, message.message_id);
+            await sendPdf(chatId, 'Древо чата', null, null, message);
             return;
         }
-        await sendGedcom(chatId, undefined, "Древо чата", message.message_id);
+        await sendGedcom(chatId, undefined, "Древо чата", message);
         return;
         } catch (e) {
             console.error('tree export:', e.message);
             await api.sendMessage({ chat_id: chatId, text: 'Не удалось подготовить файл.' });
             return;
-        } finally {
-            await api.deleteMessage({ chat_id: chatId, message_id: hold.message_id }).catch(() =>
-                api.editMessageText({ chat_id: chatId, message_id: hold.message_id, text: 'Экспорт завершён.' }).catch(() => {}));
         }
     }
 
@@ -465,15 +458,12 @@ export default async function (message, ctx) {
     // (>4000 — файлом .ged.txt); без reply — роспись древа
     // чата. Листинг сообщений-связей не восстановлен (листинг был одноразовым)
     if (/^\/links(?:@\S+)?$/i.test(text) || text.toLowerCase() === "связи") {
-        const replyTo = { message_id: message.message_id, allow_sending_without_reply: true };
         let key = null, head = "";
         if (resolved) {
             const rec = resolved;
             if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
         }
-        const ok = await sendFlatPack(chatId, key, head, message.message_id);
-        if (!ok) await api.sendMessage({ chat_id: chatId, text: key ? "ветвь пуста" : "связей пока нет",
-            reply_parameters: replyTo });
+        await sendFlatPack(chatId, key, head, message);
         console.log("links flat pack:", key || "chat", "chat", chatId);
         return;
     }

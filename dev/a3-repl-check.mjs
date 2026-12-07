@@ -13,7 +13,7 @@ const kids = '-Родитель 1950-01-01\\n+1970-02-28\\nСупруга 1952-0
 const huge = Array.from({ length: 180 }, (_, i) => '-Тестовый' + String(i).padStart(3, '0') + ' Длинное Имя Для Переполнения 2000-01-01').join('\\n');
 // REPL проверяет видимые правки; дополнительно фиксируем await до построения списка.
 const tgCallback = fs.readFileSync(new URL('../tgcloud/handlers/callback_query.js', import.meta.url), 'utf8');
-assert.match(tgCallback, /await api\.editMessageText\([\s\S]*?text: head \+ "\\n" \+ loading[\s\S]*?\)\.catch\([^\n]*\);\s*let text;\s*try \{\s*const sex = await sexOf\(\);\s*const s = await getSettings\(chatId\);\s*const keys = focusListKeys/);
+assert.match(tgCallback, /await editWorkText\(chatId, cq\.message\.message_id, head \+ "\\n" \+ loading, kb\)[^\n]*return;\s*let text;\s*try \{\s*const sex = await sexOf\(\);\s*const s = await getSettings\(chatId\);\s*const keys = focusListKeys/);
 {
     const order = [];
     await handleVkEvent({ payload: { c: 'foc:bell', r: 1 }, conversation_message_id: 42 }, {
@@ -310,8 +310,8 @@ if (!process.argv.includes('--search-anchors-only')) for (const platform of ['tg
             assert.doesNotMatch(commandEdits.filter(m => m[1] === id).at(-1)[2], /⏳/);
         }
         assert.match(commandLog, /-\+=⏳/);
-        assert.equal([...commandLog.matchAll(/sendDocument: [^\n]+\.ged \(/g)].length, 2, commandLog);
-        assert.doesNotMatch(commandLog, /sendDocument: [^\n]+\.(?:pdf|epub) \(/);
+        assert.equal([...commandLog.matchAll(/editMessageMedia: [^\n]+\.ged \(/g)].length, 2, commandLog);
+        assert.doesNotMatch(commandLog, /editMessageMedia: [^\n]+\.(?:pdf|epub) \(/);
         fs.writeFileSync(path.join(tmp, 'tg-commands.log'), commandLog);
     }
     console.log('A3 ' + platform + ' REPL: Romanov, dateless batch, search, bell, links, overflow OK');

@@ -34,6 +34,7 @@ const CHAT_TYPE = PRIVATE ? 'private' : 'group';
 const MOCK_SRC = path.join(__dirname, 'sdk-mock');
 const MOCK_DST = path.join(ROOT, 'node_modules', 'sdk');
 fs.cpSync(MOCK_SRC, MOCK_DST, { recursive: true });
+const { BotApiError } = await import('sdk');
 
 // ---- сброс БД по --fresh ----
 const DB_FILE = process.env.LR_DEV_DB || path.join('dev', 'tg-db.json'); // как в моке sdk
@@ -111,7 +112,8 @@ globalThis.__tgdev = {
             }
         } else if (method === 'editMessageText') {
             const m = messages.find(x => x.n === params.message_id);
-            if (!m) { console.log(`    editMessageText: нет сообщения ${params.message_id}`); return; }
+            if (!m) throw new BotApiError('message to edit not found', 400);
+            if (m.document) throw new BotApiError('there is no text in the message to edit', 400);
             const r = tgRender(params.text);
             m.text = r.text;
             m.entities = r.entities;
@@ -120,16 +122,30 @@ globalThis.__tgdev = {
             console.log(`[${m.n}] текст →`);
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             if (m.flat.length) { console.log('    клавиатура →'); showButtons(m); }
+        } else if (method === 'deleteMessage') {
+            const i = messages.findIndex(x => x.n === params.message_id);
+            if (i < 0) throw new BotApiError('message to delete not found', 400);
+            messages.splice(i, 1);
+            console.log(`[${params.message_id}] deleteMessage`);
+            return true;
         } else if (method === 'answerCallbackQuery') {
             const kind = params.show_alert ? 'alert' : 'toast';
             console.log(`    ↳ ${kind}: ${params.text || ''}`);
-        } else if (method === 'sendDocument') {
-            const n = ++counter;
-            const doc = params.document || {};
+        } else if (method === 'sendDocument' || method === 'editMessageMedia') {
+            const replacing = method === 'editMessageMedia';
+            const m = replacing ? messages.find(x => x.n === params.message_id) : null;
+            if (replacing && !m) throw new BotApiError('message to edit not found', 400);
+            const reply = params.reply_parameters;
+            if (reply?.allow_sending_without_reply === false && !messages.some(x => x.n === reply.message_id))
+                throw new BotApiError('message to be replied not found', 400);
+            const n = replacing ? m.n : ++counter;
+            const doc = (replacing ? params.media?.media : params.document) || {};
             const size = doc.bytes ? doc.bytes.length : 0;
-            messages.push({ n, text: `[файл ${doc.filename || '?'} (${size} байт)]`, entities: [], markup: null, flat: [],
-                updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } });
-            console.log(`[${n}] sendDocument: ${doc.filename || '?'} (${doc.type || '—'}, ${size} байт)`);
+            const content = { text: `[файл ${doc.filename || '?'} (${size} байт)]`, entities: [], markup: params.reply_markup,
+                flat: flatButtons(params.reply_markup), document: doc };
+            if (m) Object.assign(m, content);
+            else messages.push({ n, ...content, updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } });
+            console.log(`[${n}] ${method}: ${doc.filename || '?'} (${doc.type || '—'}, ${size} байт)`);
             if (doc.bytes && doc.filename) {
                 if (!docDir) docDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-tg-repl-'));
                 const filename = doc.filename.replace(/[\/\\:*?"<>|#]/g, '_');
@@ -138,7 +154,8 @@ globalThis.__tgdev = {
                 fs.writeFileSync(p, doc.bytes);
                 console.log(`    → ${p}`);
             }
-            if (params.caption) console.log('    caption: ' + params.caption);
+            const caption = replacing ? params.media.caption : params.caption;
+            if (caption) console.log('    caption: ' + caption);
             return { message_id: n, chat: { id: CHAT, type: CHAT_TYPE } };
         } else if (method === 'sendMediaGroup') {
             const result = [];

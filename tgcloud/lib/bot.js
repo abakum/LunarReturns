@@ -1,5 +1,5 @@
 // Общий код TG-бота: настройки, клавиатуры, тексты «сегодня»/«список».
-import { db, api } from 'sdk';
+import { db, api, BotApiError } from 'sdk';
 import { and, eq, or, inArray, sql } from 'sdk/db';
 import { indi, fam, chil, edges, settings, focusView } from '../schema.js';
 import { mskToday } from './astro.cjs';
@@ -1684,25 +1684,59 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
     } };
 }
 
-export async function sendGedcom(chatId, keys, head, replyTo, heroKey = null, heroXref = null) {
-    const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
+export const missingWorkMessage = e => e instanceof BotApiError && e.code === 400
+    && /\b(?:reply )?message (?:to (?:edit|reply(?: to)?|be replied(?: to)?|delete) )?not found\b/i.test(e.description || e.message);
+
+export async function editWorkText(chatId, messageId, text, markup) {
     try {
+        await api.editMessageText({ chat_id: chatId, message_id: messageId, text, reply_markup: markup });
+        return true;
+    } catch (e) {
+        if (missingWorkMessage(e)) return false;
+        if (e instanceof BotApiError && e.code === 400 && /message is not modified/i.test(e.description || e.message)) return true;
+        throw e;
+    }
+}
+
+const noWorkButtons = { inline_keyboard: [] };
+export async function startWork(chatId, message, text) {
+    const markup = { inline_keyboard: [[{ text: '❌', callback_data: 'work:cancel:' + (message.from?.id ?? 0) }]] };
+    const { message_id } = await api.sendMessage({ chat_id: chatId, text, reply_markup: markup,
+        reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
+    return { message_id, markup, finish: text => editWorkText(chatId, message_id, text, noWorkButtons) };
+}
+
+async function sendWorkDocument(chatId, message, format, make) {
+    const label = format.toUpperCase();
+    const work = await startWork(chatId, message, (format === 'pdf' ? '🖨️' : format === 'gedcom' ? '🧬' : '📖') + '⏳');
+    try {
+        const [caption, media] = await make();
+        await api.editMessageMedia({ chat_id: chatId, message_id: work.message_id,
+            media: { type: 'document', media, caption: caption.slice(0, 1024) }, reply_markup: noWorkButtons });
+    } catch (e) {
+        if (missingWorkMessage(e)) return;
+        console.error(format + ':', e.message);
+        const text = e.message.startsWith(label + ': лимит ') ? e.message
+            : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
+                : 'Не удалось выгрузить ' + label + '.';
+        // A lost response can leave a document in place; a text edit cannot replace it.
+        await work.finish(text).catch(err => console.error('export status:', err.message));
+    }
+}
+
+export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null) {
+    return sendWorkDocument(chatId, message, 'gedcom', async () => {
         const s = await getSettings(chatId);
         const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId) : null;
         const privacy = snapshot ? exportPrivacy(snapshot) : null;
         const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
         const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot));
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title,
-            document: new InputFile(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' }) });
-    } catch (e) {
-        console.error('gedcom:', e.message);
-        await api.sendMessage({ chat_id: chatId, reply_parameters, text: 'Не удалось выгрузить GEDCOM.' });
-    }
+        return [title, new InputFile(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' })];
+    });
 }
 
-export async function sendPdf(chatId, head, heroKey, radius, replyTo, heroXref = null) {
-    const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
-    try {
+export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null) {
+    return sendWorkDocument(chatId, message, 'pdf', async () => {
         const s = await getSettings(chatId);
         const snapshot = await flatRows(chatId);
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
@@ -1710,14 +1744,8 @@ export async function sendPdf(chatId, head, heroKey, radius, replyTo, heroXref =
         const chart = await exportChart(chatId, title, heroKey, radius, s, { snapshot, privacy, heroXref });
         if (chart.error) throw chart.error;
         const pdf = await chart.renderPdf();
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title,
-            document: new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' }) });
-    } catch (e) {
-        console.error('pdf:', e.message);
-        const text = e.message.startsWith('PDF: лимит ') ? e.message
-            : e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.' : 'Не удалось выгрузить PDF.';
-        await api.sendMessage({ chat_id: chatId, reply_parameters, text });
-    }
+        return [title, new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' })];
+    });
 }
 
 const exportChart = (chatId, head, heroKey, radius, s, options) => epubChart(async () => {
@@ -1737,10 +1765,8 @@ async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { sn
             title + '.epub', { type: EPUB_TYPE });
 }
 
-export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, replyTo) {
-    const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
-    const label = format.toUpperCase();
-    try {
+export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message) {
+    return sendWorkDocument(chatId, message, format, async () => {
         const s = await getSettings(chatId);
         const snapshot = keys?.snapshot ?? await flatRows(chatId);
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
@@ -1749,22 +1775,18 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
         const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
         const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
         const g = await gedcomText(chatId, keys, privacy, snapshot);
-        checkEpubLimit(g, label);
+        checkEpubLimit(g, format.toUpperCase());
         const radius = parseInt(head, 10) || 1;
         const chart = await exportChart(chatId, title, heroKey, radius, s, options);
         const documentFor = await exportViewer(chatId, g, publicKey, heroXref, radius, s, chart, options);
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title, document: documentFor(format) });
-    } catch (e) {
-        console.error(format + ':', e.message);
-        await api.sendMessage({ chat_id: chatId, reply_parameters,
-            text: e.message.startsWith(label + ': лимит ') ? e.message : 'Не удалось выгрузить ' + label + '.' });
-    }
+        return [title, documentFor(format)];
+    });
 }
 
 export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup,
     snapshot = keys?.snapshot, heroXref = keys?.heroXref) {
-    const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
-    const edit = text => api.editMessageText({ chat_id: chatId, message_id: replyTo, text, reply_markup: markup });
+    const reply_parameters = { message_id: replyTo, allow_sending_without_reply: false };
+    const edit = text => editWorkText(chatId, replyTo, text, markup);
     const notice = text => api.sendMessage({ chat_id: chatId, reply_parameters, text }).catch(e => console.error('DNA notice:', e.message));
     const enc = new TextEncoder();
     const radius = heroKey ? parseInt(head, 10) || 1 : null;
@@ -1784,15 +1806,17 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             const document = await make();
             if (document) await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title.slice(0, 1024), document });
         } catch (e) {
+            if (missingWorkMessage(e)) throw e;
             console.error('DNA ' + label + ':', e.message);
             errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
         }
     };
     const formats = ['epub', 'html'].filter(format => s[format]);
     const busy = overflow || s.gedcom || s.pdf || formats.length;
-    if (busy) await edit(finalText + (overflow ? '⏳' : '\n⏳')).catch(e => console.error('DNA loading:', e.message));
+    let closed = false;
     try {
         if (!busy) return;
+        if (!(await edit(finalText + (overflow ? '⏳' : '\n⏳')))) { closed = true; return; }
         snapshot ??= await flatRows(chatId);
         heroXref ??= heroKey ? snapshot[0].find(p => p.name + ' ' + p.d === heroKey)?.key : null;
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
@@ -1832,18 +1856,17 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             return documentFor(format);
         });
     } catch (e) {
+        if (missingWorkMessage(e)) { closed = true; return; }
         console.error('DNA export:', e.message);
         errors.push('экспорт');
     } finally {
-        const errorText = errors.length ? '💥 Не удалось выложить файлы:\n' + errors.join('\n') : '';
-        const inlineErrors = errorText && finalText.length + 1 + errorText.length <= max;
-        const text = inlineErrors ? finalText + '\n' + errorText : finalText;
-        await edit(text).catch(e => {
-            if (/not modified/i.test(e.description || e.message || '')) return;
-            console.error('DNA final edit:', e.message);
-            return notice(text);
-        });
-        if (errorText && !inlineErrors) await notice(errorText);
+        if (!closed) {
+            const errorText = errors.length ? '💥 Не удалось выложить файлы:\n' + errors.join('\n') : '';
+            const inlineErrors = errorText && finalText.length + 1 + errorText.length <= max;
+            const text = inlineErrors ? finalText + '\n' + errorText : finalText;
+            const visible = await edit(text).catch(e => { console.error('DNA final edit:', e.message); });
+            if (visible && errorText && !inlineErrors) await notice(errorText);
+        }
     }
 }
 
@@ -2087,25 +2110,19 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
 // «/links» и тап 🔗: роспись ВЕТВИ героя (key) — как «-+=» на фокусе, или
 // роспись всего древа чата (key=null). Ветвь: короткая — текстом, длинная
 // (>4000) — файлом «.ged.txt» (как tailDoc). Роспись радиуса — ВСЕГДА файлом:
-// ⏳ (origin.edit — правка сообщения с кнопками, клавиатура на ней же),
-// файл ответом на него, потом ⏳ заменён невидимым символом (\u2063);
-// провал — «💥». origin={edit:{message_id,markup}} — для тапа кнопки.
-// false — росписи нет (древо/ветвь пусты). Листинг сообщений-связей
-// больше не восстанавливается.
-// sendFlatPack key=null: метки-держатели «-+=⏳» / «🧬⏳», по готовности
-// файлов остаётся видимая метка («-+=», «🧬») — цитата на /links живёт
-export async function sendFlatPack(chatId, key, head = "", replyTo = 0, origin = null) {
-    const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+// ⏳ на панели (origin.edit) либо на отдельном сообщении команды.
+// Файлы — строгими ответами на эту цель; после выдачи сохраняется метка для цитаты.
+export async function sendFlatPack(chatId, key, head, message, origin = null) {
     const prefix = head ? head + "\n" : "";
-    const markup = origin?.edit?.markup;
-    const holdId = origin?.edit?.message_id || (await api.sendMessage({ chat_id: chatId,
-        text: prefix + "-+=⏳", ...reply })).message_id;
-    const edit = text => api.editMessageText({ chat_id: chatId, message_id: holdId, text,
-        ...(markup !== undefined ? { reply_markup: markup } : {}) });
-    if (origin?.edit) await edit(prefix + "-+=⏳");
+    const loading = prefix + "-+=⏳";
+    const work = origin?.edit ? null : await startWork(chatId, message, loading);
+    const holdId = origin?.edit?.message_id ?? work.message_id;
+    const edit = text => work ? work.finish(text) : editWorkText(chatId, holdId, text, origin.edit.markup);
+    if (!work && !(await edit(loading))) return;
+    const reply_parameters = { message_id: holdId, allow_sending_without_reply: false };
     try {
     const pack = key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
-    if (!pack) { await edit(prefix + (key === null ? "связей пока нет" : "ветвь пуста")); return true; }
+    if (!pack) { await edit(prefix + (key === null ? "связей пока нет" : "ветвь пуста")); return; }
     if (key === null) {
         const artifacts = chatFlatArtifacts(pack);
         const base = artifacts.txt.name;
@@ -2120,7 +2137,7 @@ export async function sendFlatPack(chatId, key, head = "", replyTo = 0, origin =
                 chat_id: chatId,
                 document: new InputFile(new TextEncoder().encode(artifacts.txt.content), base,
                     { type: artifacts.txt.type }),
-                reply_parameters: { message_id: holdId, allow_sending_without_reply: true },
+                reply_parameters,
             });
             // рядом «Древо чата.ged.csv» — роспись таблицей с табами (Excel);
             // провал — .ged.txt остаётся, CSV молча не выкладывается
@@ -2130,20 +2147,21 @@ export async function sendFlatPack(chatId, key, head = "", replyTo = 0, origin =
                     chat_id: chatId,
                     document: new InputFile(
                         new TextEncoder().encode(csv.content), csv.name, { type: csv.type }),
-                    reply_parameters: { message_id: holdId, allow_sending_without_reply: true },
+                    reply_parameters,
                 });
             } catch (e2) {
+                if (missingWorkMessage(e2)) return;
                 console.error("flat pack csv:", e2.message);
                 await edit("-+=\n💥 Не удалось выложить CSV: " + e2.message);
-                return true;
+                return;
             }
-            await api.editMessageText({ chat_id: chatId, message_id: holdId, text: "-+=",
-                ...(origin?.edit ? { reply_markup: origin.edit.markup } : {}) });
+            await edit("-+=");
         } catch (e) {
+            if (missingWorkMessage(e)) return;
             console.error("flat pack doc:", e.message);
             await edit("-+=\n💥 Не удалось выложить файл " + base);
         }
-        return true;
+        return;
     }
     // метка «не для прививки»: у росписи радиуса (древо чата) она уже есть —
     // первой строкой росписи; влезающая ветвь — как ответ на «-+=», БЕЗ метки
@@ -2154,7 +2172,7 @@ export async function sendFlatPack(chatId, key, head = "", replyTo = 0, origin =
     const mark = marked ? "" : NOT_FOR_GRAFT + "\n";
     if (prefix.length + pack.length <= 4000) {
         await edit(prefix + pack);
-        return true;
+        return;
     }
     const base = fileBaseOf(origin?.name || head || "Древо чата") + ".ged.txt";
     try {
@@ -2164,24 +2182,25 @@ export async function sendFlatPack(chatId, key, head = "", replyTo = 0, origin =
         // (✂️ остаётся)
         const inner = cutLines(pack, 4000, prefix.length + mark.length + "\n✂️⏳".length, false);
         const finalText = prefix + mark + inner + "\n✂️";
-        await edit(finalText + "⏳");
+        const visible = work ? await editWorkText(chatId, holdId, finalText + "⏳", work.markup) : await edit(finalText + "⏳");
+        if (!visible) return;
         // BOM — чтобы Windows-редакторы открывали как UTF-8
         const content = "\uFEFF" + pack;
         await api.sendDocument({
             chat_id: chatId,
             document: new InputFile(new TextEncoder().encode(content), base, { type: "text/plain" }),
-            reply_parameters: { message_id: holdId, allow_sending_without_reply: true },
+            reply_parameters,
         });
         await edit(finalText);
     } catch (e) {
+        if (missingWorkMessage(e)) return;
         console.error("tail document:", e.message);
         await edit(prefix + "💥 Не удалось выложить файл " + base);
     }
-    return true;
     } catch (e) {
+        if (missingWorkMessage(e)) return;
         console.error("flat pack:", e);
         await edit(prefix + "💥 Не удалось подготовить роспись: " + e.message);
-        return true;
     }
 }
 

@@ -59,7 +59,7 @@ for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], 
     const uploads = calls.filter(c => c.method === 'upload');
     for (const ext of ['txt', 'csv']) {
         const bodies = uploads.filter(c => c.body.includes('.ged.' + ext + '"'));
-        assert.equal(bodies.length, name === 'csv-fail' && ext === 'csv' ? 6 : 2);
+        assert.equal(bodies.length, 2);
         const expected = ext === 'txt' ? '\uFEFF' + NOT_FOR_GRAFT : '\uFEFF';
         assert.ok(bodies.every(c => c.body.includes(expected)));
         const content = b => b.slice(b.indexOf('\r\n\r\n') + 4, b.lastIndexOf('\r\n--'));

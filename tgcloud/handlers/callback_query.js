@@ -17,7 +17,7 @@ import {
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
     applyTree, cutAndGraft, treeReport, chatFlatText, flatRows,
-    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson,
+    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, editWorkText, missingWorkMessage,
 } from '../lib/bot.js';
 
 export default async function (cq, ctx) {
@@ -27,6 +27,18 @@ export default async function (cq, ctx) {
         api.answerCallbackQuery({ callback_query_id: cq.id, text, show_alert: !!alert }).catch(() => {});
     const editMarkup = markup =>
         api.editMessageReplyMarkup({ chat_id: chatId, message_id: cq.message.message_id, reply_markup: markup }).catch(() => {});
+    const removePanel = async () => {
+        if (!cq.message?.message_id || chatId == null) return false;
+        try {
+            await api.deleteMessage({ chat_id: chatId, message_id: cq.message.message_id });
+            return true;
+        } catch (e) {
+            if (missingWorkMessage(e)) return true;
+            console.error('close panel:', e.message);
+            await answer('Не удалось удалить сообщение');
+            return false;
+        }
+    };
     // как editOrigin в VK: при неудачной правке (сообщение старое/удалено) —
     // новым сообщением; «message is not modified» (повторное нажатие) глушим
     const editText = (text, markup, parseMode) =>
@@ -53,16 +65,16 @@ export default async function (cq, ctx) {
                 chat_id: chatId,
                 document: new InputFile(new TextEncoder().encode(content), base,
                     { type: "text/plain" }),
-                reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: true },
+                reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: false },
             });
             if (finalText !== null)
-                await api.editMessageText({ chat_id: chatId,
-                    message_id: cq.message.message_id, text: finalText, reply_markup: markup });
+                await editWorkText(chatId, cq.message.message_id, finalText, markup);
             return;
         } catch (e) {
+            if (missingWorkMessage(e)) return;
             console.error("tail document:", e.message);
             if (finalText !== null) {
-                await editText(finalText + "\n💥 Не удалось выложить файл.", markup);
+                await editWorkText(chatId, cq.message.message_id, finalText + "\n💥 Не удалось выложить файл.", markup);
                 return;
             }
             await api.sendMessage({ chat_id: chatId,
@@ -120,9 +132,8 @@ export default async function (cq, ctx) {
         const markup = await startMarkup(cq.message.chat, await chatAdmin(cq.message.chat, cq.from?.id),
             chatId, await getSettings(chatId));
         await answer("пачка древа чата");
-        const ok = await sendFlatPack(chatId, null, "", 0,
+        await sendFlatPack(chatId, null, "", null,
             { edit: { message_id: cq.message.message_id, markup } });
-        if (!ok) await answer("древо пусто");
         return;
     }
 
@@ -177,9 +188,11 @@ export default async function (cq, ctx) {
         if (full.length > 4000) {
             // список — .txt (не древо); голова + ✂️⏳, весь список — файлом
             // ответом на это же сообщение, потом ⏳ снят (✂️ остаётся)
-            await editText(full.split("\n")[0] + "\n✂️⏳", delKb);
+            if (!(await editWorkText(chatId, cq.message.message_id, full.split("\n")[0] + "\n✂️⏳", {
+                inline_keyboard: [[{ text: '❌', callback_data: 'close' }]],
+            }))) return;
             await tailDoc(NOT_FOR_GRAFT + "\n" + full, full.split("\n")[0], ".txt",
-                NOT_FOR_GRAFT + "\n" + full.split("\n")[0] + "\n✂️");
+                NOT_FOR_GRAFT + "\n" + full.split("\n")[0] + "\n✂️", delKb);
             return;
         }
         await editText(full, delKb);
@@ -206,9 +219,16 @@ export default async function (cq, ctx) {
         return;
     }
 
-    if (data === "close") {
-        await editMarkup(undefined);
-        await answer();
+    if (data === "close" || /^work:cancel:\d+$/.test(data)) {
+        const work = data !== 'close';
+        if (work && cq.message?.chat?.type !== 'private' && (!cq.from?.id || data !== 'work:cancel:' + cq.from.id)) {
+            await answer('Только инициатор операции');
+            return;
+        }
+        if (await removePanel()) {
+            if (!work) await db.delete(focusView).where(and(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id))).run();
+            await answer(work ? 'работа отменена' : 'закрыто');
+        }
         return;
     }
 
@@ -224,9 +244,10 @@ export default async function (cq, ctx) {
         const rowWhere = and(eq(focusView.chatId, chatId), eq(focusView.id, row.id), eq(focusView.messageId, messageId),
             eq(focusView.pkey, row.pkey));
         if (action === 'close') {
-            await db.delete(focusView).where(rowWhere).run();
-            await editMarkup(undefined);
-            await answer();
+            if (await removePanel()) {
+                await db.delete(focusView).where(rowWhere).run();
+                await answer('закрыто');
+            }
             return;
         }
         if (action === 'delete') {
@@ -266,7 +287,7 @@ export default async function (cq, ctx) {
                 await sendGedPdf(chatId, keys, head, person.name, pack, await getSettings(chatId), messageId, kb);
             } else {
                 await answer('пачка ветви');
-                await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, 0,
+                await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
                     { edit: { message_id: messageId, markup: kb }, name: head });
             }
         } catch (e) {
@@ -327,7 +348,7 @@ export default async function (cq, ctx) {
                 await getSettings(chatId), cq.message.message_id, kb, snapshot);
         } catch (e) {
             console.error("DNA export:", e);
-            await editText("💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
+            await editWorkText(chatId, cq.message.message_id, "💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
         }
         return;
     }
@@ -358,8 +379,7 @@ export default async function (cq, ctx) {
         if (data === "focbell") {
             let kb = cq.message.reply_markup;
             // Не создаём отдельное сообщение с вечными часами, если правка недоступна.
-            await api.editMessageText({ chat_id: chatId, message_id: cq.message.message_id,
-                text: head + "\n" + loading, reply_markup: kb }).catch(e => console.error("focus loading:", e.message));
+            if (!(await editWorkText(chatId, cq.message.message_id, head + "\n" + loading, kb))) return;
             let text;
             try {
                 const sex = await sexOf();
@@ -373,7 +393,7 @@ export default async function (cq, ctx) {
                 console.error("focus list:", e);
                 text = head + "\nНе удалось подготовить список. Попробуйте ещё раз.";
             }
-            await editText(text, kb);
+            await editWorkText(chatId, cq.message.message_id, text, kb);
             return;
         }
         // 🧬 в радиусе: полная роспись выбранной родни и включённые файлы.
@@ -390,7 +410,7 @@ export default async function (cq, ctx) {
                     kb ?? focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), snapshot, fxref);
             } catch (e) {
                 console.error("DNA export:", e);
-                await editText(head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
+                await editWorkText(chatId, cq.message.message_id, head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
             }
             return;
         }
@@ -400,11 +420,11 @@ export default async function (cq, ctx) {
             const kb = cq.message.reply_markup;
             try {
             const fKb0 = focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref);
-            await sendFlatPack(chatId, row.pkey, head, 0,
+            await sendFlatPack(chatId, row.pkey, head, null,
                 { edit: { message_id: cq.message.message_id, markup: fKb0 } });
             } catch (e) {
                 console.error("flat export:", e);
-                await editText(head + "\n💥 Не удалось подготовить ветвь. Попробуйте ещё раз.", kb);
+                await editWorkText(chatId, cq.message.message_id, head + "\n💥 Не удалось подготовить ветвь. Попробуйте ещё раз.", kb);
             }
             return;
         }

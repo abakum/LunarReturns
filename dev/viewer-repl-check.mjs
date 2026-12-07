@@ -94,12 +94,47 @@ if (fail === 'limits') {
 }
 Object.defineProperty(globalThis, '__tgdev', { configurable: true, set(value) {
     const original = value.onApi;
+    let sent;
+    const cancel = async (message, data, user = 1) => {
+        const handler = (await import(${JSON.stringify(path.join(root, 'tgcloud/handlers/callback_query.js'))})).default;
+        await handler({ id: 'cancel-probe', from: { id: user }, message, data }, {});
+    };
     value.onApi = (method, params) => {
+        const doc = params.document ?? params.media?.media;
         fs.appendFileSync(process.env.VIEWER_TG_TRACE, JSON.stringify({ method, params: {
-            ...params, ...(params.document ? { document: { filename: params.document.filename, type: params.document.type } } : {})
+            ...params, ...(doc ? { document: { filename: doc.filename, type: doc.type } } : {}),
+            ...(method === 'editMessageMedia' ? { media: { type: params.media.type, caption: params.media.caption } } : {})
         } }) + '\\n');
-        if (method === 'sendDocument' && fail && params.document.filename.endsWith('.' + fail)) throw new Error('injected ' + fail + ' delivery');
-        return original(method, params);
+        if (fail === 'cannot-delete' && method === 'deleteMessage') throw new Error('injected delete failure');
+        if (method === 'sendDocument' && (fail === 'cancel-pack' && doc.filename.endsWith('.ged.csv')
+            || fail === 'cancel-dna' && doc.filename.endsWith('.html'))) {
+            return (async () => {
+                await cancel({ chat: sent[0].chat, message_id: params.reply_parameters.message_id },
+                    fail === 'cancel-pack' ? sent[1] : 'close');
+                return original(method, params);
+            })();
+        }
+        if (method === 'editMessageMedia' && /^(?:cancel-before$|cancel-during$|http-)/.test(fail)) return (async () => {
+            if (fail.startsWith('http-')) {
+                const { BotApiError } = await import(${JSON.stringify(path.join(root, 'node_modules/sdk/index.js'))});
+                throw new BotApiError('injected Telegram failure', Number(fail.slice(5)));
+            }
+            if (fail === 'cancel-before') return original(method, params);
+            const [message, data] = sent;
+            await cancel(message, data, 2);
+            await cancel(message, data);
+            await cancel(message, data);
+            return original(method, params);
+        })();
+        if (doc && fail && doc.filename.endsWith('.' + fail)) throw new Error('injected ' + fail + ' delivery');
+        const result = original(method, params);
+        if (method === 'sendMessage') {
+            const data = params.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data;
+            sent = [result, data];
+            if (fail === 'cancel-before' && data?.startsWith('work:cancel:'))
+                return cancel(result, data).then(() => result);
+        }
+        return result;
     };
     Object.defineProperty(globalThis, '__tgdev', { configurable: true, writable: true, value });
 } });
@@ -116,7 +151,7 @@ globalThis.fetch = async (url, options) => {
 `);
 
 function run(platform, name, commands, failure = '', {
-    database = name, fresh = true, chat, backupFailure = '', vkWait = 6000,
+    database = name, fresh = true, chat, backupFailure = '', vkWait = 6000, tgPrivate = true,
 } = {}) {
     const prefix = path.join(tmp, platform + '-' + name);
     const db = path.join(tmp, platform + '-' + database);
@@ -125,7 +160,7 @@ function run(platform, name, commands, failure = '', {
     const result = spawnSync(process.execPath, ['--require', preload,
         platform === 'tg' ? 'dev/repl.mjs' : 'dev/vk-repl.mjs', ...(fresh ? ['--fresh'] : []),
         ...(chat ? ['--chat', String(chat)] : []),
-        ...(platform === 'tg' ? ['--private'] : [])], {
+        ...(platform === 'tg' && tgPrivate ? ['--private'] : [])], {
         cwd: root, encoding: 'utf8', timeout: 120000, maxBuffer: 48 * 1024 * 1024,
         input: [...commands, ...(platform === 'vk' && vkWait ? [`!wait ${vkWait}`] : [])].join('\n') + '\n',
         env: { ...process.env, TG_TOKEN: '', VK_TOKEN: '', TMPDIR: tmp,
@@ -381,8 +416,8 @@ function checkHiddenExports() {
         assert.match(utf16, /Wedding Town/);
         assert.doesNotMatch(utf16, exact);
         assert.doesNotMatch(rawPdf, /\/(?:M|CreationDate) \(D:(?:20000101|19991231)/);
-        const descriptions = direct.events.filter(e => e.method === (platform === 'tg' ? 'sendDocument' : 'docs.save'))
-            .map(e => [e.params.caption, e.params.document?.filename, e.params.title].join(' ')).join('\n');
+        const descriptions = direct.events.filter(e => e.method === (platform === 'tg' ? 'editMessageMedia' : 'docs.save'))
+            .map(e => [e.params.media?.caption, e.params.document?.filename, e.params.title].join(' ')).join('\n');
         assert.match(descriptions, /1 Живой 2000-/);
         assert.doesNotMatch(descriptions, exact);
 
@@ -539,7 +574,7 @@ function checkPayloads(platform, result, focused, radius = 1) {
     }
     if (platform === 'tg') {
         const documents = result.events.filter(e => e.method === 'sendDocument');
-        assert.ok(documents.every(e => e.params.reply_parameters?.message_id));
+        assert.ok(documents.every(e => e.params.reply_parameters?.message_id && e.params.reply_parameters.allow_sending_without_reply === false));
         assert.equal(documents.find(e => e.params.document.filename.endsWith('.epub')).params.document.type, 'application/epub+zip');
     } else {
         const edits = result.events.filter(e => e.method === 'messages.edit' && e.params.attachment);
@@ -550,6 +585,82 @@ function checkPayloads(platform, result, focused, radius = 1) {
 }
 
 const setup = ['!ged dev/fixtures/Romanov_family.ged', '/2 2'];
+if (process.argv.includes('--tg-cancel-only')) {
+    const formats = ['/html', '/epub', '/pdf', '/gedcom'];
+    const success = run('tg', 'work-success', [...setup, '/Павел I', ...formats, ...formats.map(c => `>4 ${c}2`)]);
+    const docs = success.events.filter(e => e.method === 'editMessageMedia');
+    assert.equal(docs.length, 8);
+    assert.equal(new Set(docs.map(e => e.params.message_id)).size, 8);
+    assert.deepEqual(docs.slice(0, 4).map(e => e.params.document.type),
+        ['text/html', 'application/epub+zip', 'application/pdf', 'text/plain']);
+    for (const { params } of docs) {
+        assert.match(success.log, new RegExp(`\\[${params.message_id}\\] sendMessage:\\n +[^\\n]*⏳`));
+        assert.deepEqual(params.reply_markup.inline_keyboard, []);
+    }
+    assert.ok(!success.events.some(e => e.method === 'sendDocument'));
+
+    for (const failure of ['http-429', 'http-503', 'cancel-before', 'cancel-during']) {
+        const failed = run('tg', failure, [...setup, '/html'], failure, { tgPrivate: failure !== 'cancel-during' });
+        assert.equal(failed.events.filter(e => e.method === 'editMessageMedia').length, 1);
+        assert.ok(!failed.events.some(e => e.method === 'sendDocument'));
+        assert.equal(failed.files.length, 0);
+        if (failure.startsWith('http-')) assert.match(failed.log, /Не удалось выгрузить HTML/);
+        else {
+            assert.doesNotMatch(failed.log, /Не удалось выгрузить HTML/);
+            assert.match(failed.log, /работа отменена/);
+            if (failure === 'cancel-during') {
+                assert.match(failed.log, /Только инициатор операции/);
+                assert.equal(failed.events.filter(e => e.method === 'deleteMessage').length, 2);
+            }
+        }
+    }
+
+    const flat = run('tg', 'cancel-flat', [...setup, '/links'], 'cancel-pack');
+    assert.deepEqual(flat.files.map(f => f.name), ['Древо чата.ged.txt']);
+    assert.ok(flat.events.some(e => e.method === 'deleteMessage'));
+    assert.ok(flat.events.filter(e => e.method === 'sendDocument').every(e => e.params.reply_parameters.allow_sending_without_reply === false));
+    for (const long of [false, true]) {
+        const children = Array.from({ length: long ? 150 : 1 }, (_, i) => `--Потомок${i} Длинное Имя 2000-01-01`);
+        const branch = run('tg', 'links-branch-' + long, [
+            ['-Отец 1950-01-01', '+1970-01-01', 'Мать 1952-01-01', ...children].join('\\n'),
+            'Отец 1950-01-01', '>3 /links',
+        ]);
+        assert.equal(branch.files.length, long ? 1 : 0);
+        if (long) assert.equal(branch.events.find(e => e.method === 'sendDocument').params.reply_parameters.allow_sending_without_reply, false);
+        else assert.match(branch.log, /-Отец 1950-01-01/);
+    }
+    const dna = run('tg', 'cancel-dna', [...setup, '/gedcom1', '/html1', '/Павел I', '/8 8', '/html'], 'cancel-dna');
+    assert.deepEqual(dna.files.map(f => path.extname(f.name)), ['.ged', '.html'], dna.log);
+    assert.ok(dna.events.some(e => e.method === 'deleteMessage'));
+
+    const closeInput = ['Иван 1950-01-02', '/'];
+    const panel = run('tg', 'close-button', closeInput);
+    const button = panel.log.match(/\[(\d+)\.(\d+)\] ❌/);
+    assert.ok(button, panel.log);
+    const close = `/${button[1]} ${button[2]}`;
+    const closed = run('tg', 'close-panel', [...closeInput, close, '/Иван']);
+    assert.match(closed.log, new RegExp(`\\[${button[1]}\\] deleteMessage`));
+    assert.match(closed.log, /Иван 1950-01-02/);
+    const cannot = run('tg', 'close-failure', [...closeInput, close], 'cannot-delete');
+    assert.match(cannot.log, /Не удалось удалить сообщение/);
+    assert.doesNotMatch(cannot.log, /клавиатура убрана|toast: закрыто/);
+
+    const fixture = path.join(tmp, 'close-dateless.ged');
+    fs.writeFileSync(fixture, ['0 HEAD', '1 CHAR UTF-8', '0 @I1@ INDI', '1 NAME Иван', '1 BIRT', '2 DATE 2 JAN 1950',
+        '0 @I42@ INDI', '1 NAME Бездатный', '1 SEX M', '0 @I4@ INDI', '1 NAME Бездатный', '1 SEX F',
+        '0 @F1@ FAM', '1 HUSB @I42@', '1 WIFE @I4@', '0 TRLR'].join('\n'));
+    const dt = ['!ged ' + fixture, '/2 2', '/Бездатный ~I42', '/Бездатный ~I4'];
+    const before = run('tg', 'close-dateless-before', dt);
+    const datelessButton = before.log.match(/\[4\.(\d+)\] ❌/);
+    assert.ok(datelessButton, before.log);
+    const after = run('tg', 'close-dateless-after', [...dt, `/4 ${datelessButton[1]}`]);
+    assert.match(after.log, /\[4\] deleteMessage/);
+    const dump = name => JSON.parse(fs.readFileSync(path.join(tmp, 'tg-close-dateless-' + name + '.json')));
+    assert.deepEqual(dump('after').indi, dump('before').indi);
+    assert.deepEqual(dump('after').focus_view.map(v => v.messageId), [6]);
+    console.log('TG: single-attempt document edits, work cancellation, strict flat replies and panel close OK');
+    process.exit(0);
+}
 const bundle = ['/gedcom1', '/pdf1', '/epub1'];
 const longFocus = path.join(tmp, 'long-focus.ged');
 fs.writeFileSync(longFocus, fs.readFileSync(path.join(root, 'dev/fixtures/Romanov_family.ged'), 'utf8')
@@ -668,10 +779,13 @@ for (const platform of ['tg', 'vk']) {
         const ext = { '🖨️': '.pdf', '📖': '.epub', '🧬': '.ged' }[label];
         if (ext) {
             const file = waiting.events.findIndex(e => platform === 'tg'
-                ? e.method === 'sendDocument' && e.params.document.filename.endsWith(ext)
+                ? e.method === 'editMessageMedia' && e.params.document.filename.endsWith(ext)
                 : e.method === 'upload' && e.body.includes(ext + '"'));
-            const cleanup = waiting.events.findIndex((e, i) => i > file && e.method === (platform === 'tg' ? 'deleteMessage' : 'messages.delete'));
-            assert.ok(file > hold && cleanup > file, label + ': show progress before upload, then remove it');
+            assert.ok(file > hold, label + ': show progress before upload');
+            if (platform === 'tg') {
+                assert.match(waiting.events[hold].params.reply_markup.inline_keyboard[0][0].callback_data, /^work:cancel:\d+$/);
+                assert.deepEqual(waiting.events[file].params.reply_markup.inline_keyboard, []);
+            } else assert.ok(waiting.events.some((e, i) => i > file && e.method === 'messages.delete'));
         } else {
             const final = waiting.events.findIndex((e, i) => i > hold && e.method === editMethod
                 && /^\d Павел I[^\n]*\n/.test(messageText(e)) && !messageText(e).includes('⏳'));
@@ -812,8 +926,9 @@ for (const platform of ['tg', 'vk']) {
     assert.equal(books.files.filter(f => f.name.endsWith('.ged')).length, 1, 'Only /gedcom2 attaches GEDCOM');
     assert.equal(books.files.filter(f => f.name.endsWith('.pdf')).length, 0);
     if (platform === 'tg') {
-        const docs = books.events.filter(e => e.method === 'sendDocument' && e.params.document.filename.endsWith('.epub'));
-        assert.ok(docs.every(e => e.params.document.type === 'application/epub+zip' && e.params.reply_parameters?.message_id));
+        const docs = books.events.filter(e => e.method === 'editMessageMedia' && e.params.document.filename.endsWith('.epub'));
+        assert.equal(docs.length, 3);
+        assert.ok(docs.every(e => e.params.document.type === 'application/epub+zip' && e.params.message_id));
     }
     const radiusTwo = books.files.find(f => f.name.endsWith('.ged')).bytes.toString();
     for (const [index, expected] of [outputs[platform], radiusOne, radiusTwo].entries()) {
@@ -875,7 +990,7 @@ for (const platform of ['tg', 'vk']) {
     assert.match(preview, /^2 Павел I[^\n]*\n#not for cut and graft\n[\s\S]*✂️$/);
     assert.ok(preview.length <= 4000 && longText.length > 4000);
 
-    const wait = platform === 'vk' ? ['!wait 700'] : [];
+    const wait = platform === 'vk' ? ['!wait 3500'] : [];
     const formats = run(platform, 'live-format-flags', [...setup, '/', tap, ...wait,
         ...bundle, '/HtMl1@lunarreturns_bot', tap, ...wait,
         '/gedcom0', '/pdf0', '/epub0', tap, ...wait, '/html0', tap]);
@@ -936,10 +1051,10 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(replyHtml[0].bytes.equals(replyHtml[3].bytes), 'The focus button and reply must export the same HTML');
     assert.ok(readHtml(platform, replies.files.at(-1), chatTitle).bytes.equals(mixedHtml.bytes), 'One-shot HTML ignores flags');
     if (platform === 'tg') {
-        const docs = [...formats.events, ...replies.events].filter(e => e.method === 'sendDocument'
-            && e.params.document.filename.endsWith('.html'));
+        const docs = [...formats.events, ...replies.events].filter(e => e.params.document?.filename.endsWith('.html'));
         assert.equal(docs.length, 7);
-        assert.ok(docs.every(e => e.params.document.type === 'text/html' && e.params.reply_parameters?.message_id));
+        assert.ok(docs.every(e => e.params.document.type === 'text/html' && (e.method === 'editMessageMedia'
+            ? e.params.message_id : e.params.reply_parameters?.allow_sending_without_reply === false)));
     }
     htmlOutputs[platform] = [mixedHtml.bytes, ...replyHtml.slice(0, 2).map(html => html.bytes)];
 
