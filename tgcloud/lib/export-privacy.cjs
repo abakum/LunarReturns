@@ -7,7 +7,7 @@ const deathTags = new Set(['DEAT', 'BURI', 'CAUS']);
 function exportPrivacy([people, families], currentYear = new Date().getFullYear()) {
     const protectedPeople = new Set(people.filter(p => {
         if (p.dd || p.dp || p.dabt === DEAT_Y_ABT) return false;
-        if (p.d && (p.abt ?? 0) < 15 && Number(p.d.slice(0, 4)) + LIFESPAN_YEARS <= currentYear) return false;
+        if (p.d && Number(p.d.slice(0, 4)) + LIFESPAN_YEARS <= currentYear) return false;
         return !(p.note || '').split('^').some(part => {
             const tag = parseEventNote(part)?.tag;
             return deathTags.has(tag);

@@ -246,7 +246,8 @@ function checkHiddenExports() {
         '3 MAP', '4 LATI N48.466825', '4 LONG E33.821283', '2 NOTE PRIVATEEVENT',
         '0 @DEAD@ INDI', '1 NAME Живой', '1 SEX F', '1 BIRT', '2 DATE 6 FEB 1980', '1 DEAT y', '2 PLAC Death Town',
         '0 @STUB@ INDI', '1 NAME Бездатный', '1 SEX F', '1 NOTE PRIVATESTUB',
-        '0 @EST@ INDI', '1 NAME Оценка', '1 BIRT', '2 DATE EST 4 MAR 1880', '1 NOTE PRIVATEEST',
+        '0 @EST@ INDI', '1 NAME Оценка', '1 SEX M', '1 BIRT', '2 DATE EST 4 MAR 1736', '1 NOTE PUBLICEST',
+        '0 @OLDEST@ INDI', '1 NAME Предок без даты', '1 SEX F', '1 NOTE PUBLICANCESTOR',
         '0 @OLD@ INDI', '1 NAME Век', '1 BIRT', `2 DATE 7 NOV ${year - 100}`, '1 NOTE PUBLICCENTURY',
         '0 @YOUNG@ INDI', '1 NAME Безвек', '1 BIRT', `2 DATE ABT DEC ${year - 99}`, '1 NOTE PRIVATE99',
         '0 @YEAR@ INDI', '1 NAME Только год', '1 BIRT', '2 DATE 2001',
@@ -254,23 +255,27 @@ function checkHiddenExports() {
         '0 @CAUSE@ INDI', '1 NAME Причина', '1 BIRT', '2 DATE 7 FEB 1990', '1 DEAT', '2 CAUS Public cause',
         '0 @F1@ FAM', '1 HUSB @LIVE@', '1 WIFE @STUB@', '1 MARR', '2 DATE CAL 18 AUG 2018',
         '2 PLAC Wedding Town', '2 NOTE PRIVATEWEDDING', '1 NOTE PRIVATEFAMILY',
-        '0 @F2@ FAM', '1 HUSB @LIVE@', '1 WIFE @DEAD@', '1 DIV', '2 DATE AFT 19 SEP 2020', '0 TRLR',
+        '0 @F2@ FAM', '1 HUSB @LIVE@', '1 WIFE @DEAD@', '1 DIV', '2 DATE AFT 19 SEP 2020',
+        '0 @F3@ FAM', '1 HUSB @EST@', '1 WIFE @OLDEST@', '1 MARR', '2 DATE 5 MAY 1756',
+        '1 NOTE PUBLICOLDFAMILY', '0 TRLR',
     ].join('\n'));
 
-    const exact = /PRIVATE\w+|00:47|2000-01-01|1999-12-31|2003-04-08|2016-05-09|2018-08-18|2020-09-19|1880-03-04|1 JAN 2000|8 APR 2003|9 MAY 2016|18 AUG 2018|19 SEP 2020|4 MAR 1880|ABT DEC \d{4}/;
+    const exact = /PRIVATE\w+|00:47|2000-01-01|1999-12-31|2003-04-08|2016-05-09|2018-08-18|2020-09-19|1 JAN 2000|8 APR 2003|9 MAY 2016|18 AUG 2018|19 SEP 2020|ABT DEC \d{4}/;
     const attachment = (result, suffix) => {
         const files = result.files.filter(f => f.name.endsWith(suffix) && !f.name.endsWith('-old.ged'));
         assert.equal(files.length, 1, result.log);
         return files[0];
     };
     const texts = result => result.events.map(e => e.params?.text ?? e.params?.message ?? '').join('\n');
+    const pdfAnnotations = pdf => [...pdf.bytes.toString('latin1').matchAll(/<FEFF([a-f0-9]+)>/gi)]
+        .map(([, data]) => Buffer.from(data, 'hex').swap16().toString('utf16le')).join('\n');
     const tap = ([, n, b]) => `/${n} ${b}`;
     const checkGed = text => {
         const ged = parseGedcom(text);
         const byId = id => ged.indis.find(p => p.__xref === id);
         for (const [id, expected] of [
-            ['LIVE', ['2000-01-01', 2]], ['DEAD', ['1980-02-06', undefined]], ['EST', ['1880-01-01', 17]],
-            ['STUB', ['1999-01-01', 17]],
+            ['LIVE', ['2000-01-01', 2]], ['DEAD', ['1980-02-06', undefined]], ['EST', ['1736-03-04', 15]],
+            ['STUB', ['1999-01-01', 17]], ['OLDEST', ['1736-03-04', 15]],
             ['OLD', [`${year - 100}-11-07`, undefined]], ['YOUNG', [`${year - 99}-01-01`, 5]],
             ['YEAR', ['2001-01-01', 2]], ['YEARABT', ['2002-01-01', 5]],
             ['CAUSE', ['1990-02-07', undefined]],
@@ -286,6 +291,9 @@ function checkHiddenExports() {
         assert.match(text, /1 DEAT Y\n2 PLAC Death Town/);
         assert.equal(byId('DEAD').deat.date, undefined);
         assert.match(text, /PUBLICCENTURY/);
+        assert.match(text, /2 DATE EST 4 MAR 1736\n1 NOTE PUBLICEST/);
+        assert.match(text, /2 DATE EST 4 MAR 1736\n1 NOTE PUBLICANCESTOR/);
+        assert.match(text, /2 DATE 5 MAY 1756\n1 NOTE PUBLICOLDFAMILY/);
         assert.match(text, /2 CAUS Public cause/);
         assert.doesNotMatch(text, /^2 DATE (?:\w+ )?\d{4}-$/m);
         assert.doesNotMatch(text, exact);
@@ -304,7 +312,8 @@ function checkHiddenExports() {
             assert.equal(births.YEAR, '2001');
             assert.equal(births.YEARABT, '2002?');
             assert.equal(births.YOUNG, `${year - 99}-`);
-            assert.equal(births.EST, '1880-');
+            assert.equal(births.EST, '1736-03-04~');
+            assert.equal(births.OLDEST, '1736-03-04~');
             assert.equal(births.STUB, '1999-', 'Import assigned a day-precision EST date to this spouse');
             assert.ok(annotations.DEAD.some(row => row.xref === 'LIVE' && /2000-$/.test(row.text)));
         }
@@ -320,6 +329,7 @@ function checkHiddenExports() {
         const full = attachment(base, '.ged').bytes.toString();
         assert.match(full, /1 JAN 2000\n3 TIME 00:47/);
         assert.match(full, /PRIVATEBIRTH/);
+        assert.match(full, /2 DATE EST 4 MAR 1736\n1 NOTE PUBLICANCESTOR/);
         assert.match(texts(base), /\(hide=0\)[\s\S]*\(hide=1\)/);
         assert.doesNotMatch(texts(base), /Ничего не найдено/);
         const resume = { ...quick, database: 'hide-baseline', fresh: false };
@@ -352,8 +362,7 @@ function checkHiddenExports() {
         assert.match(pdfText, /2000-/);
         assert.doesNotMatch(pdfText, exact);
         const rawPdf = pdf.bytes.toString('latin1');
-        const utf16 = [...rawPdf.matchAll(/<FEFF([a-f0-9]+)>/gi)]
-            .map(([, data]) => Buffer.from(data, 'hex').swap16().toString('utf16le')).join('\n');
+        const utf16 = pdfAnnotations(pdf);
         assert.match(utf16, /Живой 2000-/);
         assert.match(utf16, /Wedding Town/);
         assert.doesNotMatch(utf16, exact);
@@ -362,6 +371,17 @@ function checkHiddenExports() {
             .map(e => [e.params.caption, e.params.document?.filename, e.params.title].join(' ')).join('\n');
         assert.match(descriptions, /1 Живой 2000-/);
         assert.doesNotMatch(descriptions, exact);
+
+        const historical = run(platform, 'hide-historical', [`!ged ${source}`, '/2 2', '/hide1',
+            '/Предок без даты 1736-03-04~', '>6 /epub1', '>6 /pdf1'], '', quick);
+        const historicalBook = attachment(historical, '.epub');
+        const historicalPdf = attachment(historical, '.pdf');
+        for (const file of [historicalBook, historicalPdf]) assert.match(file.name, /^1 Предок без даты 1736-03-04\./);
+        const historicalPayload = readBook(historicalBook);
+        assert.equal(historicalPayload.heroXref, 'OLDEST');
+        assert.equal(historicalPayload.births.OLDEST, '1736-03-04~');
+        assert.match(historicalPayload.gedcom, /2 DATE EST 4 MAR 1736\n1 NOTE PUBLICANCESTOR/);
+        assert.match(pdfAnnotations(historicalPdf), /Предок без даты 1736-03-04~\nPUBLICANCESTOR/);
 
         const menu = run(platform, 'hide-menu', ['/'], '', resume);
         const chatButton = [...menu.log.matchAll(/\[(\d+)\.(\d+)\] 🧬/g)].at(-1);
@@ -378,6 +398,7 @@ function checkHiddenExports() {
         assert.deepEqual([livingRow.rec.d, livingRow.rec.plac], ['2000-01-01', 'UTC+5']);
         assert.match(flat, /Смерть: Y/);
         assert.match(flat, /2018= \(Wedding Town\)/);
+        assert.match(flat, /Предок без даты(?: ~OLDEST)? 1736-03-04~[^\n]*PUBLICANCESTOR/);
         assert.doesNotMatch(flat, exact);
         assert.match(texts(dna), /2020-09-19>/, 'DNA chat preview still has original dates');
 

@@ -17,6 +17,26 @@ import './a3-list-check.mjs';
 import { chatPersonKey, findPersonSearch } from '../tgcloud/lib/text.cjs';
 import { createFlatAnnotationScope, datelessFocusList, datelessSearchLine, parseSearchQuery } from '../tgcloud/lib/flat.cjs';
 import { prepareXrefChart } from '../tgcloud/lib/annotations.cjs';
+import { exportPrivacy } from '../tgcloud/lib/export-privacy.cjs';
+
+{
+    const people = [
+        { key: 'old-est-day', d: '1736-03-04', abt: 15 },
+        { key: 'old-est-month', d: '1926-12-01', abt: 16 },
+        { key: 'old-est-year', d: '1926-01-01', abt: 17 },
+        { key: 'recent-est', d: '1927-01-01', abt: 15 },
+        { key: 'undated', d: null },
+        { key: 'old-exact', d: '1926-12-31' },
+        { key: 'known-dead', d: '1999-01-01', dd: '2020-01-01' },
+    ];
+    const privacy = exportPrivacy([people, [
+        { xref: 'old-family', hKey: 'old-exact', wKey: 'old-est-day' },
+        { xref: 'mixed-family', hKey: 'old-est-day', wKey: 'recent-est' },
+    ]], 2026);
+    assert.deepEqual(people.filter(p => privacy.person(p.key)).map(p => p.key), ['recent-est', 'undated']);
+    assert.equal(privacy.family('old-family'), false);
+    assert.equal(privacy.family('mixed-family'), true);
+}
 
 {
     const parent = { key: 'I42', name: 'Бездатный ~I42', sex: 'M', nameOnly: true };
