@@ -2,8 +2,8 @@
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
-const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, chatSwitchText, exportReplyRadius, helpText } = require('../../tgcloud/lib/text.cjs');
-const { focusDepth, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
+const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, exportReplyRadius, helpText } = require('../../tgcloud/lib/text.cjs');
+const { COMMAND_MAX_RADIUS, focusDepth, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
 
 // «Начать» (payload {"command":"start"}) работает как «/»
 const isStart = (text, payload) => {
@@ -80,8 +80,9 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             return;
         }
         const exportCommand = TREE_EXPORT_COMMAND.exec(text.trim());
-        const scopedCommand = isStart(text, payload) || exportCommand
-            || /^\/(?:bell[1-5]?|links)(?:@\S+)?$/i.test(text.trim())
+        const bm = BELL_COMMAND.exec(text.trim());
+        const scopedCommand = isStart(text, payload) || exportCommand || bm
+            || /^\/links(?:@\S+)?$/i.test(text.trim())
             || text.trim().toLowerCase() === "связи";
         let ged;
         const getGed = async () => ged === undefined ? (ged = await parseImport(peerId, 'parse_gedcom', text)) : ged;
@@ -136,7 +137,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                     return;
                 }
                 const pairs = linkPairs(peerId), spouses = focusSpousePairs(peerId);
-                const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey));
+                const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
                 const head = focusHead(skey, r, resolved.dd, resolved.dabt);
                 if (format === 'pdf') {
                     await sendPdf(peerId, head, skey, r, msgId, convMsgId, hero.xref);
@@ -180,7 +181,6 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         // /bellN (в ответ на триггер): список родни в радиусе N — как тап 🔔 на
         // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
         // отрезаем (целые строки)
-        const bm = t.match(/^\/bell([1-5])?(?:@\S+)?$/);
         if (bm) {
             const sent = await messagesSend(peerId, "🔔⏳", msgId, convMsgId);
             const finish = async text => {
@@ -197,7 +197,8 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                 if (rec) {
                     const skey = rec.n + " " + rec.d; // показанный ключ → хранимый
                     // как тап: радиус не глубже имеющихся связей
-                    const r = normalizeFocusRadius(radius, focusDepth(linkPairs(peerId), focusSpousePairs(peerId), skey));
+                    const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), skey, radius);
+                    const r = normalizeFocusRadius(radius, depth, COMMAND_MAX_RADIUS);
                     const txt = await focusText(peerId, skey, r, rec.dd);
                     await finish(txt);
                     console.log("bell text:", skey, "радиус", r, "peer", peerId);

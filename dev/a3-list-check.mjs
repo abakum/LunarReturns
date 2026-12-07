@@ -149,6 +149,11 @@ function checkCanon(tag) {
     assert.equal(tree.normalizeFocusRadius(5, 2), 2);
     assert.equal(tree.normalizeFocusRadius(0, 0), 1);
     assert.equal(tree.normalizeFocusRadius(8, 9), 5);
+    const deepPairs = Array.from({ length: 10 }, (_, i) => [String(i), String(i + 1)]);
+    assert.equal(tree.focusDepth(deepPairs, [], '0'), 5);
+    assert.equal(tree.focusDepth(deepPairs, [], '0', tree.COMMAND_MAX_RADIUS), 9);
+    assert.equal(tree.normalizeFocusRadius(9, 7, tree.COMMAND_MAX_RADIUS), 7);
+    assert.equal(tree.normalizeFocusRadius(10, 10, tree.COMMAND_MAX_RADIUS), 9);
     for (let radius = 1; radius <= 5; radius++) {
         assert.equal(tree.normalizeFocusRadius(radius, 5), radius);
         assert.equal(tree.normalizeFocusRadius(radius, 2), Math.min(radius, 2));

@@ -148,6 +148,12 @@ try {
     for (const name of ['hide0', 'HiDe1', 'HIDE1@lunarreturns_bot']) assert.equal(chatPersonKey(name), null);
     assert.equal(resolveReplyRecord(records, 'Hero 1950-01-01'), records[0]);
     assert.equal(resolveReplyRecord(records, '1 Hero 1950-01-01', true), records[0]);
+    assert.equal(resolveReplyRecord(records, '9 Hero 1950-01-01', true), records[0]);
+    assert.equal(replyHeader('9 Hero 1950-01-01'), '9 Hero 1950-01-01');
+    for (const command of ['bell', 'gedcom', 'epub', 'pdf', 'html']) {
+        assert.equal(chatPersonKey(command + '9'), null);
+        assert.equal(chatPersonKey(command + '10'), '/' + command + '10');
+    }
     assert.equal(resolveReplyRecord(records, 'Hero 1950-01-01 76\n♑#знак\n#1950г тест', true), records[0]);
     for (const text of ['Древо чата\nHero 1950-01-01', '#not for cut and graft\n-Hero 1950-01-01', '', 'Hero'])
         assert.equal(replyHeader(text, true), null);

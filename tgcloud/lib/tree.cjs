@@ -8,8 +8,10 @@ const { kinLabel } = require('./kinship.cjs');
 const { eventDate } = require('./text.cjs');
 const { newStyleDate } = require('./religion.cjs');
 
-function normalizeFocusRadius(radius, depth) {
-    return Math.min(5, Math.max(1, Number(radius) || 1), Math.max(1, depth));
+const COMMAND_MAX_RADIUS = 9;
+
+function normalizeFocusRadius(radius, depth, maxRadius = 5) {
+    return Math.min(maxRadius, Math.max(1, Number(radius) || 1), Math.max(1, depth));
 }
 
 function focusListMessage(head, body) {
@@ -21,10 +23,10 @@ function focusListMessage(head, body) {
     return head + (shown ? "\n" + shown : "");
 }
 
-function focusDepth(pairs, spousePairs, key) {
+function focusDepth(pairs, spousePairs, key, maxRadius = 5) {
     let m = 0;
-    for (const d of focusGraphDist(pairs, spousePairs, key, 5).values())
-        if (d > m) { m = d; if (m >= 5) return 5; }
+    for (const d of focusGraphDist(pairs, spousePairs, key, maxRadius).values())
+        if (d > m) { m = d; if (m >= maxRadius) return maxRadius; }
     return m;
 }
 
@@ -451,4 +453,4 @@ function familyXref(rows, mx, fx, alias, date, used) {
 }
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { isExactEvent, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations };

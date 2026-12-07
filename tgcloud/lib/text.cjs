@@ -20,7 +20,7 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "/today — события сегодня (МСК).\n"
     + "/bell — список событий, /gedcom — древо: в ответ на событие — родня героя, без ответа — весь чат. /bell2 и /gedcom2 — радиус 2.\n"
     + "/bell0 и /bell1 без ответа выключают и включают ежедневные оповещения о годовщинах, не затрагивая религиозные дни и список 🔔.\n"
-    + "/epub, /pdf и /html — древо одним файлом. В ответ на фокус /gedcom, /epub, /pdf и /html берут радиус из заголовка, иначе 1; суффикс 1–5 в ответе задаёт радиус явно.\n"
+    + "/epub, /pdf и /html — древо одним файлом. В ответ на запись или фокус у /bell, /gedcom, /epub, /pdf и /html суффикс 1–9 задаёт радиус (например, /html9). Без суффикса экспорты берут радиус из заголовка, иначе 1; /bell берёт 1. Без ответа суффиксы 2–9 не ограничивают выдачу по чату.\n"
     + "🧬 по умолчанию показывает только роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
@@ -64,12 +64,15 @@ function findShownRecord(records, key) {
         || r.d === m[2].replace(/[._]/g, "-") + m[3])) || null;
 }
 
+const replyAnchor = prefix => new RegExp('^(?:' + prefix + ' )?([^\\n]+?)\\s+(\\d{4}(?:[-._]\\d{2}(?:[-._]\\d{2})?)?[?=<>~]?)(?=\\s|$)');
+const botReplyAnchor = replyAnchor('[1-9]'), userReplyAnchor = replyAnchor('[1-5]');
+
 // Only the first line is an anchor, never a person inside a list or document.
 function replyHeader(text, bot = false) {
     const lines = String(text || "").split(/\r?\n/);
-    const focus = /^[1-5] /.test(lines[0]);
+    const focus = /^[1-9] /.test(lines[0]);
     if (bot && !focus && !lines.some((line, i) => i > 0 && /^#\d{4}г\s/.test(line))) return null;
-    const m = lines[0].match(/^(?:[1-5] )?([^\n]+?)\s+(\d{4}(?:[-._]\d{2}(?:[-._]\d{2})?)?[?=<>~]?)(?=\s|$)/);
+    const m = lines[0].match(bot ? botReplyAnchor : userReplyAnchor);
     return m && m[1].trim() + " " + m[2];
 }
 
@@ -88,15 +91,16 @@ function resolveReplyRecord(records, text, bot = false, context = null) {
     return rec;
 }
 
-const TREE_EXPORT_COMMAND = /^\/(gedcom|epub|pdf|html)([1-5])?(?:@\S+)?$/i;
+const TREE_EXPORT_COMMAND = /^\/(gedcom|epub|pdf|html)([1-9])?(?:@\S+)?$/i;
+const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
 const CHAT_SWITCH_COMMAND = /^\/(gedcom|pdf|epub|html|bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
 function chatPersonKey(name, date, abt) {
     if (!name || name !== name.trim() || /^[\/+\-=]/.test(name) || /[#\x00-\x1f\x7f\u2028\u2029]/.test(name)) return null;
     const query = '/' + name + (date != null ? ' ' + approxOut(date, abt) : '');
-    if (TREE_EXPORT_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
-        || /^\/(?:start|today|bell[1-5]?|links|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
+    if (TREE_EXPORT_COMMAND.test(query) || BELL_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
+        || /^\/(?:start|today|links|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
     return query;
 }
 
@@ -125,9 +129,9 @@ function chatSwitchText(key, enabled) {
 }
 
 function exportReplyRadius(suffix, botReplyText) {
-    return Number(suffix || /^([1-5]) /.exec(botReplyText ?? '')?.[1] || 1);
+    return Number(suffix || /^([1-9]) /.exec(botReplyText ?? '')?.[1] || 1);
 }
 
 module.exports = { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, findShownRecord, replyHeader, resolveReplyRecord,
-    TREE_EXPORT_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
+    TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
     chatPersonKey, findPersonSearch };

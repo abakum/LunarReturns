@@ -5,8 +5,8 @@ import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '..
 import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
-import { normalizeFocusRadius, focusListMessage, focusSearch, searchChain, searchRadius, searchProgressHead, prepareReplySearch } from '../lib/tree.cjs';
-import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, exportReplyRadius,
+import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch, searchChain, searchRadius, searchProgressHead, prepareReplySearch } from '../lib/tree.cjs';
+import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
     CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch } from '../lib/text.cjs';
 import {
     helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayText, jubileeMarkup, sendLong,
@@ -315,8 +315,9 @@ export default async function (message, ctx) {
     }
 
     const exportCommand = TREE_EXPORT_COMMAND.exec(text);
-    const scopedCommand = start || text === "/" || exportCommand
-        || /^\/(?:bell[1-5]?|links)(?:@\S+)?$/i.test(text)
+    const bm = BELL_COMMAND.exec(text);
+    const scopedCommand = start || text === "/" || exportCommand || bm
+        || /^\/links(?:@\S+)?$/i.test(text)
         || text.toLowerCase() === "связи";
     const searchInput = /^\//.test(text.split(/\r?\n/).find(l => l.trim() && !l.trimStart().startsWith('#')) || "");
     const anchorInput = !searchInput && (text.split(/\r?\n/).some(l => /^\s*[-+=]/.test(l))
@@ -361,7 +362,6 @@ export default async function (message, ctx) {
     // /bellN (в ответ на триггер): список родни в радиусе N — как тап 🔔 на
     // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
     // отрезаем (целые строки)
-    const bm = text.match(/^\/bell([1-5])?(?:@\S+)?$/i);
     if (bm) {
         const hold = await api.sendMessage({ chat_id: chatId, text: "🔔⏳",
             reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
@@ -374,10 +374,10 @@ export default async function (message, ctx) {
                 const skey = rec.n + " " + rec.d; // показанный ключ → хранимый
                 // как тап: радиус не глубже имеющихся связей
                 const pairs = await linkPairs(chatId);
-                const r = normalizeFocusRadius(radius, focusDepth(pairs, await focusSpousePairs(chatId), skey));
+                const spPairs = await focusSpousePairs(chatId);
+                const r = normalizeFocusRadius(radius, focusDepth(pairs, spPairs, skey, radius), COMMAND_MAX_RADIUS);
                 const sexMap = new Map((await personRows(chatId))
                     .map(rw => [rw.n + " " + rw.d, rw.sex ?? null]));
-                const spPairs = await focusSpousePairs(chatId);
                 // уровневый радиус («жизненный»: кровь 1, брак 1, полнокровный
                 // сиблинг 1); супруги — по лимиту слов ярлыка (fynny)
                 const keys = focusListKeys(pairs, spPairs, skey, r,
@@ -421,7 +421,7 @@ export default async function (message, ctx) {
                 return;
             }
             const pairs = await linkPairs(chatId), spouses = await focusSpousePairs(chatId);
-            const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey));
+            const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
                 await sendPdf(chatId, head, skey, r, message.message_id, hero.xref);

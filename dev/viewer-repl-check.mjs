@@ -169,10 +169,10 @@ function readBook(book) {
     for (let at = bytes.readUInt32LE(bytes.length - 6); bytes.readUInt32LE(at) === 0x02014b50;) {
         const nameLength = bytes.readUInt16LE(at + 28);
         if (bytes.subarray(at + 46, at + 46 + nameLength).toString() === 'EPUB/' + filename) {
-            assert.ok(bytes.readUInt16LE(at + 8) & 0x0800);
+            assert.equal(!!(bytes.readUInt16LE(at + 8) & 0x0800), /[^\x00-\x7f]/.test(filename));
             assert.equal(bytes.readUInt16LE(at + 10), 8, 'XHTML must be Deflate-compressed');
             const local = bytes.readUInt32LE(at + 42);
-            assert.ok(bytes.readUInt16LE(local + 6) & 0x0800);
+            assert.equal(!!(bytes.readUInt16LE(local + 6) & 0x0800), /[^\x00-\x7f]/.test(filename));
             const start = local + 30 + bytes.readUInt16LE(local + 26) + bytes.readUInt16LE(local + 28);
             xhtml = inflateRawSync(bytes.subarray(start, start + bytes.readUInt32LE(at + 20))).toString();
             break;
@@ -208,8 +208,8 @@ function readHtml(platform, file, title) {
         const name = Buffer.from(title + '.html');
         assert.deepEqual(bytes.subarray(30, 30 + length), name);
         assert.deepEqual(bytes.subarray(central + 46, central + 46 + bytes.readUInt16LE(central + 28)), name);
-        assert.ok(bytes.readUInt16LE(6) & 0x0800);
-        assert.ok(bytes.readUInt16LE(central + 8) & 0x0800);
+        assert.equal(!!(bytes.readUInt16LE(6) & 0x0800), /[^\x00-\x7f]/.test(title));
+        assert.equal(!!(bytes.readUInt16LE(central + 8) & 0x0800), /[^\x00-\x7f]/.test(title));
         assert.equal(bytes.readUInt16LE(8), 8);
         assert.equal(bytes.readUInt16LE(central + 10), 8, 'HTML must be Deflate-compressed');
         const start = 30 + length + bytes.readUInt16LE(28);
@@ -645,6 +645,66 @@ for (const platform of ['tg', 'vk']) {
         console.log(platform + ': command loading indicators and cleanup OK');
         continue;
     }
+    const deepGed = path.join(tmp, 'command-radii.ged');
+    const ancestor = i => 'Ancestor' + String(i).padStart(2, '0');
+    const ancestors = Array.from({ length: 10 }, (_, i) => ancestor(i + 1));
+    fs.writeFileSync(deepGed, ['0 HEAD', '1 CHAR UTF-8',
+        ...['RadiusHero', ...ancestors, 'Unrelated'].flatMap((name, i) =>
+            [`0 @I${i}@ INDI`, `1 NAME ${name}`, '1 SEX M', '1 BIRT', `2 DATE 1 JAN ${2000 - i * 25}`]),
+        ...ancestors.flatMap((_, i) => [`0 @F${i}@ FAM`, `1 HUSB @I${i + 1}@`, `1 CHIL @I${i}@`]),
+        '0 TRLR', ''].join('\r\n'));
+    const commandSetup = ['!ged ' + deepGed, '/2 2', '/RadiusHero', '>4 /BeLl9@lunarreturns_bot', '/Unrelated'];
+    const radiusProbe = run(platform, 'command-radius-probe', commandSetup, '', { vkWait: 0 });
+    const bellAnchor = radiusProbe.log.match(/^\[(\d+)\][^\n]*\n +9 RadiusHero 2000-01-01/m)?.[1];
+    assert.ok(bellAnchor, radiusProbe.log);
+    assert.match(radiusProbe.log, /\[4\.\d+\] 5(?:️⃣)?(?=\s|$)/u);
+    assert.doesNotMatch(radiusProbe.log, /\[4\.\d+\] [6-9](?:️⃣)?(?=\s|$)/u);
+    const shortAnchor = radiusProbe.log.match(/^\[(\d+)\] sendMessage:[^\n]*\n +Unrelated /m)?.[1];
+    assert.ok(shortAnchor, radiusProbe.log);
+
+    const formatsByExtension = { gedcom: '.ged', epub: '.epub', pdf: '.pdf', html: platform === 'tg' ? '.html' : '.zip' };
+    const commands = ['bell', ...Object.keys(formatsByExtension)];
+    const radii = run(platform, 'command-radii', [...commandSetup,
+        ...[5, 6, 7, 8, 9].flatMap(r => commands.map(c => `>${r === 6 ? bellAnchor : 4} /${c}${r}`)),
+        `>${bellAnchor} /html`, `>${bellAnchor} /bell`, `>${shortAnchor} /bell9`, '>4 /html#1 /fynny0',
+        ...commands.flatMap(c => [`/${c}9`, `>1 /${c}9`, `>4 /${c}10`]), '>1 /html0'], '', { vkWait: 0 });
+    const bellTexts = radii.events.filter(e => e.method === editMethod).map(messageText);
+    const assertMembers = (text, radius, wholeChat = false) => {
+        assert.match(text, /\bRadiusHero\b/);
+        for (let i = 1; i <= 10; i++) {
+            const re = new RegExp(`\\b${ancestor(i)}\\b`);
+            if (i <= radius) assert.match(text, re);
+            else assert.doesNotMatch(text, re);
+        }
+        if (wholeChat) assert.match(text, /\bUnrelated\b/);
+        else assert.doesNotMatch(text, /\bUnrelated\b/);
+    };
+    for (const r of [1, 5, 6, 7, 8, 9]) {
+        const text = bellTexts.find(text => text.startsWith(`${r} RadiusHero 2000-01-01\n`));
+        assert.ok(text, radii.log);
+        assertMembers(text, r);
+    }
+    assertMembers(bellTexts.find(text => !/^\d /.test(text) && text.includes('Unrelated')), 10, true);
+    assert.ok(bellTexts.some(text => text.startsWith('1 Unrelated ')), radii.log);
+    assert.equal((radii.log.match(/Не удалось найти цитируемую запись/g) || []).length, commands.length);
+    assert.match(radii.log, /Отправьте переключатель без ответа/);
+    assert.ok(bellTexts.some(text => text.startsWith('/html#1 /fynny0\n') && text.includes('Ничего не найдено')), radii.log);
+    assert.doesNotMatch(radii.log, /Ежедневные оповещения о годовщинах (?:включены|выключены)|🧬 (?:GEDCOM|EPUB|PDF|HTML):/);
+    for (const [format, ext] of Object.entries(formatsByExtension)) {
+        const files = radii.files.filter(f => f.name.endsWith(ext));
+        assert.equal(files.length, format === 'html' ? 7 : 6, radii.log);
+        for (const [i, file] of files.entries()) {
+            const wholeChat = i === files.length - 1;
+            const r = wholeChat ? 10 : Math.min(i + 5, 9);
+            const title = wholeChat ? 'Древо чата' : `${r} RadiusHero 2000-01-01`;
+            const members = format === 'gedcom' ? file.bytes.toString()
+                : format === 'html' ? readHtml(platform, file, title).data.gedcom
+                : format === 'epub' ? readBook(file).gedcom
+                : execFileSync('pdftotext', ['-layout', '-', '-'], { input: file.bytes, encoding: 'utf8' });
+            assertMembers(members, r, wholeChat);
+        }
+    }
+    console.log(platform + ': five text commands at radii 5–9, reply inheritance and whole-chat routing: OK');
     const verifyMapBook = result => {
         const book = result.files.find(f => f.name.endsWith('.epub'));
         assert.ok(book, result.log);
