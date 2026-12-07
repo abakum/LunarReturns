@@ -192,9 +192,9 @@ async function txtDrop(chatId, doc, fromId, replyTo) {
 // (список 🔔, единственное попадание поиска) — сразу с панелью, не после тапа;
 // ng — вести тело с меткой «не для прививки» (перед головой: реплай на такое
 // сообщение прививкой не идёт); xref — для единых кнопок 👎/👀 (focusMarkup)
-async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null) {
+async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null, dabt) {
     // тело (список/гедком) — после тапа по кнопке; цифры радиуса — по глубине предков
-    const head = focusHead(key, radius, dd);
+    const head = focusHead(key, radius, dd, dabt);
     const first = await api.sendMessage({
         chat_id: chatId,
         // перелив с героем: порядок строк — герой, метка, тело
@@ -282,6 +282,15 @@ export default async function (message, ctx) {
             text: "Импорт: " + (trim ? "инициалы, без мест и примечаний." : "полные данные.") });
         return;
     }
+    const hm = text.match(/^\/hide([01])(?:@[a-z0-9_]+)?$/i);
+    if (hm) {
+        const hide = hm[1] === "1";
+        await patchSetting(chatId, 'hide', hide);
+        await api.sendMessage({ chat_id: chatId, text: hide
+            ? "Экспорт: даты живых только до года, без их примечаний. Сообщения и резерв остаются полными."
+            : "Экспорт: полные данные." });
+        return;
+    }
     const fm = text.match(/^\/fynny([01])(?:@[a-z0-9_]+)?$/i);
     if (fm) {
         const fynny = fm[1] === "1";
@@ -328,7 +337,7 @@ export default async function (message, ctx) {
             if (rec) {
                 // показанный ключ → хранимый
                 await sendFocus(message.chat, chatId, rec.n + " " + rec.d, 1, rec.dd, message.message_id,
-                    "", false, rec.xref ?? rec.fx ?? null);
+                    "", false, rec.xref ?? rec.fx ?? null, rec.dabt);
                 return;
             }
         }
@@ -377,7 +386,7 @@ export default async function (message, ctx) {
                 const body = focusListText(items, keys, skey, pairs,
                     spPairs, k => sexMap.get(k) ?? null, false, mmddToday(), r, (await getSettings(chatId)).fynny)
                     || "(в радиусе нет событий)";
-                await finish(focusListMessage(focusHead(skey, r, rec.dd), body));
+                await finish(focusListMessage(focusHead(skey, r, rec.dd, rec.dabt), body));
                 console.log("bell text:", skey, "радиус", r, "chat", chatId);
                 return;
             }
@@ -413,9 +422,9 @@ export default async function (message, ctx) {
             }
             const pairs = await linkPairs(chatId), spouses = await focusSpousePairs(chatId);
             const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey));
-            const head = focusHead(skey, r, resolved.dd);
+            const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
-                await sendPdf(chatId, head, skey, r, message.message_id);
+                await sendPdf(chatId, head, skey, r, message.message_id, hero.xref);
                 return;
             }
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
@@ -424,7 +433,7 @@ export default async function (message, ctx) {
                 await sendViewer(format, chatId, keys, head, skey, hero.xref, message.message_id);
                 return;
             }
-            await sendGedcom(chatId, keys, head, message.message_id);
+            await sendGedcom(chatId, keys, head, message.message_id, skey, resolved.xref ?? resolved.fx);
             console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
@@ -460,7 +469,7 @@ export default async function (message, ctx) {
         let key = null, head = "";
         if (resolved) {
             const rec = resolved;
-            if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd); } // показанный ключ → хранимый
+            if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
         }
         const ok = await sendFlatPack(chatId, key, head, message.message_id);
         if (!ok) await api.sendMessage({ chat_id: chatId, text: key ? "ветвь пуста" : "связей пока нет",

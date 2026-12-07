@@ -45,7 +45,7 @@ function annotationRow(text, note, events, birthDate, fieldStart = 0) {
     return links.length ? { text: text.trimEnd(), links } : { text: text.trimEnd() };
 }
 
-function createAnnotationRows(snapshot, pairs, spouses, chain) {
+function createAnnotationRows(snapshot, pairs, spouses, chain, privacy) {
     const [persons, fams] = snapshot;
     const byKey = new Map(persons.map(p => [p.key, p]));
     const { keysOf, labelOf } = createFlatAnnotationScope(snapshot, pairs, spouses);
@@ -75,7 +75,8 @@ function createAnnotationRows(snapshot, pairs, spouses, chain) {
                 marr: f.marr && { ...f.marr, plac: heroFamily ? f.marr.plac : null },
                 div: f.div && { ...f.div, plac: heroFamily ? f.div.plac : null } };
         }).filter(Boolean);
-        return flatTreeText(picked, families, true, true, key).map(({ prefix, text, person, family, nameLength }) => {
+        const projected = privacy ? privacy.rows([picked, families]) : [picked, families];
+        return flatTreeText(...projected, true, true, key).map(({ prefix, text, person, family, nameLength }) => {
             if (!person) return annotationRow(prefix + text, family?.eventNote, [
                 { tag: 'MARR', place: family?.marr?.plac, date: family?.marr?.d, abt: family?.marr?.abt },
                 { tag: 'DIV', place: family?.div?.plac, date: family?.div?.d, abt: family?.div?.abt },
@@ -87,14 +88,14 @@ function createAnnotationRows(snapshot, pairs, spouses, chain) {
                     { tag: 'DEAT', place: person.dp, date: person.dd, abt: person.dabt },
                 ], birthDate, prefix.length + nameLength), hero: true };
             }
-            return { prefix, text: person.name + (person.d != null ? ' ' + approxOut(person.d, person.abt) : ''),
+            return { prefix, text: person.name + (person.d != null ? ' ' + (person.hiddenBirth ?? approxOut(person.d, person.abt)) : ''),
                 xref: person.key, kinship: labelOf(key, person.key, chain) };
         });
     };
 }
 
-function createPdfAnnotationText(snapshot, pairs, spouses, chain) {
-    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain);
+function createPdfAnnotationText(snapshot, pairs, spouses, chain, privacy) {
+    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy);
     return ({ xref }) => rowsOf(xref).map(({ prefix = '', text, kinship, links = [] }) => {
         // Work backwards so the offsets still refer to the original text.
         for (const { end, href } of [...links].reverse()) {
@@ -116,7 +117,7 @@ function pdfPersonMetadata([persons, fams], heroKey, xref, radius) {
         subject: radius != null ? `Радиус родства ${radius}: ${rangeLevel(radius)}.` : '' };
 }
 
-function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radius, fynny) {
+function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radius, fynny, privacy) {
     const [persons, families] = snapshot;
     const picked = new Set(keys), byXref = new Map(persons.map(p => [p.key, p]));
     const scope = createFlatAnnotationScope(snapshot, pairs, spouses);
@@ -126,9 +127,10 @@ function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radiu
         const birth = byXref.get(b)?.d;
         if (birth) anchors.set(a, Number(birth.slice(0, 4)));
     }
-    const rows = persons.filter(p => picked.has(p.key) && (p.d || anchors.has(p.key)))
+    let rows = persons.filter(p => picked.has(p.key) && (p.d || anchors.has(p.key)))
         .map(p => ({ k: p.key, xref: p.key, name: p.name, birth: p.d ?? null, anchor: anchors.get(p.key),
-            death: p.dd ?? null, sex: p.sex, h: p.h, m: p.m, abt: p.abt ?? 0 }));
+            death: p.dd ?? null, dabt: p.dabt, sex: p.sex, h: p.h, m: p.m, abt: p.abt ?? 0 }));
+    if (privacy) rows = rows.map(privacy.row);
     const visible = new Set(rows.map(r => r.k));
     const links = [], marriages = [];
     for (const f of families) {
@@ -141,7 +143,7 @@ function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radiu
         sex: Object.fromEntries(persons.map(p => [p.key, p.sex])) };
     const model = chartModel(title, rows, links, rel, marriages);
     return { model, persons: rows.length, renderPdf() {
-        const annotations = createPdfAnnotationText(snapshot, pairs, spouses, fynny);
+        const annotations = createPdfAnnotationText(snapshot, pairs, spouses, fynny, privacy);
         const metadata = pdfPersonMetadata(snapshot, byXref.get(heroXref)?.name, heroXref, radius);
         return chartPdf(title, rows, links, chartFont(), rel, marriages, annotations, metadata, model);
     } };

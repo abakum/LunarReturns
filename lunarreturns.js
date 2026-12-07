@@ -51,7 +51,7 @@ const {
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     parseTrigger, decodeGedcom, parseGedcom, gedText, gedStats, gedFictiveDates, parseTreeLine, NOT_FOR_GRAFT, withGraftMark, parseTree, packToCsv, chatFlatArtifacts, trimImport } = reqLib("parse");
-const { mskGedcom } = reqLib("event-time");
+const { mskGedcom, DEAT_Y_ABT } = reqLib("event-time");
 
 
 // ============================== РЕЛИГИОЗНЫЕ ДНИ (общий модуль) ==============================
@@ -374,7 +374,7 @@ function applyTree(peerId, tree) {
             x = named.length === 1 ? named[0].xref : stubOf(peerId, rec.n);
             qr("UPDATE indi SET sex=?, note=COALESCE(?, note) WHERE chat=? AND xref=?",
                 p.sex || null, p.note || null, peerId, x);
-            if (rec.dd) qr('UPDATE indi SET deat_d=?,deat_h=?,deat_m=?,dsrc_h=?,dsrc_m=?,deat_plac=?,deat_abt=? WHERE chat=? AND xref=?',
+            if (rec.dd || rec.dabt === DEAT_Y_ABT) qr('UPDATE indi SET deat_d=?,deat_h=?,deat_m=?,dsrc_h=?,dsrc_m=?,deat_plac=?,deat_abt=? WHERE chat=? AND xref=?',
                 rec.dd, rec.dh ?? null, rec.dm ?? null, rec.dsrcH ?? null, rec.dsrcM ?? null, rec.plac2 ?? null, rec.dabt ?? 0, peerId, x);
         } else {
             const r = upsertPerson(peerId, Object.assign({ sex: p.sex, note: p.note }, rec));
@@ -1063,12 +1063,12 @@ function importGedcom(peerId, g) {
 
 const { createExportData, personFromRow } = reqVk('lib/export-data');
 
-function exportSnapshot(peerId) {
+function exportSnapshot(peerId, settings = getSettings(peerId)) {
     return {
         people: qa('SELECT * FROM indi WHERE chat=? ORDER BY rowid', peerId),
         families: qa('SELECT * FROM fam WHERE chat=? ORDER BY rowid', peerId),
         children: qa('SELECT * FROM chil WHERE chat=? ORDER BY rowid', peerId),
-        pairs: linkPairs(peerId), settings: getSettings(peerId),
+        pairs: linkPairs(peerId), settings,
     };
 }
 
@@ -1154,30 +1154,19 @@ function prepareChart(peerId, keys, title, heroKey, range, diagnose = false, fyn
 
 async function sendGedcom(peerId, keys, head, msgId, convMsgId, focus) {
     return sendExportFile(peerId, head, msgId, convMsgId, 'gedcom', { keys, ...focus },
-        content => [fileBaseOf(head) + '.ged', content], () => 'Не удалось выгрузить GEDCOM.');
+        (content, title) => [fileBaseOf(title) + '.ged', content], () => 'Не удалось выгрузить GEDCOM.');
 }
 
-async function sendPdf(peerId, head, heroKey, radius, msgId, convMsgId) {
-    return sendExportFile(peerId, head, msgId, convMsgId, 'pdf', { head, heroKey, radius },
-        pdf => [fileBaseOf(head) + '.pdf', pdf], e => e.message.startsWith('PDF: лимит ') ? e.message
+async function sendPdf(peerId, head, heroKey, radius, msgId, convMsgId, heroXref) {
+    return sendExportFile(peerId, head, msgId, convMsgId, 'pdf', { heroKey, radius, heroXref },
+        (pdf, title) => [fileBaseOf(title) + '.pdf', pdf], e => e.message.startsWith('PDF: лимит ') ? e.message
             : e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.' : 'Не удалось выгрузить PDF.');
-}
-
-function exportViewer(peerId, g, heroKey, heroXref, radius, s, chart) {
-    return exportData(peerId).exportViewer(g, heroKey, heroXref, radius, s, chart);
-}
-
-function exportChart(peerId, keys, head, heroKey, radius, s) {
-    const { epubChart } = reqLib('epub');
-    return epubChart(() => prepareChart(peerId,
-        heroKey ? focusKeys(linkPairs(peerId), heroKey, radius, focusSpousePairs(peerId)) : keys,
-        head.replace(/^\d\s+/, ''), heroKey, radius, false, s.fynny));
 }
 
 async function sendViewer(format, peerId, keys, head, heroKey, heroXref, msgId, convMsgId) {
     const label = format.toUpperCase();
     const radius = parseInt(head, 10) || 1;
-    return sendExportFile(peerId, head, msgId, convMsgId, format, { head, keys, heroKey, radius, heroXref, scoped: !!heroKey && !keys },
+    return sendExportFile(peerId, head, msgId, convMsgId, format, { keys, heroKey, radius, heroXref, scoped: !!heroKey && !keys },
         file => file, e => e.message.startsWith(label + ': лимит ') ? e.message : 'Не удалось выгрузить ' + label + '.');
 }
 
@@ -1185,9 +1174,10 @@ async function sendExportFile(peerId, head, msgId, convMsgId, op, input, toFile,
     return withWorkerIndicator(peerId, async (signal, progress, finish) => {
         let text = head, attachment;
         try {
-            const file = await runExportStep(peerId, op, input, undefined, signal, progress);
+            const { title, file } = await runExportStep(peerId, op, { ...input, head, publicExport: true }, undefined, signal, progress);
             signal?.throwIfAborted();
-            attachment = await vkUploadDoc(peerId, ...toFile(file));
+            text = title;
+            attachment = await vkUploadDoc(peerId, ...toFile(file, title));
         } catch (e) {
             signal?.throwIfAborted();
             console.error(op + ':', e.message);
@@ -1271,6 +1261,10 @@ async function runExportStep(peerId, op, input, payload, signal, progress) {
     const lease = await openExport(peerId, undefined, { ...input, manualCancel: !!signal }, { peer: peerId }, signal, progress);
     try {
         if (input.scoped) await lease.step('focus_keys');
+        if (input.publicExport) {
+            const title = await lease.step('public_head');
+            return { title, file: await lease.step(op, payload) };
+        }
         return await lease.step(op, payload);
     } finally { lease.release(); }
 }
@@ -1385,8 +1379,7 @@ function cancelDnaExport(peerId, cmid) {
 function openExport(peerId, settings, input, trace, signal, onProgress) {
     exportPool ??= createExportPool(LOG_VK_TIMINGS ? vkTiming : undefined, workerTestOptions);
     const started = performance.now();
-    const snapshot = exportSnapshot(peerId);
-    if (settings) snapshot.settings = settings;
+    const snapshot = exportSnapshot(peerId, settings);
     // Include variable-width text (especially notes), as well as a row overhead.
     let size = 0;
     for (const rows of [snapshot.people, snapshot.families, snapshot.children, snapshot.pairs]) {
@@ -1399,15 +1392,15 @@ function openExport(peerId, settings, input, trace, signal, onProgress) {
     return exportPool.open({ ...input, snapshot }, trace, signal, size, onProgress);
 }
 
-async function exportFocused(o, head, heroKey, radius, kb, dateless) {
-    return exportDna(o, head, heroKey, radius, kb, dateless);
+async function exportFocused(o, head, heroKey, radius, kb, dateless, heroXref = dateless?.heroXref) {
+    return exportDna(o, head, heroKey, radius, kb, dateless, heroXref);
 }
 
 async function exportWhole(o, kb) {
     await exportDna(o, 'Древо чата', null, null, kb);
 }
 
-async function exportDna(o, head, heroKey, radius, kb, dateless) {
+async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
     const peerId = o.peer_id;
     const focused = !!(heroKey || dateless);
     const s = getSettings(peerId);
@@ -1443,8 +1436,8 @@ async function exportDna(o, head, heroKey, radius, kb, dateless) {
             if (activeDnaExports.get(id) === control) activeDnaExports.delete(id);
             return;
         }
-        lease = await openExport(peerId, s, { head: dateless?.title ?? head, heroKey, radius, fullPack: !focused, manualCancel: true,
-            ...(dateless && { keys: dateless.keys, heroXref: dateless.heroXref }) }, trace, control.signal, onProgress);
+        lease = await openExport(peerId, s, { head: dateless?.title ?? head, heroKey, radius, heroXref,
+            fullPack: !focused, manualCancel: true, publicExport: true, keys: dateless?.keys }, trace, control.signal, onProgress);
         const pack = await lease.step(heroKey ? 'focus' : 'flat');
         if (control.signal.aborted) { lease.release(); return; }
         if (!focused) {
@@ -1477,7 +1470,7 @@ async function exportDna(o, head, heroKey, radius, kb, dateless) {
 
 async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
     const peerId = o.peer_id;
-    const base = fileBaseOf(offload?.dateless?.title ?? head);
+    const title = offload?.dateless?.title ?? head;
     const radius = heroKey ? parseInt(head, 10) || 1 : null;
     const max = 4000;
     const suffix = '\n✂️⏳' + (offload ? '........' : '');
@@ -1491,6 +1484,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
     const formats = ['epub', 'html'].filter(format => s[format]);
     const busy = overflow || s.gedcom || s.pdf || formats.length;
     const atts = [], errors = [];
+    let publicHead = title;
     const timing = LOG_VK_TIMINGS && { peer: peerId, cmid: o.conversation_message_id, event_id: o.event_id || o.id };
     const exportId = peerId + ':' + o.conversation_message_id;
     const token = offload?.control ?? Symbol();
@@ -1530,11 +1524,20 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
         const started = timing && performance.now();
         if (timing) vkTiming('export_start', timing);
         let ged, chart, viewer;
-        const getGed = () => ged ??= gedcomText(peerId, keys);
-        const getChart = () => chart ??= exportChart(peerId, keys, head, heroKey, radius, s);
+        let data, heroXref;
+        const getGed = () => ged ??= data.gedcomText(keys);
+        const getChart = () => chart ??= data.exportChart(keys, head, heroKey, radius, s.fynny, heroXref);
         let status = 'ok';
         try {
-            if (overflow) await publish('роспись', () => [base + '.ged.txt', '\uFEFF' + pack]);
+            if (busy && !offload) {
+                data = createExportData(exportSnapshot(peerId, s), true);
+                if (heroKey) heroXref = data.personsOf().find(r => pkey(r) === heroKey)?.xref
+                    ?? weddingRows(peerId).find(r => pkey(r) === heroKey)?.fx;
+            }
+            if (busy && s.hide) publicHead = offload ? await offload.lease.step('public_head') : data.publicHead(title, heroKey, heroXref);
+            const base = fileBaseOf(publicHead);
+            if (overflow) await publish('роспись', async () => [base + '.ged.txt', '\uFEFF' + (s.hide
+                ? offload ? await offload.lease.step('export_flat') : data.exportFlatText(keys) : pack)]);
             if (s.gedcom) await publish('GEDCOM', async () => [base + '.ged', offload ? await offload.lease.step('gedcom') : getGed()]);
             if (s.pdf) await publish('PDF', async () => {
                 try {
@@ -1545,7 +1548,8 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
                 } catch (e) {
                     const reason = e.message.replace(/^chart:\s*/, '');
                     if (reason !== 'персоны пусты') status = 'partial';
-                    if (isCurrent() && reason !== 'персоны пусты') await notice('💥 Диаграмма не построена: ' + reason);
+                    if (isCurrent() && reason !== 'персоны пусты') await notice('💥 Диаграмма не построена'
+                        + (!s.hide || reason.startsWith('PDF: лимит ') ? ': ' + reason : '.'));
                     return null;
                 }
             });
@@ -1553,11 +1557,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
                 if (offload) return offload.lease.step(format);
                 const g = getGed();
                 reqLib('epub').checkEpubLimit(g, format.toUpperCase());
-                if (!viewer) {
-                    const hero = heroKey ? personRows(peerId).find(r => pkey(r) === heroKey) : null;
-                    const heroXref = hero && g.split('\n').includes('0 @' + hero.xref + '@ INDI') ? hero.xref : null;
-                    viewer = exportViewer(peerId, g, heroKey, heroXref, radius, s, await getChart());
-                }
+                viewer ??= data.exportViewer(g, heroKey, heroXref, radius, s, await getChart());
                 return viewer(format);
             });
         } catch (e) {
@@ -1596,7 +1596,10 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
                     if (!isCurrent()) return;
                     await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: o.conversation_message_id,
                         message: text }).catch(e => console.error('DNA text edit:', e.message));
-                    if (isCurrent()) await messagesSend(peerId, text, 0, o.conversation_message_id, offload?.dateless ? null : kb, atts.join(','));
+                    if (isCurrent()) await messagesSend(peerId, text, 0, o.conversation_message_id, offload?.dateless ? null : kb,
+                        s.hide ? undefined : atts.join(','));
+                    if (isCurrent() && s.hide && atts.length)
+                        await messagesSend(peerId, publicHead, 0, o.conversation_message_id, undefined, atts.join(','));
                 }
             }
             if (isCurrent() && errorText && !inlineErrors) await notice(errorText);
@@ -2175,7 +2178,7 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg) {
 // подпись радиуса в тостах фокус-кнопок (цифры и 🧬) и в чарте у героя:
 const focusLabel = rangeLevel;
 // dd — дата смерти/развода, если есть; радиус — цифрой перед ключом
-const focusHead = (key, radius, dd) => String(radius) + " " + key + (dd ? " " + dd : "");
+const focusHead = (key, radius, dd, dabt) => String(radius) + " " + key + (dd && dabt !== DEAT_Y_ABT ? " " + dd : "");
 
 // A process-local capability binds every button to the message VK actually sent.
 // Entry eviction/restart fails closed; tree replacement and person removal revoke it.
@@ -2318,8 +2321,8 @@ function focusText(peerId, key, radius, dd, byFull = false, indicator) {
         { weddings: weddingRows(peerId), mmdd, byFull }, indicator);
 }
 
-async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd) {
-    const txt = focusHead(key, 1, dd); // тело (список/гедком) — после тапа по кнопке
+async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd, dabt) {
+    const txt = focusHead(key, 1, dd, dabt); // тело (список/гедком) — после тапа по кнопке
     const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
     const kb = await focusKeyboard(peerId, fromId, key, 1, depth);
     await messagesSend(peerId, txt, msgId, convMsgId, kb);
@@ -2378,7 +2381,7 @@ function resolveReply(peerId, reply) {
 async function sendTreeBackup(peerId) {
     if (!q1("SELECT xref FROM indi WHERE chat=? LIMIT 1", peerId)) return true;
     let g;
-    try { g = await computeExport(peerId, 'gedcom'); }
+    try { g = await computeExport(peerId, 'gedcom', { publicExport: false }); }
     catch (e) { if (isWorkerCancelled(e)) throw e; console.error('backup prepare:', e.message); return false; }
     const base = fileBaseOf("Гедком-древо чата");
     try {

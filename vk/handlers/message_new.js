@@ -60,6 +60,15 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (process.env.LOG_UPDATES) console.log("msg from", peerId, ":", text);
         if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
         if (date) markSeen(date);
+        const hidden = /^\/hide([01])(?:@[a-z0-9_]+)?$/i.exec(text.trim());
+        if (hidden) {
+            const enabled = hidden[1] === '1';
+            setChatSetting(peerId, 'hide', enabled);
+            await messagesSend(peerId, enabled
+                ? 'Экспорт: только годы событий потенциально живых и без свободных примечаний. Сообщения и резерв остаются полными.'
+                : 'Экспорт: полные данные.', msgId, convMsgId);
+            return;
+        }
         const setting = CHAT_SWITCH_COMMAND.exec(text.trim());
         if (setting && (!originalReply || setting[2] === "0")) {
             if (originalReply) await messagesSend(peerId, CHAT_SWITCH_REPLY_ERROR, msgId, convMsgId);
@@ -88,7 +97,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             if (resolved) {
                 const rec = resolved;
                 if (rec) {
-                    await sendFocus(peerId, rec.n + " " + rec.d, msgId, convMsgId, fromId, rec.dd);
+                    await sendFocus(peerId, rec.n + " " + rec.d, msgId, convMsgId, fromId, rec.dd, rec.dabt);
                     return;
                 }
             }
@@ -128,16 +137,17 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                 }
                 const pairs = linkPairs(peerId), spouses = focusSpousePairs(peerId);
                 const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey));
-                const head = focusHead(skey, r, resolved.dd);
+                const head = focusHead(skey, r, resolved.dd, resolved.dabt);
                 if (format === 'pdf') {
-                    await sendPdf(peerId, head, skey, r, msgId, convMsgId);
+                    await sendPdf(peerId, head, skey, r, msgId, convMsgId, hero.xref);
                     return;
                 }
                 if (format === 'epub' || format === 'html') {
                     await sendViewer(format, peerId, undefined, head, skey, hero.xref, msgId, convMsgId);
                     return;
                 }
-                await sendGedcom(peerId, undefined, head, msgId, convMsgId, { heroKey: skey, radius: r, scoped: true });
+                await sendGedcom(peerId, undefined, head, msgId, convMsgId,
+                    { heroKey: skey, heroXref: resolved.fx ?? hero?.xref, radius: r, scoped: true });
                 console.log("focus text:", skey, "радиус", r, "peer", peerId);
                 return;
             }
@@ -220,7 +230,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             let key = null, head = "";
             if (resolved) {
                 const rec = resolved;
-                if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd); } // показанный ключ → хранимый
+                if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
             }
             const sent = await messagesSend(peerId, (head ? head + "\n" : "") + "-+=⏳", msgId, convMsgId);
             const edit = message => vkApi("messages.edit", { peer_id: peerId, message_id: sent, message });

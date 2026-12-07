@@ -1,6 +1,15 @@
 // Resolve lazily: parse and flat also use these helpers.
 const resolveZone = (place, date) => require('./parse.cjs').zoneDiff(place, date);
 const { newStyleDate, oldStyleDate } = require('./religion.cjs');
+const LIFESPAN_YEARS = 100;
+const DEAT_Y_ABT = 20; // qualifier 6, year precision
+const DEAT_Y_MARK = 'Смерть: Y';
+
+function undatedDeathBound(birth, abt, importYear = new Date(Date.now() + 180 * 60000).getUTCFullYear()) {
+    const year = birth && (abt ?? 0) < 15 ? Number(birth.slice(0, 4)) : null;
+    const upper = Math.min(importYear + 1, year == null ? Infinity : year + LIFESPAN_YEARS);
+    return year == null || year < upper ? `${String(upper).padStart(4, '0')}-01-01` : null;
+}
 
 function shiftEvent(d, minutes) {
     // Date arithmetic uses Gregorian days; persisted historical dates are Julian.
@@ -46,15 +55,19 @@ function localRecord(r) {
         dsrcH: r.dsrcH == null ? undefined : death.h, dsrcM: r.dsrcH == null ? undefined : death.m };
 }
 
-function mskGedcom(g) {
+function mskGedcom(g, importYear = new Date(Date.now() + 180 * 60000).getUTCFullYear()) {
     return { ...g, indis: g.indis.map(ind => {
         const convert = e => {
             if (!e) return e;
             const rec = eventToMsk(e);
             return { ...e, ...rec, date: rec.d };
         };
-        return { ...ind, birt: convert(ind.birt), deat: convert(ind.deat) };
+        let deat = convert(ind.deat);
+        if (deat?.yes && !deat.date) {
+            deat = { ...deat, date: undatedDeathBound(ind.birt?.date, ind.birt?.abt, importYear), abt: DEAT_Y_ABT };
+        }
+        return { ...ind, birt: convert(ind.birt), deat };
     }) };
 }
 
-module.exports = { eventToMsk, localEvent, localRecord, mskGedcom };
+module.exports = { eventToMsk, localEvent, localRecord, mskGedcom, LIFESPAN_YEARS, DEAT_Y_ABT, DEAT_Y_MARK, undatedDeathBound };

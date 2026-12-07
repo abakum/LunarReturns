@@ -260,7 +260,25 @@ try {
     const defaultId = people.has(input.heroXref) ? input.heroXref : data.indis[0].id;
     let currentId, treeId;
     let fitLife, zoomLife, showBar;
-    const chart = createChart({ json: data, chartType: HourglassChart, renderer: DetailedRenderer,
+    const stripYearSuffix = details => {
+        for (const detail of details) detail.text = detail.text.replace(/(\d)\s+г\.(?=\s|$)/g, '$1');
+        return details;
+    };
+    class CardRenderer extends DetailedRenderer {
+        getIndiDetails(indi) {
+            const details = super.getIndiDetails(indi);
+            const birth = input.births[indi.getId()];
+            if (/^\d{4}-$/.test(birth) && details[0]?.symbol === '*') details[0].text = '\u{1F512}' + birth.slice(0, -1);
+            return stripYearSuffix(details);
+        }
+        getFamDetails(fam) {
+            const details = super.getFamDetails(fam);
+            const year = input.hiddenMarriages?.[fam.getId()];
+            if (/^\d{4}$/.test(year) && details[0]?.symbol === '\u26AD') details[0].text = '\u{1F512}' + year;
+            return stripYearSuffix(details);
+        }
+    }
+    const chart = createChart({ json: data, chartType: HourglassChart, renderer: CardRenderer,
         svgSelector: '#chart', animate: false, updateSvgSize: false, locale: 'ru', expanders: false,
         indiCallback: info => { dismissTip(); navigate(info.id); } });
     function render(id, refocus = false, openAnnotation = false) {

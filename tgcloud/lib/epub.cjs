@@ -52,7 +52,7 @@ function zipFiles(files) {
 function epubBase(heroKey, radius = 1) {
     if (!heroKey) return 'Древо чата';
     const prefix = radius + ' ';
-    const space = heroKey.lastIndexOf(' ');
+    const space = / \d{4}(?:-(?:\d{2}-\d{2})?)?$/.exec(heroKey)?.index ?? heroKey.length;
     const date = heroKey.slice(space);
     const name = fileBaseOf(heroKey.slice(0, space).replace(/[\x00-\x1f\x7f]/g, ' '));
     return prefix + [...name].slice(0, 64 - prefix.length - date.length).join('').trimEnd() + date;
@@ -68,7 +68,7 @@ async function epubChart(prepare) {
     }
 }
 
-function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot } = {}) {
+function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot, privacy } = {}) {
     let svg, notice = chart?.notice;
     if (chart?.model) {
         try { svg = chartSvg(chart.model); }
@@ -78,7 +78,7 @@ function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot
         }
     }
     const barXrefs = svg ? chart.model.annotationRegions.filter(({ r, h, bar }) => r.xref && h > 0 && bar).map(({ r }) => r.xref) : [];
-    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs });
+    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs, privacy });
 }
 
 function viewerEpub(gedcom, title, heroXref, annotations, { heroKey, radius = 1, chart, snapshot, html } = {}) {

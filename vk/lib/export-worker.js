@@ -1,8 +1,8 @@
 'use strict';
 const { parentPort } = require('node:worker_threads');
 const { createExportData } = require('./export-data.js');
-const { focusListKeys, focusKeys, focusListText, focusListMessage, focusSearch, prepareReplySearch } = require('../../tgcloud/lib/tree.cjs');
-const { checkEpubLimit, epubChart } = require('../../tgcloud/lib/epub.cjs');
+const { focusListKeys, focusListText, focusListMessage, focusSearch, prepareReplySearch } = require('../../tgcloud/lib/tree.cjs');
+const { checkEpubLimit } = require('../../tgcloud/lib/epub.cjs');
 const { createFlatAnnotationScope, datelessFocusList, datelessSearchLine, flatSearch, personSearchLines } = require('../../tgcloud/lib/flat.cjs');
 const { findPersonSearch } = require('../../tgcloud/lib/text.cjs');
 
@@ -11,7 +11,7 @@ parentPort.on('message', async ({ op, input }) => {
     if (op === 'clear') { job = undefined; return; }
     if (op === 'open') {
         const { snapshot, head, heroKey, radius, heroXref, fullPack, manualCancel } = input;
-        job = { data: snapshot && createExportData(snapshot), settings: snapshot?.settings, head, heroKey, radius, heroXref,
+        job = { data: snapshot && createExportData(snapshot, input.publicExport), settings: snapshot?.settings, head, heroKey, radius, heroXref,
             keys: input.keys, fullPack, progress: manualCancel ? (phase, done, total) => parentPort.postMessage({ progress: { phase, done, total } }) : undefined };
         return parentPort.postMessage({ result: null });
     }
@@ -20,9 +20,7 @@ parentPort.on('message', async ({ op, input }) => {
     try {
         const { data, head, heroKey, radius, heroXref, settings, progress } = job;
         const getGed = () => job.ged ??= data.gedcomText(job.keys);
-        const getChart = () => job.chart ??= epubChart(() => data.prepareChart(
-            heroKey && !job.keys?.xrefs ? focusKeys(data.pairsOf(), heroKey, radius, data.spousesOf()) : job.keys,
-            head.replace(/^\d\s+/, ''), heroKey, radius, false, settings.fynny, heroXref));
+        const getChart = () => job.chart ??= data.exportChart(job.keys, head, heroKey, radius, settings.fynny, heroXref);
         let result;
         switch (op) {
         case 'focus': {
@@ -33,6 +31,7 @@ parentPort.on('message', async ({ op, input }) => {
             break;
         }
         case 'flat': result = data.chatFlatText(job.fullPack ? null : job.keys); break;
+        case 'export_flat': result = data.exportFlatText(job.fullPack ? null : job.keys); break;
         case 'branch': result = data.branchFlatText(input); break;
         case 'focus_keys': {
             const sex = new Map(data.personsOf().map(r => [r.n + ' ' + r.d, r.sex ?? null]));
@@ -40,6 +39,7 @@ parentPort.on('message', async ({ op, input }) => {
             break;
         }
         case 'gedcom': result = getGed(); break;
+        case 'public_head': result = data.publicHead(head, heroKey, heroXref); break;
         case 'pdf': {
             const chart = await getChart();
             if (chart.error) throw chart.error;
@@ -51,11 +51,7 @@ parentPort.on('message', async ({ op, input }) => {
             const ged = getGed();
             progress?.('gedcom', ged.length, ged.length);
             checkEpubLimit(ged, op.toUpperCase());
-            if (!job.viewer) {
-                const hero = heroKey && data.personsOf().find(r => r.n + ' ' + r.d === heroKey);
-                const xref = heroXref ?? (hero && ged.split('\n').includes('0 @' + hero.xref + '@ INDI') ? hero.xref : null);
-                job.viewer = data.exportViewer(ged, heroKey, xref, radius, settings, await getChart(), progress);
-            }
+            job.viewer ??= data.exportViewer(ged, heroKey, heroXref, radius, settings, await getChart(), progress);
             result = job.viewer(op);
             break;
         }

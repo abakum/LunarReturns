@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import vm from 'node:vm';
-import { resolveReplyRecord, replyHeader } from '../tgcloud/lib/text.cjs';
+import { chatPersonKey, resolveReplyRecord, replyHeader } from '../tgcloud/lib/text.cjs';
 import { graftError } from '../tgcloud/lib/flat.cjs';
 import { parseGedcom, parseTree } from '../tgcloud/lib/parse.cjs';
 
@@ -126,6 +126,7 @@ try {
         api: { getMe: async () => { if (getMeFails) throw Error('offline'); return { id: 999 }; } },
         db: { select: () => ({ from: () => ({ where: () => ({ all: async () => contexts }) }) }) },
         focusView: { chatId: 'chatId' }, eq: () => null, resolveReplyRecord,
+        isDatelessView: row => row?.pkey?.startsWith('dateless:[') && row.pkey.endsWith(']'),
         personRows: async () => records, weddingRows: async () => [], recordByXref: async () => identity,
     });
     const panel = { chat: { id: 1 }, from: { id: 999, is_bot: true }, message_id: 8, text: '1 Hero 1950-01-01' };
@@ -136,11 +137,15 @@ try {
     assert.equal(await tgResolve(1, panel), records[0]);
     contexts = [{ messageId: 8, pkey: 'Other 1950-01-01', ts: Date.now() }];
     assert.equal(await tgResolve(1, panel), null);
+    contexts = [{ messageId: 8, pkey: 'dateless:["I1",1,"Hero"]', ts: Date.now() }];
+    assert.equal(await tgResolve(1, panel), null);
     contexts = [];
+    assert.equal(await tgResolve(1, { ...panel, reply_markup: { inline_keyboard: [[{ callback_data: 'dateless:tree' }]] } }), null);
     identity = null;
     assert.equal(await tgResolve(1, { ...panel, reply_markup: { inline_keyboard: [[{ callback_data: 'det:I1' }]] } }), null);
     getMeFails = true;
     assert.equal(await tgResolve(1, panel), null);
+    for (const name of ['hide0', 'HiDe1', 'HIDE1@lunarreturns_bot']) assert.equal(chatPersonKey(name), null);
     assert.equal(resolveReplyRecord(records, 'Hero 1950-01-01'), records[0]);
     assert.equal(resolveReplyRecord(records, '1 Hero 1950-01-01', true), records[0]);
     assert.equal(resolveReplyRecord(records, 'Hero 1950-01-01 76\n♑#знак\n#1950г тест', true), records[0]);

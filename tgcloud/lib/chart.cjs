@@ -20,6 +20,7 @@ const {FONT_B64} = require('./font-cyr.cjs');
 const {fynny, kinLabel} = require('./kinship.cjs');
 const {focusKeys} = require('./tree.cjs');
 const {approxOut} = require('./text.cjs');
+const {LIFESPAN_YEARS, DEAT_Y_ABT} = require('./event-time.cjs');
 
 // Called after adapter additions (including anchored dateless spouses).
 // The label cache belongs to this render and is reused by chartModel.
@@ -253,7 +254,8 @@ function chartModel(title, rows, links, rel = null, marriages = null,
     // порядок строк: (год рождения/якорь, имя) — ключи «Имя год»
     const people = [...rows].sort((a, b) => yrOf(a) - yrOf(b)
         || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-        .map(r => ({ r, key: keyOf(r), yr: yrOf(r), dy: r.death ? year(r.death) : null, row: 0 }));
+        .map(r => ({ r, key: keyOf(r), yr: yrOf(r), dy: r.death ? year(r.death) : null,
+            deathBefore: r.dabt === DEAT_Y_ABT || Math.floor((r.dabt ?? 0) / 3) === 3, row: 0 }));
     // у героя в колонке — «диапазон» радиуса (уровень из кейкапа заголовка,
     // rel.range — rangeLevel(L)); у остальных строк — прежние индивидуальные
     // ярлыки родства (как в 🔔-списке); у героя и вне родни (без героя/
@@ -268,7 +270,9 @@ function chartModel(title, rows, links, rel = null, marriages = null,
     if (kin && rel.range) kin.set(rel.hero, rangeLevel(rel.range));
     people.forEach((p, i) => {
         p.row = i;
-        p.label = (() => { const l = kin ? kin.get(p.key) : ""; return (l ? l + " " : "") + (p.r.birth != null && (p.r.abt ?? 0) < 15 ? p.yr : ""); })();
+        const label = kin?.get(p.key);
+        const birth = p.r.birth != null && (p.r.abt ?? 0) < 15 ? (p.r.hiddenBirth ?? p.yr) : "";
+        p.label = (label ? label + " " : "") + birth;
     });
     const rowOf = new Map(people.map(p => [p.key, p]));
     const allYears = [
@@ -276,7 +280,7 @@ function chartModel(title, rows, links, rel = null, marriages = null,
         ...people.filter(p => p.dy !== null).map(p => p.dy),
         // без даты смерти бар ограничен 100 годами или сегодня — ось X должна
         // их покрыть
-        ...people.filter(p => p.dy === null).map(p => Math.min(p.yr + 100, TODAY_Y)),
+        ...people.filter(p => p.dy === null).map(p => Math.min(p.yr + LIFESPAN_YEARS, TODAY_Y)),
         ...links.map(l => yrOf(byKey.get(l.child))),
     ];
     // колонка подписей «Связь год»: под самую длинную строку, все — одной строкой
@@ -400,7 +404,7 @@ function chartModel(title, rows, links, rel = null, marriages = null,
         // без даты смерти — до 100 лет от рождения, но не дальше сегодня
         // (прожитая жизнь); с известной датой смерти за баром пишем N —
         // сколько лет прожито; без даты смерти — ничего
-        const end = p.dy ?? Math.max(p.yr, Math.min(p.yr + 100, TODAY_Y));
+        const end = p.dy ?? Math.max(p.yr, Math.min(p.yr + LIFESPAN_YEARS, TODAY_Y));
         const x1 = xS(p.yr), x2 = xS(end);
         const bar = p.r.sex === "M" ? BAR_M : p.r.sex === "F" ? BAR_F : BAR_N;
         // выноска («отступ»): тонкая линия от колонки подписей до имени;
@@ -414,7 +418,7 @@ function chartModel(title, rows, links, rel = null, marriages = null,
         p.bar = { x: x1, y: cy - BAR_H / 2, w: Math.max(2, x2 - x1), h: BAR_H };
         draws.push({ k: "rrect", ...p.bar, r: 2,
             ...(p.r.sex === "M" || p.r.sex === "F" ? { fill: bar } : { stroke: bar, lineWidth: 1 }) });
-        if (p.dy !== null && p.dy <= TODAY_Y && p.r.birth != null && (p.r.abt ?? 0) < 15) // известная смерть — N прожитых лет за баром (у фиктивной ДР abt>=15, EST — не пишем)
+        if (p.dy !== null && p.dy <= TODAY_Y && !p.deathBefore && p.r.birth != null && (p.r.abt ?? 0) < 15)
             draws.push({ k: "text", x: x2 + 4, y: cy + 3.5, s: String(p.dy - p.yr), size: 10, fill: bar });
     }
     // связи родитель→ребёнок (в год рождения ребёнка), точки на строках;
@@ -555,7 +559,7 @@ function chartSvg({ W, H, left, draws, annotationRegions }) {
         const data = `data-xref="${escape(r.xref)}" aria-label="${escape('Роспись: ' + r.name)}"`;
         const target = `<rect ${rect({ x, y, w, h })} ${data}${bar ? ' data-row=""' : childPoint ? ' data-child-point=""' : parentPoint ? ' data-parent-point=""' : ''}/>`;
         (childPoint || parentPoint ? points : targets).push(target);
-        if (bar) bars.push(`<rect ${rect(bar)} ${data} data-bar=""${r.birth != null ? ` data-birth="${escape(approxOut(r.birth, r.abt))}"` : ''}/>`);
+        if (bar) bars.push(`<rect ${rect(bar)} ${data} data-bar=""${r.birth != null ? ` data-birth="${escape(r.hiddenBirth ?? approxOut(r.displayBirth ?? r.birth, r.abt))}"` : ''}/>`);
     }
     return `<svg id="life-chart" xmlns="http://www.w3.org/2000/svg" aria-label="График жизни" width="${W - left}" height="${H}" viewBox="${left} 0 ${W - left} ${H}"><g>${shapes.join('')}</g><g id="life-targets" visibility="hidden" fill="transparent">${bars.join('')}${targets.join('')}${points.join('')}</g></svg>`;
 }
@@ -689,9 +693,9 @@ function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, a
             if (!textOf.has(p.r)) textOf.set(p.r, annotationText(p.r));
             const text = textOf.get(p.r);
             if (!text) continue;
-            const birth = p.r.birth != null ? approxOut(p.r.birth, p.r.abt ?? 0) : "";
+            const birth = p.r.birth != null ? (p.r.hiddenBirth ?? approxOut(p.r.displayBirth ?? p.r.birth, p.r.abt)) : "";
             const heading = p.r.name + (birth ? " " + birth : "");
-            const dateParts = birth.match(/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?/);
+            const dateParts = !p.r.hideDate && birth.match(/^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?/);
             // Birth times are stored in Moscow time (UTC+3), including historical dates.
             const instant = dateParts ? new Date(dateParts[1] + "-" + (dateParts[2] || "01")
                 + "-" + (dateParts[3] || "01") + "T00:00:00Z") : null;

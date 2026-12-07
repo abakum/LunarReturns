@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { inflateRawSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { parseGedcom, parseTree, NOT_FOR_GRAFT } from '../tgcloud/lib/parse.cjs';
 import { checkChartLimit } from '../tgcloud/lib/chart.cjs';
 import { checkEpubLimit } from '../tgcloud/lib/epub.cjs';
 import { normalizeSettings, settingPatch } from '../tgcloud/lib/settings.cjs';
@@ -114,7 +115,9 @@ globalThis.fetch = async (url, options) => {
 };
 `);
 
-function run(platform, name, commands, failure = '', { database = name, fresh = true, chat } = {}) {
+function run(platform, name, commands, failure = '', {
+    database = name, fresh = true, chat, backupFailure = '', vkWait = 6000,
+} = {}) {
     const prefix = path.join(tmp, platform + '-' + name);
     const db = path.join(tmp, platform + '-' + database);
     const trace = prefix + '.jsonl';
@@ -123,11 +126,11 @@ function run(platform, name, commands, failure = '', { database = name, fresh = 
         ...(chat ? ['--chat', String(chat)] : []),
         ...(platform === 'tg' ? ['--private'] : [])], {
         cwd: root, encoding: 'utf8', timeout: 120000, maxBuffer: 48 * 1024 * 1024,
-        input: [...commands, ...(platform === 'vk' ? ['!wait 6000'] : [])].join('\n') + '\n',
+        input: [...commands, ...(platform === 'vk' && vkWait ? [`!wait ${vkWait}`] : [])].join('\n') + '\n',
         env: { ...process.env, TG_TOKEN: '', VK_TOKEN: '', TMPDIR: tmp,
             LR_DEV_DB: db + '.json', LR_DB: db + '.db', LR_VKOFF: process.env.LR_VKOFF || '1453',
             LR_VK_TRACE: trace, VIEWER_TG_TRACE: trace, VIEWER_FAIL: failure,
-            LR_BACKUP_FAIL: '', LR_CSV_FAIL: '', LR_TXT_FAIL: '', LR_UPLOAD_FAIL1: '', LR_EDIT_FAIL1: '' },
+            LR_BACKUP_FAIL: backupFailure, LR_CSV_FAIL: '', LR_TXT_FAIL: '', LR_UPLOAD_FAIL1: '', LR_EDIT_FAIL1: '' },
     });
     const log = result.stdout + result.stderr;
     fs.writeFileSync(prefix + '.log', log);
@@ -228,6 +231,198 @@ function compareChart(payload, pdf) {
     assert.ok(payload.chartBars.length);
     for (const { name } of payload.chartBars) assert.ok(text.includes(name), 'Missing from PDF: ' + name);
     return text;
+}
+
+function checkHiddenExports() {
+    const year = new Date().getFullYear();
+    const source = path.join(tmp, 'hide-living.ged');
+    const coords = 'https://ya.ru/maps/?pt=33.821283,48.466825&z=13';
+    fs.writeFileSync(source, [
+        '0 HEAD', '1 CHAR UTF-8',
+        '0 @LIVE@ INDI', '1 NAME Живой', '1 SEX M', '1 BIRT', '2 DATE 1 JAN 2000', '3 TIME 00:47', '2 PLAC UTC+5',
+        '2 NOTE PRIVATEBIRTH', '1 NOTE PRIVATEPERSON', '2 CONT PRIVATEMORE',
+        ...Array.from({ length: 6 }, (_, i) => `1 NOTE PRIVATEOVERFLOW${i} ${'x'.repeat(750)}`),
+        '1 RESI', '2 DATE FROM 8 APR 2003 TO 9 MAY 2016', '2 PLAC Public Town',
+        '3 MAP', '4 LATI N48.466825', '4 LONG E33.821283', '2 NOTE PRIVATEEVENT',
+        '0 @DEAD@ INDI', '1 NAME Живой', '1 SEX F', '1 BIRT', '2 DATE 6 FEB 1980', '1 DEAT y', '2 PLAC Death Town',
+        '0 @STUB@ INDI', '1 NAME Бездатный', '1 SEX F', '1 NOTE PRIVATESTUB',
+        '0 @EST@ INDI', '1 NAME Оценка', '1 BIRT', '2 DATE EST 4 MAR 1880', '1 NOTE PRIVATEEST',
+        '0 @OLD@ INDI', '1 NAME Век', '1 BIRT', `2 DATE 7 NOV ${year - 100}`, '1 NOTE PUBLICCENTURY',
+        '0 @YOUNG@ INDI', '1 NAME Безвек', '1 BIRT', `2 DATE ABT DEC ${year - 99}`, '1 NOTE PRIVATE99',
+        '0 @YEAR@ INDI', '1 NAME Только год', '1 BIRT', '2 DATE 2001',
+        '0 @YEARABT@ INDI', '1 NAME Около года', '1 BIRT', '2 DATE ABT 2002',
+        '0 @CAUSE@ INDI', '1 NAME Причина', '1 BIRT', '2 DATE 7 FEB 1990', '1 DEAT', '2 CAUS Public cause',
+        '0 @F1@ FAM', '1 HUSB @LIVE@', '1 WIFE @STUB@', '1 MARR', '2 DATE CAL 18 AUG 2018',
+        '2 PLAC Wedding Town', '2 NOTE PRIVATEWEDDING', '1 NOTE PRIVATEFAMILY',
+        '0 @F2@ FAM', '1 HUSB @LIVE@', '1 WIFE @DEAD@', '1 DIV', '2 DATE AFT 19 SEP 2020', '0 TRLR',
+    ].join('\n'));
+
+    const exact = /PRIVATE\w+|00:47|2000-01-01|1999-12-31|2003-04-08|2016-05-09|2018-08-18|2020-09-19|1880-03-04|1 JAN 2000|8 APR 2003|9 MAY 2016|18 AUG 2018|19 SEP 2020|4 MAR 1880|ABT DEC \d{4}/;
+    const attachment = (result, suffix) => {
+        const files = result.files.filter(f => f.name.endsWith(suffix) && !f.name.endsWith('-old.ged'));
+        assert.equal(files.length, 1, result.log);
+        return files[0];
+    };
+    const texts = result => result.events.map(e => e.params?.text ?? e.params?.message ?? '').join('\n');
+    const tap = ([, n, b]) => `/${n} ${b}`;
+    const checkGed = text => {
+        const ged = parseGedcom(text);
+        const byId = id => ged.indis.find(p => p.__xref === id);
+        for (const [id, expected] of [
+            ['LIVE', ['2000-01-01', 2]], ['DEAD', ['1980-02-06', undefined]], ['EST', ['1880-01-01', 17]],
+            ['STUB', ['1999-01-01', 17]],
+            ['OLD', [`${year - 100}-11-07`, undefined]], ['YOUNG', [`${year - 99}-01-01`, 5]],
+            ['YEAR', ['2001-01-01', 2]], ['YEARABT', ['2002-01-01', 5]],
+            ['CAUSE', ['1990-02-07', undefined]],
+        ]) {
+            const p = byId(id);
+            assert.deepEqual([p.birt.date, p.birt.abt], expected, id);
+        }
+        assert.equal(byId('LIVE').birt.time, undefined);
+        assert.match(text, /2 DATE FROM 2003\b[\s\S]*2 DATE TO 2016\b/);
+        assert.match(text, /2 DATE CAL 2018\n2 PLAC Wedding Town/);
+        assert.match(text, /2 DATE AFT 2020/);
+        assert.match(text, /3 MAP\n4 LATI N48\.466825\n4 LONG E33\.821283/);
+        assert.match(text, /1 DEAT Y\n2 PLAC Death Town/);
+        assert.equal(byId('DEAD').deat.date, undefined);
+        assert.match(text, /PUBLICCENTURY/);
+        assert.match(text, /2 CAUS Public cause/);
+        assert.doesNotMatch(text, /^2 DATE (?:\w+ )?\d{4}-$/m);
+        assert.doesNotMatch(text, exact);
+    };
+    const checkViewer = ({ gedcom, keys, births, annotations, hiddenMarriages }, markup, hero = null) => {
+        assert.equal(births.LIVE, '2000-');
+        assert.deepEqual(hiddenMarriages, { F1: '2018' });
+        assert.ok(!Object.hasOwn(keys, 'LIVE'));
+        assert.match(keys.DEAD, /1980-02-06$/);
+        assert.doesNotMatch(JSON.stringify({ gedcom, keys, births, annotations }) + markup, exact);
+        assert.match(markup, /id="touch-tip"[^\n]*<a href="https:\/\/github\.com\/abakum\/LunarReturns\/blob\/main\/-%2B%3D\.md#поля-персоны"/);
+        assert.doesNotMatch(markup, /id="birth-legend"/);
+        assert.match(markup, /data-xref="LIVE"[^>]*data-birth="2000-"/);
+        assert.equal(births.DEAD, '1980-02-06');
+        if (!hero) {
+            assert.equal(births.YEAR, '2001');
+            assert.equal(births.YEARABT, '2002?');
+            assert.equal(births.YOUNG, `${year - 99}-`);
+            assert.equal(births.EST, '1880-');
+            assert.equal(births.STUB, '1999-', 'Import assigned a day-precision EST date to this spouse');
+            assert.ok(annotations.DEAD.some(row => row.xref === 'LIVE' && /2000-$/.test(row.text)));
+        }
+        assert.ok(annotations.LIVE.some(row => row.links?.some(link => link.href === coords)));
+        assert.match(annotations.LIVE.find(row => row.hero).text, /Живой 2000-(?:\s|$)/);
+        if (hero) assert.equal(hero, 'LIVE');
+    };
+    const rendered = {};
+    for (const platform of ['tg', 'vk']) {
+        // Source message numbers are identical in both REPLs before attachment delivery.
+        const quick = { vkWait: 1000 };
+        const base = run(platform, 'hide-baseline', [`!ged ${source}`, '/2 2', '/start', '/gedcom', '/HiDe1@lunarreturns_bot', '/start'], '', quick);
+        const full = attachment(base, '.ged').bytes.toString();
+        assert.match(full, /1 JAN 2000\n3 TIME 00:47/);
+        assert.match(full, /PRIVATEBIRTH/);
+        assert.match(texts(base), /\(hide=0\)[\s\S]*\(hide=1\)/);
+        assert.doesNotMatch(texts(base), /Ничего не найдено/);
+        const resume = { ...quick, database: 'hide-baseline', fresh: false };
+        const personSearch = '/Живой 1999-12-31';
+        const direct = run(platform, 'hide-direct', [personSearch, '/start', '/gedcom', '/html',
+            '>2 /gedcom1', '>2 /html1', '>2 /epub1', '>2 /pdf1'], '', resume);
+        assert.match(texts(direct), /Живой[^\n]*1999-12-31/);
+        assert.match(texts(direct), /\(hide=1\)/);
+        const chatTitle = 'Древо чата';
+        const focusTitle = '1 Живой 2000-';
+        const fullGed = direct.files.find(f => f.name === chatTitle + '.ged');
+        assert.ok(fullGed, direct.log);
+        rendered[platform] = fullGed.bytes.toString();
+        checkGed(rendered[platform]);
+        for (const title of [chatTitle, focusTitle]) {
+            const html = readHtml(platform, direct.files.find(f => f.name === title + (platform === 'tg' ? '.html' : '.zip')), title);
+            checkViewer(html.data, html.bytes.toString(), html.data.heroXref);
+            assert.equal(html.data.heroXref, title === focusTitle ? 'LIVE' : null);
+            assert.equal(html.data.gedcom, direct.files.find(f => f.name === title + '.ged').bytes.toString());
+        }
+        const book = attachment(direct, '.epub');
+        assert.equal(book.name, focusTitle + '.epub');
+        const payload = readBook(book);
+        checkViewer(payload, payload.xhtml, payload.heroXref);
+        const opf = execFileSync('unzip', ['-p', path.join(tmp, `book-${bookCount}.epub`), 'EPUB/package.opf'], { encoding: 'utf8' });
+        assert.doesNotMatch(opf, /<dc:date>|2000-01-01|1999-12-31/);
+        const pdf = attachment(direct, '.pdf');
+        assert.equal(pdf.name, focusTitle + '.pdf');
+        const pdfText = compareChart(payload, pdf);
+        assert.match(pdfText, /2000-/);
+        assert.doesNotMatch(pdfText, exact);
+        const rawPdf = pdf.bytes.toString('latin1');
+        const utf16 = [...rawPdf.matchAll(/<FEFF([a-f0-9]+)>/gi)]
+            .map(([, data]) => Buffer.from(data, 'hex').swap16().toString('utf16le')).join('\n');
+        assert.match(utf16, /Живой 2000-/);
+        assert.match(utf16, /Wedding Town/);
+        assert.doesNotMatch(utf16, exact);
+        assert.doesNotMatch(rawPdf, /\/(?:M|CreationDate) \(D:(?:20000101|19991231)/);
+        const descriptions = direct.events.filter(e => e.method === (platform === 'tg' ? 'sendDocument' : 'docs.save'))
+            .map(e => [e.params.caption, e.params.document?.filename, e.params.title].join(' ')).join('\n');
+        assert.match(descriptions, /1 Живой 2000-/);
+        assert.doesNotMatch(descriptions, exact);
+
+        const menu = run(platform, 'hide-menu', ['/'], '', resume);
+        const chatButton = [...menu.log.matchAll(/\[(\d+)\.(\d+)\] 🧬/g)].at(-1);
+        assert.ok(chatButton, menu.log);
+        const dna = run(platform, 'hide-dna', ['/', '/gedcom1', tap(chatButton)], '', resume);
+        assert.equal(attachment(dna, '.ged').bytes.toString(), rendered[platform]);
+        const flat = attachment(dna, '.ged.txt').bytes.toString();
+        assert.ok(flat.startsWith('\uFEFF' + NOT_FOR_GRAFT + '\n'));
+        assert.match(flat, /Живой(?: ~LIVE)? 2000- \(UTC\+5\)/);
+        assert.match(flat, /Около года(?: ~YEARABT)? 2002\?(?:\s|$)/);
+        const parsedFlat = parseTree(flat.replace(/^\uFEFF/, ''));
+        assert.deepEqual(parsedFlat.errors, []);
+        const livingRow = parsedFlat.persons.find(p => p.rec.n.startsWith('Живой') && p.rec.abt === 2);
+        assert.deepEqual([livingRow.rec.d, livingRow.rec.plac], ['2000-01-01', 'UTC+5']);
+        assert.match(flat, /Смерть: Y/);
+        assert.match(flat, /2018= \(Wedding Town\)/);
+        assert.doesNotMatch(flat, exact);
+        assert.match(texts(dna), /2020-09-19>/, 'DNA chat preview still has original dates');
+
+        const focusButton = direct.log.match(/\[2\.(\d+)\] 🧬/);
+        assert.ok(focusButton, direct.log);
+        const focusDna = run(platform, 'hide-focus-dna', [personSearch, '/html1', '/2 ' + focusButton[1]], '', resume);
+        const focusGed = attachment(focusDna, '.ged');
+        const focusFlat = attachment(focusDna, '.ged.txt');
+        assert.equal(focusGed.name, focusTitle + '.ged');
+        assert.equal(focusFlat.name, focusTitle + '.ged.txt');
+        assert.deepEqual(focusGed.bytes, direct.files.find(f => f.name === focusGed.name).bytes);
+        assert.ok(focusFlat.bytes.toString().startsWith('\uFEFF' + NOT_FOR_GRAFT + '\n'));
+        assert.doesNotMatch(focusFlat.bytes.toString(), exact);
+        const focusHtml = readHtml(platform, attachment(focusDna, platform === 'tg' ? '.html' : '.zip'), focusTitle);
+        assert.equal(focusHtml.data.gedcom, focusGed.bytes.toString());
+        checkViewer(focusHtml.data, focusHtml.bytes.toString(), 'LIVE');
+        assert.match(texts(focusDna), /1 Живой 1999-12-31/);
+
+        const other = run(platform, 'hide-other-chat', [`!ged ${source}`, '/2 2', '/start', '/gedcom'], '', { ...resume, chat: 2 });
+        assert.match(texts(other), /\(hide=0\)/);
+        assert.equal(attachment(other, '.ged').bytes.toString(), full);
+        const backup = run(platform, 'hide-backup', [`!ged ${source}`, '/2 2'], '', resume);
+        assert.equal(backup.files.find(f => f.name.endsWith('-old.ged'))?.bytes.toString(), full);
+        const fallback = run(platform, 'hide-backup-fallback', [`!ged ${source}`, '/2 2'], 'backup', { ...resume, backupFailure: 'document', vkWait: 6000 });
+        assert.match(texts(fallback), /Резерв прежнего дерева \(текстом\)/);
+        assert.match(texts(fallback), /1 JAN 2000\n3 TIME 00:47/);
+        assert.match(texts(fallback), /PRIVATEPERSON/);
+        const restored = run(platform, 'hide-disabled', ['/start', '>2 /hIdE0@lunarreturns_bot', '/start', '/gedcom', '/links'], '', resume);
+        assert.match(texts(restored), /\(hide=1\)[\s\S]*\(hide=0\)/);
+        assert.equal(attachment(restored, '.ged').bytes.toString(), full);
+        for (const [suffix, upload] of [['.ged', '!ged'], ['.ged.txt', '!txt']]) {
+            const file = path.join(tmp, platform + '-death-roundtrip' + suffix);
+            fs.writeFileSync(file, attachment(restored, suffix).bytes);
+            const round = run(platform, 'death-roundtrip-' + suffix.slice(1), [`${upload} ${file}`, '/2 2', '/gedcom'], '', quick);
+            const p = parseGedcom(attachment(round, '.ged').bytes.toString()).indis.find(p => p.birt?.date === '1980-02-06');
+            assert.deepEqual([p.deat.yes, p.deat.date, p.deat.time], [true, undefined, undefined]);
+        }
+        console.log(platform + ': hide persists per chat; GED/HTML/EPUB/PDF, DNA register and full backup OK');
+    }
+    assert.equal(rendered.tg, rendered.vk, 'Protected GED exports must match between platforms');
+}
+
+if (process.argv.includes('--hide-only')) {
+    checkHiddenExports();
+    process.exit(0);
 }
 
 function checkPayloads(platform, result, focused, radius = 1) {

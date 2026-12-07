@@ -3,7 +3,7 @@ const { createAnnotationRows } = require('./annotations.cjs');
 const { parseGedcom } = require('./parse.cjs');
 const { approxOut, chatPersonKey } = require('./text.cjs');
 
-function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = false, model = null, progress) {
+function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = false, model = null, progress, privacy) {
     const ids = new Set([...gedcom.matchAll(/^0 @([^\r\n@]+)@ INDI\r?$/gm)].map(m => m[1]));
     const destinations = new Set(ids);
     for (const { r, bar } of model?.annotationRegions ?? []) {
@@ -11,7 +11,7 @@ function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = f
         ids.add(r.xref);
         if (bar) destinations.add(r.xref);
     }
-    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain);
+    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy);
     const people = snapshot[0].filter(p => ids.has(p.key));
     return Object.fromEntries(people.map(({ key }, i) => {
         const rows = rowsOf(key).map(({ xref, ...row }) => destinations.has(xref) ? { ...row, xref } : row);
@@ -20,17 +20,20 @@ function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = f
     }));
 }
 
-function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [] } = {}) {
+function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [], privacy } = {}) {
     const escape = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-    const indis = parseGedcom(gedcom)?.indis ?? [];
+    const { indis = [], fams = [] } = parseGedcom(gedcom) ?? {};
     const births = Object.fromEntries(indis
-        .filter(p => p.birt?.date).map(p => [p.__xref, approxOut(p.birt.date, p.birt.abt)]));
+        .filter(p => p.birt?.date).map(p => [p.__xref, privacy?.hiddenBirth(p.__xref) ?? approxOut(p.birt.date, p.birt.abt)]));
+    const hiddenMarriages = privacy ? Object.fromEntries(fams.filter(f => f.marr?.date && privacy.hiddenMarriage(f.__xref))
+        .map(f => [f.__xref, f.marr.date.slice(0, 4)])) : undefined;
     const ids = new Set([...indis.map(p => p.__xref), ...(svg ? barXrefs : [])]);
     const keys = snapshot ? Object.fromEntries(snapshot[0].filter(p => ids.has(p.key)).flatMap(p => {
+        if (privacy?.person(p.key)) return [];
         const key = chatPersonKey(p.name, p.d, p.abt);
         return key ? [[p.key, key]] : [];
     })) : null;
-    const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys, hiddenMarriages }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     const scrollbar = (id, orientation, controls, label) => `<div id="${id}" class="viewer-scroll" role="scrollbar" aria-label="${label}" aria-orientation="${orientation}" aria-controls="${controls}" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" tabindex="0" hidden="hidden"><div class="scroll-thumb"></div></div>`;
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -56,7 +59,7 @@ function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, not
   #annotation .relative-button{border:0;background:none;padding:0;font:inherit;color:#175c9c;text-align:start;text-decoration:underline;cursor:pointer;max-width:100%;white-space:inherit;overflow-wrap:anywhere}.name-button:focus-visible,.relative-button:focus-visible{outline:2px solid #175c9c;outline-offset:2px}
  </style></head><body><header hidden="hidden"><div id="person-picker"><input id="person" type="text" role="combobox" aria-label="Центральная персона" aria-autocomplete="list" aria-expanded="false" aria-controls="person-results" placeholder="Найти человека" autocomplete="off" spellcheck="false"><ul id="person-results" role="listbox" aria-label="Персоны" hidden="hidden"></ul></div><button id="minus" aria-label="Уменьшить" title="Уменьшить">➖</button><button id="plus" aria-label="Увеличить" title="Увеличить">➕</button><button id="fit" aria-label="Вместить" title="Вместить">⤢</button>${svg ? '<button id="switch-view" aria-label="График" title="График">📊</button>' : ''}</header>
    <div id="tree-scroll-slot" hidden="hidden">${scrollbar('tree-scroll', 'horizontal', 'tree', 'Прокрутка дерева')}</div>
-   <div id="touch-tip" hidden="hidden"><span>Нажмите на карточку, чтобы перестроить <a href="https://pewu.github.io/topola-viewer/" target="_blank" rel="noopener noreferrer">дерево</a> вокруг человека, или на имя, чтобы увидеть его <a href="https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md" target="_blank" rel="noopener noreferrer">родственные связи</a>.</span><button type="button" aria-label="Закрыть подсказку">×</button></div>
+   <div id="touch-tip" hidden="hidden"><span>Нажмите на карточку, чтобы перестроить <a href="https://pewu.github.io/topola-viewer/" target="_blank" rel="noopener noreferrer">дерево</a> вокруг человека, или на имя, чтобы увидеть его <a href="https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md" target="_blank" rel="noopener noreferrer">родственные связи</a>. <a href="https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md#поля-персоны" target="_blank" rel="noopener noreferrer">Суффиксы дат</a>.</span><button type="button" aria-label="Закрыть подсказку">×</button></div>
  <p id="status" role="status"></p><noscript>Для просмотра включите JavaScript и откройте файл в браузере.</noscript>
  ${notice ? `<p id="chart-notice">${escape(notice)}</p>` : ''}
  <svg id="tree" xmlns="http://www.w3.org/2000/svg" aria-label="Песочные часы" hidden="hidden"><g id="chart"></g></svg>

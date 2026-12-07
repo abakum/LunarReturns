@@ -10,6 +10,7 @@ const require = createRequire(import.meta.url);
 const { viewerHtml, viewerAnnotations } = require('../tgcloud/lib/viewer.cjs');
 const { viewerWithChart, viewerEpub, zipFiles, checkEpubLimit, epubChart } = require('../tgcloud/lib/epub.cjs');
 const { chartModel, chartSvg } = require('../tgcloud/lib/chart.cjs');
+const { exportPrivacy, redactGedcom } = require('../tgcloud/lib/export-privacy.cjs');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-viewer-'));
 const gedcom = `0 HEAD
 1 CHAR UTF-8
@@ -661,6 +662,57 @@ try {
         }
     }
     await datePage.close();
+
+    const protectedSource = `0 HEAD
+1 CHAR UTF-8
+0 @L@ INDI
+1 NAME Живой
+1 BIRT
+2 DATE ABT SEP 1963
+1 FAMS @F@
+0 @D@ INDI
+1 NAME Умерший
+1 BIRT
+2 DATE 1963
+1 DEAT Y
+1 FAMS @F@
+0 @N@ INDI
+1 NAME Без года
+0 @F@ FAM
+1 HUSB @L@
+1 WIFE @D@
+1 MARR
+2 DATE 3 OCT 1985
+0 TRLR`;
+    const privacy = exportPrivacy([[{ key: 'L', d: '1963-09-01', abt: 4 },
+        { key: 'D', d: '1963-01-01', abt: 2, dd: '2020-01-01' }, { key: 'N' }],
+    [{ xref: 'F', hKey: 'L', wKey: 'D', marr: { d: '1985-10-03' } }]]);
+    const hiddenPage = await browser.newPage({ offline: true });
+    const protectedGed = redactGedcom(protectedSource, privacy);
+    const protectedHtml = viewerHtml(protectedGed, 'Даты скрыты', 'L', {}, { privacy });
+    await hiddenPage.setContent(protectedHtml);
+    const suffixHelp = hiddenPage.locator('#touch-tip').getByRole('link', { name: 'Суффиксы дат' });
+    await suffixHelp.waitFor();
+    assert.equal(await suffixHelp.getAttribute('href'), 'https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md#поля-персоны');
+    const livingCard = hiddenPage.locator('#chart .indi').filter({ hasText: 'Живой' });
+    const deceasedCard = hiddenPage.locator('#chart .indi').filter({ hasText: 'Умерший' });
+    await livingCard.getByText('\u{1F512}1963', { exact: true }).waitFor();
+    await hiddenPage.locator('#chart').getByText('\u{1F512}1985', { exact: true }).waitFor();
+    await deceasedCard.getByText('1963', { exact: true }).waitFor();
+    assert.equal(await deceasedCard.getByText('1963-', { exact: true }).count(), 0);
+    await hiddenPage.getByRole('combobox').fill('живой 1963-');
+    assert.deepEqual(await hiddenPage.getByRole('option').allTextContents(), ['Живой ~L 1963-']);
+    await hiddenPage.getByRole('combobox').fill('без года');
+    assert.deepEqual(await hiddenPage.getByRole('option').allTextContents(), ['Без года ~N']);
+    assert.equal(await hiddenPage.locator('#birth-legend').count(), 0);
+    const fullDates = protectedSource.replace('ABT SEP 1963', '27 SEP 1963').replace('1 DEAT Y', '1 DEAT\n2 DATE 15 SEP 2020');
+    await hiddenPage.setContent(viewerHtml(fullDates, 'Полные даты', 'L'));
+    assert.equal(await hiddenPage.locator('#chart').getByText(/\u{1F512}/u).count(), 0);
+    for (const [card, date] of [[livingCard, /^27\s+сен[а-я]*\.?\s+1963$/], [deceasedCard, /^15\s+сен[а-я]*\.?\s+2020$/]]) {
+        const details = (await card.locator('text.details').allTextContents()).map(text => text.trim());
+        assert.ok(details.some(text => date.test(text)), JSON.stringify(details));
+    }
+    await hiddenPage.close();
 
     const reader = await browser.newPage({ offline: true, hasTouch: true, viewport: { width: 390, height: 600 } });
     await reader.addInitScript(() => {

@@ -1,6 +1,6 @@
 const defaults = Object.freeze({
     orth: false, islam: false, bud: false, cath: false, jud: false,
-    fynny: false, trim: false, gedcom: false, pdf: false, epub: false, html: false, bell: true,
+    fynny: false, trim: false, hide: false, gedcom: false, pdf: false, epub: false, html: false, bell: true,
 });
 
 function normalizeSettings(raw) {

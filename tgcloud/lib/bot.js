@@ -9,10 +9,11 @@ import { normalizeSettings, settingPatch } from './settings.cjs';
 import { jubileeText, approxOut } from './text.js';
 import { findShownRecord, REPLY_TARGET_ERROR } from './text.cjs';
 import { graftError } from './flat.cjs';
-import { localRecord, mskGedcom } from './event-time.cjs';
+import { localRecord, mskGedcom, DEAT_Y_ABT } from './event-time.cjs';
 import { viewerAnnotations } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
+import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
 import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, trimImport } from './parse.cjs';
 import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isExactEvent } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
@@ -145,8 +146,8 @@ const recOfIndi = r => {
     if (r.birtH !== null && r.birtH !== undefined) { o.h = r.birtH; o.m = r.birtM ?? 0; }
     if (r.srcH !== null && r.srcH !== undefined) { o.srcH = r.srcH; o.srcM = r.srcM ?? 0; }
     if (r.sex) o.sex = r.sex;
-    if (r.deatD) {
-        o.dd = r.deatD;
+    if (r.deatD || r.deatAbt === DEAT_Y_ABT) {
+        if (r.deatD) o.dd = r.deatD;
         if (r.deatH !== null && r.deatH !== undefined) { o.dh = r.deatH; o.dm = r.deatM ?? 0; }
         if (r.dsrcH !== null && r.dsrcH !== undefined) { o.dsrcH = r.dsrcH; o.dsrcM = r.dsrcM ?? 0; }
         if (r.deatPlac) o.dp = r.deatPlac;
@@ -401,7 +402,7 @@ export async function applyTree(chatId, tree) {
             x = named.length === 1 ? named[0].xref : await stubOf(chatId, rec.n);
             await db.update(indi).set({ sex: p.sex || null, ...(p.note ? { note: p.note } : {}) })
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, x))).run();
-            if (rec.dd) await db.update(indi).set({ deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
+            if (rec.dd || rec.dabt === DEAT_Y_ABT) await db.update(indi).set({ deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
                 dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcM ?? null, deatPlac: rec.plac2 ?? null, deatAbt: rec.dabt ?? 0 })
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, x))).run();
         } else {
@@ -1095,8 +1096,8 @@ export const focusLabel = rangeLevel;
 
 // заголовок фокус-сообщения; dd — дата смерти/развода, если есть;
 // радиус — цифрой перед ключом
-export const focusHead = (key, radius, dd) =>
-    String(radius) + " " + key + (dd ? " " + dd : "");
+export const focusHead = (key, radius, dd, dabt) =>
+    String(radius) + " " + key + (dd && dabt !== DEAT_Y_ABT ? " " + dd : "");
 
 // список событий по множеству фокуса (focusListText) — канон tgcloud/lib/tree.cjs
 // (с A3): формат строки и сортировки общие с ВК; handlers берут его реэкспортом ниже,
@@ -1159,7 +1160,7 @@ export function splitText(text, MAX = 4000) {
 // у бездатных половин ключа нет, и семьи разных жён одного мужа сливаться
 // не должны). keys — необязательный набор персон: фрагмент только по ним (для
 // сообщений-связей)
-export async function gedcomText(chatId, keys) {
+export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot) {
     const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     const gdate = d => { const [y, mo, dd] = d.split("-").map(Number); return dd + " " + MON[mo - 1] + " " + y; };
     // хвост-метка заглушки «Имя ~xref» живёт в БД для уникальности ключей
@@ -1180,7 +1181,15 @@ export async function gedcomText(chatId, keys) {
     };
     const xrefs = Array.isArray(keys?.xrefs) ? new Set(keys.xrefs) : null;
     const hasKeys = Array.isArray(keys) && keys.length > 0;
-    const selected = xrefs ? (await indiRows(chatId)).filter(r => xrefs.has(r.xref)).sort((a, b) => a.id - b.id) : null;
+    const source = privacy && exportRows.get(snapshot);
+    if (privacy && !source) throw new Error('Export snapshot is missing.');
+    const people = source?.people ?? (await indiRows(chatId)).sort((a, b) => a.id - b.id);
+    const byXref = new Map(people.map(r => [r.xref, r]));
+    const keyOf = x => {
+        const i = byXref.get(x);
+        return i?.birtD != null ? i.name + ' ' + i.birtD : null;
+    };
+    const selected = xrefs ? people.filter(r => xrefs.has(r.xref)) : null;
     if (keys?.snapshot && selected) {
         const expected = new Map(keys.snapshot[0].filter(p => xrefs.has(p.key)).map(p => [p.key, p]));
         if (expected.size !== selected.length || selected.some(r => {
@@ -1189,15 +1198,15 @@ export async function gedcomText(chatId, keys) {
         })) throw new Error('Выбранные персоны изменились.');
     }
     const dated = selected ? selected.filter(r => r.birtD != null).map(recOfIndi)
-        : (await personRows(chatId)).filter(r => !hasKeys || keys.includes(pkey(r)));
+        : people.filter(r => r.birtD != null && (!hasKeys || keys.includes(keyOf(r.xref)))).map(recOfIndi);
     const persons = dated.map(localRecord);
     const idOf = new Map(persons.map(r => [r.xref, r.xref]));
     // усыновления: xref ребёнка → xref семьи (chil.adopted)
-    const children = await chilRows(chatId);
+    const children = source?.children ?? (await chilRows(chatId)).sort((a, b) => a.id - b.id);
     const adoptedOf = new Map();
     for (const c of children) if (c.adopted) adoptedOf.set(c.indi, c.fam);
     const childrenOf = new Map();
-    for (const c of children.sort((a, b) => a.id - b.id)) {
+    for (const c of children) {
         if (!childrenOf.has(c.fam)) childrenOf.set(c.fam, []);
         childrenOf.get(c.fam).push(c);
     }
@@ -1209,30 +1218,30 @@ export async function gedcomText(chatId, keys) {
     const fams = [], stubInfo = new Map();
     const stubFrom = i => ({ xref: i.xref, name: i.name, sex: i.sex || null, deat: i.deatD || null, dp: i.deatPlac || null,
         dh: i.deatH, dm: i.deatM, dsrcH: i.dsrcH, dsrcM: i.dsrcM,
-        dabt: i.deatD ? i.deatAbt || 0 : 0, note: i.note || null });
+        dabt: i.deatAbt || 0, note: i.note || null });
     if (selected) for (const i of selected) if (i.birtD == null) stubInfo.set(i.xref, stubFrom(i));
-    for (const f of (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
+    for (const f of source?.families ?? (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
         const par = [], chd = [], stubs = [], kstubs = [];
-        const stubOfX = async x => {
+        const stubOfX = x => {
             if (xrefs) return stubInfo.get(x) || null;
-            const i = await getIndi(chatId, x);
+            const i = byXref.get(x);
             return i?.name ? stubFrom(i) : null;
         };
         for (const [role, x] of [['HUSB', f.husb], ['WIFE', f.wife]]) {
             if (!x || xrefs && !xrefs.has(x)) continue;
-            const k = xrefs ? idOf.get(x) : await keyOfXref(chatId, x);
+            const k = xrefs ? idOf.get(x) : keyOf(x);
             if (k) par.push({ x, k, role });
             else {
-                const st = await stubOfX(x);
+                const st = stubOfX(x);
                 if (st) stubs.push({ ...st, role });
             }
         }
         for (const r of childrenOf.get(f.xref) || []) {
             if (xrefs && !xrefs.has(r.indi)) continue;
-            const k = xrefs ? idOf.get(r.indi) : await keyOfXref(chatId, r.indi);
+            const k = xrefs ? idOf.get(r.indi) : keyOf(r.indi);
             if (k) chd.push({ x: r.indi, k });
             else {
-                const st = await stubOfX(r.indi);
+                const st = stubOfX(r.indi);
                 if (st) kstubs.push(st);
             }
         }
@@ -1283,7 +1292,10 @@ export async function gedcomText(chatId, keys) {
         out.push("1 BIRT", "2 DATE " + gdateAbt(r.d, r.abt));
         if (r.srcH !== undefined) out.push("3 TIME " + String(r.srcH).padStart(2, "0") + ":" + String(r.srcM).padStart(2, "0"));
         if (r.plac) out.push("2 PLAC " + r.plac);
-        if (r.dd) {
+        if (r.dabt === DEAT_Y_ABT) {
+            out.push('1 DEAT Y');
+            if (r.dp) out.push('2 PLAC ' + r.dp);
+        } else if (r.dd) {
             out.push("1 DEAT", "2 DATE " + gdateAbt(r.dd, r.dabt));
             if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
             if (r.dp) out.push("2 PLAC " + r.dp);
@@ -1303,7 +1315,10 @@ export async function gedcomText(chatId, keys) {
         out.push("0 @" + stubId.get(x) + "@ INDI");
         out.push("1 NAME " + cleanName(st.name));
         if (st.sex) out.push("1 SEX " + st.sex);
-        if (st.deat) {
+        if (st.dabt === DEAT_Y_ABT) {
+            out.push('1 DEAT Y');
+            if (st.dp) out.push('2 PLAC ' + st.dp);
+        } else if (st.deat) {
             const r = localRecord({ ...st, dd: st.deat });
             out.push("1 DEAT", "2 DATE " + gdateAbt(r.dd, st.dabt));
             if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
@@ -1340,7 +1355,8 @@ export async function gedcomText(chatId, keys) {
         out.push(...gedNoteLines(f.fnote, false, out, start));
     }
     out.push("0 TRLR");
-    return out.join("\n");
+    const ged = out.join("\n");
+    return privacy ? redactGedcom(ged, privacy) : ged;
 }
 
 // ============================== РОДОСЛОВНАЯ РОСПИСЬ -+=: вывод ==============================
@@ -1355,6 +1371,9 @@ export async function gedcomText(chatId, keys) {
 // fam в виде полу: hKey/wKey — xref реальных персон, hName/wName — имена
 // заглушек (супруг без записи), children — xref детей, marr/div/note;
 // строки персон/семей чата — общий вход chatFlatText и branchFlatText
+// A protected export must classify and serialize the same version of each xref.
+const exportRows = new WeakMap();
+
 export async function flatRows(chatId) {
     const rows = (await indiRows(chatId)).sort((a, b) => a.id - b.id);
     const persons = rows.map(r => ({
@@ -1369,14 +1388,16 @@ export async function flatRows(chatId) {
         abt: r.birtAbt ?? undefined, dabt: r.deatAbt || undefined,
     }));
     const known = new Set(persons.map(p => p.key));
+    const childRows = (await chilRows(chatId)).sort((a, b) => a.id - b.id);
+    const familyRows = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
     const children = new Map();
-    for (const r of (await chilRows(chatId)).sort((a, b) => a.id - b.id)) {
+    for (const r of childRows) {
         if (!known.has(r.indi)) continue;
         if (!children.has(r.fam)) children.set(r.fam, []);
         children.get(r.fam).push(r.indi);
     }
     const fams = [];
-    for (const f of (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
+    for (const f of familyRows) {
         const F = { xref: f.xref, hKey: null, hName: null, wKey: null, wName: null, children: [], marr: null, div: null, note: f.note || null };
         for (const [slot, x] of [['hKey', f.husb], ['wKey', f.wife]]) {
             if (known.has(x)) F[slot] = x;
@@ -1392,7 +1413,9 @@ export async function flatRows(chatId) {
     const famsOrd = famsByGenerations(fams,
         f => [f.hKey, f.wKey].filter(k => k != null), f => f.children);
     for (let i = 0; i < fams.length; i++) fams[i] = famsOrd[i];
-    return [persons, fams];
+    const snapshot = [persons, fams];
+    exportRows.set(snapshot, { people: rows, children: childRows, families: familyRows });
+    return snapshot;
 }
 
 // метка росписи РАДИУСА (chatFlatText по keys — .ged.txt третьего прицепа 🧬):
@@ -1402,11 +1425,16 @@ export async function flatRows(chatId) {
 // строки «#» парсер росписи пропускает как комментарии — состав не меняется
 export const NOT_FOR_GRAFT = "#not for cut and graft";
 
-export async function chatFlatText(chatId, keys = null, snapshot = null) {
+export async function chatFlatText(chatId, keys = null, snapshot = null, privacy = null) {
     // keys (опционально) — фокус-радиус: роспись только этого подмножества
     // (сродни gedcomText); семьи фильтруются по касанию персон/детей
     const hasKeys = Array.isArray(keys) && keys.length > 0;
     const [allPersons, allFams] = snapshot ?? await flatRows(chatId);
+    const render = (persons, fams) => {
+        const [publicPersons, publicFams] = privacy ? privacy.rows([persons, fams]) : [persons, fams];
+        return (privacy || hasKeys || Array.isArray(keys?.xrefs) ? NOT_FOR_GRAFT + '\n' : '')
+            + flatTreeText(publicPersons, publicFams, true);
+    };
     if (Array.isArray(keys?.xrefs)) {
         const xrefs = new Set(keys.xrefs);
         const selected = allPersons.filter(p => xrefs.has(p.key));
@@ -1414,20 +1442,20 @@ export async function chatFlatText(chatId, keys = null, snapshot = null) {
         const fams = allFams.map(f => ({ ...f, hKey: xrefs.has(f.hKey) ? f.hKey : null,
             wKey: xrefs.has(f.wKey) ? f.wKey : null, children: f.children.filter(k => xrefs.has(k)) }))
             .filter(f => f.hKey || f.wKey || f.children.length);
-        return NOT_FOR_GRAFT + '\n' + flatTreeText(selected, fams, true);
+        return render(selected, fams);
     }
     const persons = allPersons.filter(p => !hasKeys
         || keys.includes(p.name + " " + (p.d ?? "")));
-    if (!hasKeys) return flatTreeText(persons, allFams, true); // canonical — рецепт порядка
+    if (!hasKeys) return render(persons, allFams); // canonical — рецепт порядка
     const kOf = new Map(allPersons.map(p => [p.key, p.name + " " + (p.d ?? "")]));
     // роспись радиуса — тот же канонический рецепт, что и у целого древа:
     // порядок больше не «героевоцентричный» (герой посередине), семьи —
     // по дате свадьбы/старшему супругу. Для резки-прививки не годится всё
     // равно: первой строкой метка NOT_FOR_GRAFT, parseTree читает её в
     // tree.noGraft, cutAndGraft такую роспись отвергает
-    return NOT_FOR_GRAFT + "\n" + flatTreeText(persons, allFams.filter(f =>
+    return render(persons, allFams.filter(f =>
         [f.hKey, f.wKey, ...f.children].some(k => k != null
-            && keys.includes(kOf.get(k) || ""))), true);
+            && keys.includes(kOf.get(k) || ""))));
 }
 
 // чистые подмножества росписи ветви героя: fams, где герой/потомок является
@@ -1523,29 +1551,34 @@ export async function chartFor(chatId, keys, title, heroKey = null, range = null
     return diagnose ? chart : { pdf: await chart.renderPdf(), persons: chart.persons };
 }
 
-async function prepareChart(chatId, keys, title, heroKey, range, diagnose = false, fynnySetting) {
+async function prepareChart(chatId, keys, title, heroKey, range, diagnose = false, fynnySetting,
+    { snapshot = keys?.snapshot, privacy, heroXref } = {}) {
+    snapshot ??= await flatRows(chatId);
     if (Array.isArray(keys?.xrefs)) {
-        const snapshot = keys.snapshot ?? await flatRows(chatId);
         const fynny = fynnySetting ?? (await getSettings(chatId)).fynny;
         return prepareXrefChart(snapshot, await linkPairs(chatId), await focusSpousePairs(chatId), keys.xrefs,
-            title, keys.heroXref, range, fynny);
+            title, keys.heroXref, range, fynny, privacy);
     }
-    const snapshot = await flatRows(chatId);
     const pairs = await linkPairs(chatId), spousePairs = await focusSpousePairs(chatId);
     const xOf = new Map(snapshot[0].filter(p => p.d != null).map(p => [p.name + " " + p.d, p.key]));
     const hasKeys = Array.isArray(keys) && keys.length > 0;
-    const persons = (await personRows(chatId)).filter(r => !hasKeys || keys.includes(pkey(r)));
+    const source = privacy && exportRows.get(snapshot);
+    const allPeople = source?.people ?? await indiRows(chatId);
+    const dated = allPeople.filter(r => r.birtD != null).sort((a, b) => a.id - b.id).map(recOfIndi);
+    const persons = dated.filter(r => !hasKeys || keys.includes(pkey(r)));
     const keySet = new Set(persons.map(r => pkey(r)));
-    let rows = persons.map(r => ({ xref: xOf.get(pkey(r)), name: r.n, birth: r.d, h: r.h, m: r.m, death: r.dd || null, sex: r.sex || null, abt: r.abt ?? 0 }));
+    let rows = persons.map(r => ({ xref: r.xref, name: r.n, birth: r.d, h: r.h, m: r.m,
+        death: r.dd || null, dabt: r.dabt, sex: r.sex || null, abt: r.abt ?? 0 }));
     const stubSpouses = [];
     // якоря бездатных: год ДР датированного супруга (первой семьи по порядку)
-    const stubs = (await indiRows(chatId)).filter(r => r.birtD == null && r.name !== "");
+    const stubs = allPeople.filter(r => r.birtD == null && r.name !== "");
+    const byXref = new Map(allPeople.map(r => [r.xref, r]));
     const stubOf = new Map(stubs.map(r => [r.xref, r]));
     const anchor = new Map(); // xref бездатного → { yr, spKey, fam }
-    for (const f of (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
+    for (const f of source?.families ?? (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
         for (const [a, b] of [[f.husb, f.wife], [f.wife, f.husb]]) {
             if (!a || !b || !stubOf.has(a) || anchor.has(a)) continue;
-            const sp = await getIndi(chatId, b);
+            const sp = byXref.get(b);
             if (sp && sp.birtD != null)
                 anchor.set(a, { yr: Number(sp.birtD.slice(0, 4)), spKey: sp.name + " " + sp.birtD, fam: f.xref });
         }
@@ -1564,7 +1597,8 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
         taken.add(k);
         stubSpouses.push([an.spKey, k]);
         if (!famStubKey.has(an.fam)) famStubKey.set(an.fam, k);
-        rows.push({ xref: x, name: s.name, k, birth: null, anchor: an.yr, death: s.deatD || null, sex: s.sex || null });
+        rows.push({ xref: x, name: s.name, k, birth: null, anchor: an.yr,
+            death: s.deatD || null, dabt: s.deatAbt, sex: s.sex || null });
     }
     // родители ребёнка: датированные, вошедшие в чарт + бездатный супруг
     // (свой ключ «Имя якорь»); fill ds/sk, ключ бездатного не под ckey
@@ -1595,7 +1629,7 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
         fynny: fynnySetting ?? (await getSettings(chatId)).fynny,
         pairs: pairs.map(([p, c]) => [ckey(p), ckey(c)]),
         spouses: [...spousePairs.map(sp => sp.map(ckey)), ...stubSpouses],
-        sex: Object.fromEntries([...(await personRows(chatId)).map(r => [pkey(r), r.sex || null]),
+        sex: Object.fromEntries([...dated.map(r => [pkey(r), r.sex || null]),
             ...rows.filter(r => r.k).map(r => [r.k, r.sex])]),
     } : null;
     if (diagnose) return chartDiagnostics(rows, links, chartFont());
@@ -1611,7 +1645,7 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
     // заглушки без даты — пропускаются). Пара: обе датированные — как
     // прежде; датированный + бездатный в чарте — ключ бездатного («Имя
     // якорь»); бездатный не в чарте (вне фрагмента) — вертикали нет
-    const bornOf = new Map((await personRows(chatId)).map(r => [pkey(r), r.d]));
+    const bornOf = new Map(dated.map(r => [pkey(r), r.d]));
     const phantoms = [];
     const marriages = [];           // свадьбы с датой: { fam: [ключ, ключ], year };
                                     // один супруг в чарте — fam: [ключ] (зарубка)
@@ -1636,34 +1670,48 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
                     abt: snapshot[0].find(p => p.key === xOf.get(c))?.abt ?? 0 },
             })) });
     }
+    if (privacy) {
+        rows = rows.map(r => privacy.row(r));
+        for (const p of phantoms) for (const child of p.children) child.r = privacy.row(child.r);
+    }
     const model = chartModel(title, rows, links, { ...rel, phantoms }, marriages);
     return { model, persons: rows.length, async renderPdf() {
         const annotationText = createPdfAnnotationText(snapshot, pairs, spousePairs,
-            rel?.fynny ?? fynnySetting ?? (await getSettings(chatId)).fynny);
-        const metadata = pdfPersonMetadata(snapshot, heroKey, xOf.get(heroKey), range);
+            rel?.fynny ?? fynnySetting ?? (await getSettings(chatId)).fynny, privacy);
+        const xref = heroXref ?? xOf.get(heroKey);
+        const metadata = pdfPersonMetadata(snapshot, privacy ? privacy.key(heroKey, xref) : heroKey, xref, range);
         return chartPdf(title, rows, links, chartFont(), rel, marriages, annotationText, metadata, model);
     } };
 }
 
-export async function sendGedcom(chatId, keys, head, replyTo) {
+export async function sendGedcom(chatId, keys, head, replyTo, heroKey = null, heroXref = null) {
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     try {
-        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys));
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: head,
-            document: new InputFile(bytes, fileBaseOf(head) + '.ged', { type: 'text/plain' }) });
+        const s = await getSettings(chatId);
+        const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId) : null;
+        const privacy = snapshot ? exportPrivacy(snapshot) : null;
+        const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
+        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot));
+        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title,
+            document: new InputFile(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' }) });
     } catch (e) {
         console.error('gedcom:', e.message);
         await api.sendMessage({ chat_id: chatId, reply_parameters, text: 'Не удалось выгрузить GEDCOM.' });
     }
 }
 
-export async function sendPdf(chatId, head, heroKey, radius, replyTo) {
+export async function sendPdf(chatId, head, heroKey, radius, replyTo, heroXref = null) {
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     try {
-        const keys = heroKey ? focusKeys(await linkPairs(chatId), heroKey, radius, await focusSpousePairs(chatId)) : undefined;
-        const { pdf } = await chartFor(chatId, keys, head.replace(/^\d\s+/, ''), heroKey, radius);
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: head,
-            document: new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(head) + '.pdf', { type: 'application/pdf' }) });
+        const s = await getSettings(chatId);
+        const snapshot = await flatRows(chatId);
+        const privacy = s.hide ? exportPrivacy(snapshot) : null;
+        const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
+        const chart = await exportChart(chatId, title, heroKey, radius, s, { snapshot, privacy, heroXref });
+        if (chart.error) throw chart.error;
+        const pdf = await chart.renderPdf();
+        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title,
+            document: new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' }) });
     } catch (e) {
         console.error('pdf:', e.message);
         const text = e.message.startsWith('PDF: лимит ') ? e.message
@@ -1672,18 +1720,17 @@ export async function sendPdf(chatId, head, heroKey, radius, replyTo) {
     }
 }
 
-const exportChart = (chatId, head, heroKey, radius, s, selector = null) => epubChart(async () => {
+const exportChart = (chatId, head, heroKey, radius, s, options) => epubChart(async () => {
     // PDF and SVG use the same chart candidates; viewer GEDCOM uses the list keys.
-    const keys = selector ?? (heroKey ? focusKeys(await linkPairs(chatId), heroKey, radius, await focusSpousePairs(chatId)) : undefined);
-    return prepareChart(chatId, keys, head.replace(/^\d\s+/, ''), heroKey, radius, false, s.fynny);
+    const keys = options.selector ?? (heroKey ? focusKeys(await linkPairs(chatId), heroKey, radius, await focusSpousePairs(chatId)) : undefined);
+    return prepareChart(chatId, keys, head.replace(/^\d\s+/, ''), heroKey, radius, false, s.fynny, options);
 });
 
-async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, selector = null) {
+async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { snapshot, privacy, selector }) {
     const title = selector ? fileBaseOf(focusHead(heroKey, radius)) : epubBase(heroKey, radius);
-    const snapshot = selector?.snapshot ?? await flatRows(chatId);
     const annotations = viewerAnnotations(g, snapshot, await linkPairs(chatId),
-        await focusSpousePairs(chatId), s.fynny, chart.model);
-    const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot });
+        await focusSpousePairs(chatId), s.fynny, chart.model, undefined, privacy);
+    const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot, privacy });
     return format => format === 'html'
         ? new InputFile(new TextEncoder().encode(html), title + '.html', { type: 'text/html' })
         : new InputFile(viewerEpub(g, title, heroXref, annotations, { heroKey, radius, html }),
@@ -1694,13 +1741,19 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     const label = format.toUpperCase();
     try {
-        const g = await gedcomText(chatId, keys);
+        const s = await getSettings(chatId);
+        const snapshot = keys?.snapshot ?? await flatRows(chatId);
+        const privacy = s.hide ? exportPrivacy(snapshot) : null;
+        const selector = Array.isArray(keys?.xrefs) ? keys : null;
+        const options = { snapshot, privacy, selector, heroXref };
+        const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
+        const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
+        const g = await gedcomText(chatId, keys, privacy, snapshot);
         checkEpubLimit(g, label);
         const radius = parseInt(head, 10) || 1;
-        const s = await getSettings(chatId);
-        const chart = await exportChart(chatId, head, heroKey, radius, s);
-        const documentFor = await exportViewer(chatId, g, heroKey, heroXref, radius, s, chart);
-        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: head, document: documentFor(format) });
+        const chart = await exportChart(chatId, title, heroKey, radius, s, options);
+        const documentFor = await exportViewer(chatId, g, publicKey, heroXref, radius, s, chart, options);
+        await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title, document: documentFor(format) });
     } catch (e) {
         console.error(format + ':', e.message);
         await api.sendMessage({ chat_id: chatId, reply_parameters,
@@ -1708,12 +1761,12 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
     }
 }
 
-export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup) {
+export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup,
+    snapshot = keys?.snapshot, heroXref = keys?.heroXref) {
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: true };
     const edit = text => api.editMessageText({ chat_id: chatId, message_id: replyTo, text, reply_markup: markup });
     const notice = text => api.sendMessage({ chat_id: chatId, reply_parameters, text }).catch(e => console.error('DNA notice:', e.message));
     const enc = new TextEncoder();
-    const base = fileBaseOf(head);
     const radius = heroKey ? parseInt(head, 10) || 1 : null;
     const selector = Array.isArray(keys?.xrefs) ? keys : null;
     const max = 4000;
@@ -1725,10 +1778,11 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
     const preview = overflow ? (prefix + cutLines(pack, max, prefix.length + suffix.length, false)).trimEnd() : prefix + pack;
     const finalText = overflow ? (preview ? preview + '\n' : '') + '✂️' : preview;
     const errors = [];
+    let title = head;
     const send = async (label, make) => {
         try {
             const document = await make();
-            if (document) await api.sendDocument({ chat_id: chatId, reply_parameters, caption: head.slice(0, 1024), document });
+            if (document) await api.sendDocument({ chat_id: chatId, reply_parameters, caption: title.slice(0, 1024), document });
         } catch (e) {
             console.error('DNA ' + label + ':', e.message);
             errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
@@ -1736,17 +1790,27 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
     };
     const formats = ['epub', 'html'].filter(format => s[format]);
     const busy = overflow || s.gedcom || s.pdf || formats.length;
-    let ged, chart, viewer;
-    const getGed = () => ged ??= gedcomText(chatId, keys);
-    const getChart = () => chart ??= exportChart(chatId, head, heroKey, radius, s, selector);
-    const getViewer = async g => {
-        const xref = selector?.heroXref ?? (heroKey ? (await personRows(chatId)).find(r => pkey(r) === heroKey)?.xref : null);
-        const heroXref = xref && g.split('\n').includes('0 @' + xref + '@ INDI') ? xref : null;
-        return exportViewer(chatId, g, heroKey, heroXref, radius, s, await getChart(), selector);
-    };
     if (busy) await edit(finalText + (overflow ? '⏳' : '\n⏳')).catch(e => console.error('DNA loading:', e.message));
     try {
-        if (overflow) await send('роспись', () => new InputFile(enc.encode('\uFEFF' + pack), base + '.ged.txt', { type: 'text/plain' }));
+        if (!busy) return;
+        snapshot ??= await flatRows(chatId);
+        heroXref ??= heroKey ? snapshot[0].find(p => p.name + ' ' + p.d === heroKey)?.key : null;
+        const privacy = s.hide ? exportPrivacy(snapshot) : null;
+        const options = { snapshot, privacy, selector, heroXref };
+        title = privacy ? privacy.head(head, heroKey, heroXref) : head;
+        const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
+        const base = fileBaseOf(title);
+        let ged, chart, viewer;
+        const getGed = () => ged ??= gedcomText(chatId, keys, privacy, snapshot);
+        const getChart = () => chart ??= exportChart(chatId, title, heroKey, radius, s, options);
+        const getViewer = async g => {
+            const anchor = heroXref && g.split('\n').includes('0 @' + heroXref + '@ INDI') ? heroXref : null;
+            return exportViewer(chatId, g, publicKey, anchor, radius, s, await getChart(), options);
+        };
+        if (overflow) await send('роспись', async () => {
+            const filePack = privacy ? await chatFlatText(chatId, keys, snapshot, privacy) : pack;
+            return new InputFile(enc.encode('\uFEFF' + filePack), base + '.ged.txt', { type: 'text/plain' });
+        });
         if (s.gedcom) await send('GEDCOM', async () => new InputFile(enc.encode(await getGed()), base + '.ged', { type: 'text/plain' }));
         if (s.pdf) await send('PDF', async () => {
             try {
@@ -1756,7 +1820,8 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
                 return new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), base + '.pdf', { type: 'application/pdf' });
             } catch (e) {
                 const reason = e.message.replace(/^chart:\s*/, '');
-                if (reason !== 'персоны пусты') await notice('💥 Диаграмма не построена: ' + reason);
+                if (reason !== 'персоны пусты') await notice(privacy && !reason.startsWith('PDF: лимит ')
+                    ? '💥 Диаграмма не построена.' : '💥 Диаграмма не построена: ' + reason);
                 return null;
             }
         });
@@ -1766,6 +1831,9 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             const documentFor = await (viewer ??= getViewer(g));
             return documentFor(format);
         });
+    } catch (e) {
+        console.error('DNA export:', e.message);
+        errors.push('экспорт');
     } finally {
         const errorText = errors.length ? '💥 Не удалось выложить файлы:\n' + errors.join('\n') : '';
         const inlineErrors = errorText && finalText.length + 1 + errorText.length <= max;

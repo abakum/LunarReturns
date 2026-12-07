@@ -1,8 +1,8 @@
 'use strict';
 const reqLib = name => require('../../tgcloud/lib/' + name + '.cjs');
-const { famsByGenerations } = reqLib('tree');
+const { famsByGenerations, focusKeys } = reqLib('tree');
 const { gedNoteLines, NOT_FOR_GRAFT } = reqLib('parse');
-const { localRecord } = reqLib('event-time');
+const { localRecord, DEAT_Y_ABT } = reqLib('event-time');
 const { flatTreeText, subsetBranch } = reqLib('flat');
 const { checkChartLimit, chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = reqLib('chart');
 const { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } = reqLib('annotations');
@@ -15,8 +15,8 @@ const personFromRow = r => {
         if (r.birt_h !== null) { o.h = r.birt_h; o.m = r.birt_m ?? 0; }
         if (r.src_h !== null) { o.srcH = r.src_h; o.srcM = r.src_m ?? 0; }
         if (r.sex) o.sex = r.sex;
-        if (r.deat_d) {
-            o.dd = r.deat_d;
+        if (r.deat_d || r.deat_abt === DEAT_Y_ABT) {
+            if (r.deat_d) o.dd = r.deat_d;
             if (r.deat_h !== null) { o.dh = r.deat_h; o.dm = r.deat_m ?? 0; }
             if (r.dsrc_h !== null) { o.dsrcH = r.dsrc_h; o.dsrcM = r.dsrc_m ?? 0; }
             if (r.deat_plac) o.dp = r.deat_plac;
@@ -27,7 +27,7 @@ const personFromRow = r => {
         return o;
     };
 
-function createExportData({ people, families, children, pairs, settings }) {
+function createExportData({ people, families, children, pairs, settings }, publicExport = false) {
     const byId = new Map(people.map(row => [row.xref, row]));
     const byFamily = new Map();
     for (const row of children) {
@@ -45,6 +45,13 @@ function createExportData({ people, families, children, pairs, settings }) {
     const familyViews = () => views ??= families.map(familyView);
     const spousesOf = () => spouses ??= familyViews().filter(f => f.parents.length === 2).map(f => f.parents);
     const pairsOf = () => pairs;
+    let privacy;
+    const privacyOf = () => publicExport && settings.hide
+        ? privacy ??= reqLib('export-privacy').exportPrivacy(flatRows()) : undefined;
+    function publicHead(head, heroKey, heroXref) {
+        const privacy = privacyOf();
+        return privacy ? privacy.head(head, heroKey, heroXref) : head;
+    }
     function familyView(f) {
         return {
             xref: f.xref, adhoc: !!f.adhoc,
@@ -94,7 +101,7 @@ function createExportData({ people, families, children, pairs, settings }) {
             if (!i || !i.name) return null;
             return { xref: x, name: i.name, sex: i.sex || null, deat: i.deat_d || null, dp: i.deat_plac || null,
                 dh: i.deat_h, dm: i.deat_m, dsrcH: i.dsrc_h, dsrcM: i.dsrc_m,
-                dabt: i.deat_d ? i.deat_abt || 0 : 0, note: i.note || null };
+                dabt: i.deat_abt || 0, note: i.note || null };
         };
         for (const f of families) {
             const par = [], chd = [], stubs = [], kstubs = [];
@@ -168,7 +175,10 @@ function createExportData({ people, families, children, pairs, settings }) {
             out.push("1 BIRT", "2 DATE " + gdateAbt(r.d, r.abt));
             if (r.srcH !== undefined) out.push("3 TIME " + String(r.srcH).padStart(2, "0") + ":" + String(r.srcM).padStart(2, "0"));
             if (r.plac) out.push("2 PLAC " + r.plac);
-            if (r.dd) {
+            if (r.dabt === DEAT_Y_ABT) {
+                out.push('1 DEAT Y');
+                if (r.dp) out.push('2 PLAC ' + r.dp);
+            } else if (r.dd) {
                 out.push("1 DEAT", "2 DATE " + gdateAbt(r.dd, r.dabt));
                 if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
                 if (r.dp) out.push("2 PLAC " + r.dp);
@@ -188,7 +198,10 @@ function createExportData({ people, families, children, pairs, settings }) {
             out.push("0 @" + stubId.get(x) + "@ INDI");
             out.push("1 NAME " + cleanName(st.name));
             if (st.sex) out.push("1 SEX " + st.sex);
-            if (st.deat) {
+            if (st.dabt === DEAT_Y_ABT) {
+                out.push('1 DEAT Y');
+                if (st.dp) out.push('2 PLAC ' + st.dp);
+            } else if (st.deat) {
                 const r = localRecord({ ...st, dd: st.deat });
                 out.push("1 DEAT", "2 DATE " + gdateAbt(r.dd, st.dabt));
                 if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
@@ -225,7 +238,9 @@ function createExportData({ people, families, children, pairs, settings }) {
             out.push(...gedNoteLines(f.fnote, false, out, start));
         }
         out.push("0 TRLR");
-        return out.join("\n");
+        const ged = out.join("\n");
+        const privacy = privacyOf();
+        return privacy ? reqLib('export-privacy').redactGedcom(ged, privacy) : ged;
     }
 
     function flatRows() {
@@ -265,41 +280,48 @@ function createExportData({ people, families, children, pairs, settings }) {
         return [rows, fams];
     }
 
-    function chatFlatText(keys = null) {
+    function chatFlatText(keys = null, privacy) {
         // keys (опционально) — фокус-радиус: роспись только этого подмножества
         // («Имя ГГГГ-ММ-ДД»); семьи фильтруются по касанию персон карт ключей
         const hasKeys = Array.isArray(keys) && keys.length > 0;
         const [rows, allFams] = flatRows();
+        const render = (persons, fams, marked) => {
+            const projected = privacy ? privacy.rows([persons, fams]) : [persons, fams];
+            return (marked || privacy ? NOT_FOR_GRAFT + '\n' : '') + flatTreeText(...projected, true);
+        };
         if (keys?.xrefs) {
             const picked = new Set(keys.xrefs);
             const persons = rows.filter(r => picked.has(r.key));
             const fams = allFams.map(f => ({ ...f, hKey: picked.has(f.hKey) ? f.hKey : null,
                 wKey: picked.has(f.wKey) ? f.wKey : null, children: f.children.filter(k => picked.has(k)) }))
                 .filter(f => f.hKey || f.wKey || f.children.length);
-            return NOT_FOR_GRAFT + '\n' + flatTreeText(persons, fams, true);
+            return render(persons, fams, true);
         }
         const persons = rows.filter(r => !hasKeys || keys.includes(r.name + " " + (r.d ?? "")));
-        if (!hasKeys) return flatTreeText(persons, allFams, true); // canonical — рецепт порядка
+        if (!hasKeys) return render(persons, allFams); // canonical — рецепт порядка
         const kOf = new Map(rows.map(r => [r.key, r.name + " " + (r.d ?? "")]));
         // роспись радиуса — тот же канонический рецепт, что и у целого древа:
         // порядок больше не «героевоцентричный» (герой посередине), семьи —
         // по дате свадьбы/старшему супругу. Для резки-прививки не годится всё
         // равно: первой строкой метка NOT_FOR_GRAFT, parseTree читает её в
         // tree.noGraft, cutAndGraft такую роспись отвергает
-        return NOT_FOR_GRAFT + "\n" + flatTreeText(persons, allFams.filter(f =>
+        return render(persons, allFams.filter(f =>
             [f.hKey, f.wKey, ...f.children].some(k => k != null && keys.includes(kOf.get(k) || ""))), true);
     }
 
-    function prepareChart(keys, title, heroKey, range, diagnose = false, fynnySetting, heroXref) {
+    const exportFlatText = keys => chatFlatText(keys, privacyOf());
+
+    function prepareChart(keys, title, heroKey, range, diagnose = false, fynnySetting, heroXref, privacy) {
         const snapshot = flatRows();
         const pairs = pairsOf(), spousePairs = spousesOf();
         if (keys?.xrefs) return prepareXrefChart(snapshot, pairs, spousePairs, keys.xrefs,
-            title, heroXref, range, fynnySetting ?? settings.fynny);
+            title, heroXref, range, fynnySetting ?? settings.fynny, privacy);
         const xOf = new Map(snapshot[0].filter(p => p.d != null).map(p => [p.name + " " + p.d, p.key]));
         const hasKeys = Array.isArray(keys) && keys.length > 0;
         const recs = personsOf().filter(r => !hasKeys || keys.includes(pkey(r)));
         const keySet = new Set(recs.map(r => pkey(r)));
-        let rows = recs.map(r => ({ xref: xOf.get(pkey(r)), name: r.n, birth: r.d, h: r.h, m: r.m, death: r.dd || null, sex: r.sex || null, abt: r.abt ?? 0 }));
+        let rows = recs.map(r => ({ xref: xOf.get(pkey(r)), name: r.n, birth: r.d, h: r.h, m: r.m,
+            death: r.dd || null, dabt: r.dabt, sex: r.sex || null, abt: r.abt ?? 0 }));
         const stubSpouses = [];
         // якоря бездатных: год ДР датированного супруга (первой семьи по порядку)
         const stubs = people.filter(r => r.birt_d == null && r.name);
@@ -327,7 +349,7 @@ function createExportData({ people, families, children, pairs, settings }) {
             taken.add(k);
             stubSpouses.push([an.spKey, k]);
             if (!famStubKey.has(an.fam)) famStubKey.set(an.fam, k);
-            rows.push({ xref: x, name: s.name, k, birth: null, anchor: an.yr, death: s.deat_d || null, sex: s.sex || null });
+            rows.push({ xref: x, name: s.name, k, birth: null, anchor: an.yr, death: s.deat_d || null, dabt: s.deat_abt, sex: s.sex || null });
         }
         // родители ребёнка: датированные, вошедшие в чарт + бездатный супруг
         // (свой ключ «Имя якорь»); fill ds/sk, ключ бездатного не под ckey
@@ -372,6 +394,7 @@ function createExportData({ people, families, children, pairs, settings }) {
         // прежде; датированный + бездатный в чарте — ключ бездатного («Имя
         // якорь»); бездатный не в чарте (вне фрагмента) — вертикали нет
         const bornOf = new Map(personsOf().map(r => [pkey(r), r.d]));
+        const chartRow = r => privacy ? privacy.row(r) : r;
         const phantoms = [];
         const marriages = [];           // свадьбы с датой: { fam: [ключ, ключ], year };
                                         // один супруг в чарте — fam: [ключ] (зарубка)
@@ -391,31 +414,45 @@ function createExportData({ people, families, children, pairs, settings }) {
             if (yrs.length) phantoms.push({ fam: pair, years: yrs,
                 children: f.children.filter(c => !keySet.has(c) && bornOf.has(c)).map(c => ({
                     year: Number(bornOf.get(c).slice(0, 4)),
-                    r: { xref: xOf.get(c), name: snapshot[0].find(p => p.key === xOf.get(c))?.name || c,
+                    r: chartRow({ xref: xOf.get(c), name: snapshot[0].find(p => p.key === xOf.get(c))?.name || c,
                         birth: bornOf.get(c), h: recs.find(p => pkey(p) === c)?.h, m: recs.find(p => pkey(p) === c)?.m,
-                        abt: snapshot[0].find(p => p.key === xOf.get(c))?.abt ?? 0 },
+                        abt: snapshot[0].find(p => p.key === xOf.get(c))?.abt ?? 0 }),
                 })) });
         }
+        if (privacy) rows = rows.map(chartRow);
         const model = chartModel(title, rows, links, { ...rel, phantoms }, marriages);
         return { model, persons: rows.length, renderPdf() {
-            const annotationText = createPdfAnnotationText(snapshot, pairs, spousePairs, rel?.fynny ?? fynnySetting ?? settings.fynny);
-            const metadata = pdfPersonMetadata(snapshot, heroKey, xOf.get(heroKey), range);
+            const annotationText = createPdfAnnotationText(snapshot, pairs, spousePairs, rel?.fynny ?? fynnySetting ?? settings.fynny, privacy);
+            const xref = heroXref ?? xOf.get(heroKey);
+            const metadata = pdfPersonMetadata(snapshot, privacy ? privacy.key(heroKey, xref) : heroKey, xref, range);
             return chartPdf(title, rows, links, chartFont(), rel, marriages, annotationText, metadata, model);
         } };
     }
 
-    function exportViewer(g, heroKey, heroXref, radius, s, chart, progress) {
+    function exportChart(keys, head, heroKey, range, fynny, heroXref) {
+        const { epubChart } = reqLib('epub');
+        return epubChart(() => prepareChart(
+            heroKey && !keys?.xrefs ? focusKeys(pairsOf(), heroKey, range, spousesOf()) : keys,
+            publicHead(head, heroKey, heroXref).replace(/^\d\s+/, ''),
+            heroKey, range, false, fynny, heroXref, privacyOf()));
+    }
+
+    function exportViewer(g, heroKey, heroTargetXref, radius, s, chart, progress) {
         const { viewerEpub, viewerWithChart, epubBase, zipFiles } = reqLib('epub');
         const { viewerAnnotations } = reqLib('viewer');
         const snapshot = flatRows();
+        heroTargetXref ??= heroKey && personsOf().find(r => pkey(r) === heroKey)?.xref;
+        const heroXref = heroTargetXref && g.split('\n').includes('0 @' + heroTargetXref + '@ INDI') ? heroTargetXref : null;
         const heroName = !heroKey && indiOf(heroXref)?.name;
-        const title = heroName ? fileBaseOf((radius || 1) + ' ' + heroName) : epubBase(heroKey, radius || 1);
+        const privacy = privacyOf();
+        const publicKey = privacy ? privacy.key(heroKey, heroTargetXref) : heroKey;
+        const title = heroName ? fileBaseOf((radius || 1) + ' ' + heroName) : epubBase(publicKey, radius || 1);
         const annotations = viewerAnnotations(g, snapshot, pairsOf(), spousesOf(), s.fynny, chart.model,
-            (done, total) => progress?.('annotations', done, total));
-        const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot });
+            (done, total) => progress?.('annotations', done, total), privacy);
+        const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot, privacy });
         progress?.('markup', 1, 1);
         return format => format === 'html' ? [title + '.zip', zipFiles([[title + '.html', html]])]
-            : [title + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || heroKey, radius: radius || 1, html })];
+            : [title + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || publicKey, radius: radius || 1, html })];
     }
     function branchFlatText(key) {
         const [rows, fams] = flatRows();
@@ -435,7 +472,8 @@ function createExportData({ people, families, children, pairs, settings }) {
         return flatTreeText(ordered, branch);
     }
 
-    return { gedcomText, flatRows, chatFlatText, branchFlatText, prepareChart, exportViewer, personsOf, spousesOf, pairsOf };
+    return { gedcomText, flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, exportFlatText,
+        exportChart, exportViewer, personsOf, spousesOf, pairsOf };
 }
 
 module.exports = { createExportData, personFromRow };

@@ -118,10 +118,10 @@ module.exports = async (o, { deps, peerId, source }) => {
             p.c === "foc" ? focusLabel(radius)
                 : (p.c === "foc:bell" ? "список " : (p.c === "foc:flat" ? "пачка ветви " : "древо ")) + focusLabel(radius));
         if (p.c === "foc:tree") {
-            const head = focusHead(key, radius, rec.dd);
+            const head = focusHead(key, radius, rec.dd, rec.dabt);
             const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
             try {
-                await exportFocused(o, head, key, radius, kb);
+                await exportFocused(o, head, key, radius, kb, undefined, rec.fx ?? rec.xref);
             } catch (e) {
                 console.error("DNA export:", e);
                 await editOrigin(o, head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
@@ -131,7 +131,7 @@ module.exports = async (o, { deps, peerId, source }) => {
         // «-+=» на фокусе: роспись ВЕТВИ героя (.ged.txt) — вся глубина, герой
         // первой строкой; реплай правленной росписью на цитату заменяет ветвь
         if (p.c === "foc:flat") {
-            const head = focusHead(key, radius, rec.dd);
+            const head = focusHead(key, radius, rec.dd, rec.dabt);
             const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
             if (!deps.withWorkerUpdate || source !== 'long_poll') await vkApi("messages.edit", { peer_id: peerId, conversation_message_id: o.conversation_message_id,
                 message: head + "\n-+=⏳", keyboard: kb }).catch(e => console.error("flat loading:", e.message));
@@ -139,13 +139,13 @@ module.exports = async (o, { deps, peerId, source }) => {
             const pack = await computeExport(peerId, 'branch', {}, key,
                 { cmid: o.conversation_message_id, text: head + '\n-+=⏳', keyboard: kb });
             if (!pack) { await editOrigin(o, head + "\n(ветвь пуста)", kb); return; }
-            const txt = focusHead(key, radius, rec.dd) + "\n" + pack;
+            const txt = focusHead(key, radius, rec.dd, rec.dabt) + "\n" + pack;
             if (txt.length <= 4000) { await editOrigin(o, txt, kb); return; }
             // перелив: держ = голова, метка, обрезанные целые строки росписи
             // (до ~4000) и ✂️⏳ в конце; роспись — файлом, после прицепа — тот
             // же текст со ✂️ без часов (правка текста обязательно с
             // повторным attachment — ВК сбрасывает вложения у правки без них)
-            const fh = focusHead(key, radius, rec.dd);
+            const fh = focusHead(key, radius, rec.dd, rec.dabt);
             const inner = cutLines(pack, 4000,
                 fh.length + 1 + NOT_FOR_GRAFT.length + 1 + "\n✂️⏳".length, false);
             const holdTxt = fh + "\n" + NOT_FOR_GRAFT + "\n" + inner + "\n✂️⏳";
@@ -181,7 +181,7 @@ module.exports = async (o, { deps, peerId, source }) => {
         }
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
         const byFull = false;
-        const head = focusHead(key, radius, rec.dd);
+        const head = focusHead(key, radius, rec.dd, rec.dabt);
         const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
         if (p.c === "foc") {
             await editOrigin(o, head, kb);
@@ -347,7 +347,7 @@ module.exports = async (o, { deps, peerId, source }) => {
         if (!list) {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "событий нет");
             const current = await cmidText(peerId, o.conversation_message_id);
-            if (current !== null && current.replace(/\((fynny|trim)=[01]\)/g, '($1=0)') !== HELP)
+            if (current !== null && current.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)') !== HELP)
                 await editOrigin(o, "Событий нет", await peerKeyboard(peerId, o.user_id));
             return;
         }

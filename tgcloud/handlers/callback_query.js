@@ -16,7 +16,7 @@ import {
     NOT_FOR_GRAFT, cutLines,
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
-    applyTree, cutAndGraft, treeReport, chatFlatText,
+    applyTree, cutAndGraft, treeReport, chatFlatText, flatRows,
     isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson,
 } from '../lib/bot.js';
 
@@ -90,7 +90,7 @@ export default async function (cq, ctx) {
 
     // сообщение со справкой (/start) редактировать нельзя — только тост;
     // в остальных (со списком событий) при пустом списке стираем показанное
-    const isHelp = cq.message?.text?.replace(/\((fynny|trim)=[01]\)/g, '($1=0)') === HELP;
+    const isHelp = cq.message?.text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)') === HELP;
 
     if (data === "bell") {
         // список событий (.txt): всегда рендер по ММ-ДД, без подписного
@@ -319,11 +319,12 @@ export default async function (cq, ctx) {
     if (data === "tree") {
         const kb = cq.message.reply_markup;
         try {
-            const pack = await chatFlatText(chatId);
+            const snapshot = await flatRows(chatId);
+            const pack = await chatFlatText(chatId, null, snapshot);
             if (!pack.trim()) { await answer("древо пусто"); return; }
             await answer("древо чата");
             await sendGedPdf(chatId, undefined, "Древо чата", null, pack,
-                await getSettings(chatId), cq.message.message_id, kb);
+                await getSettings(chatId), cq.message.message_id, kb, snapshot);
         } catch (e) {
             console.error("DNA export:", e);
             await editText("💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
@@ -348,7 +349,7 @@ export default async function (cq, ctx) {
             await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
         if (data !== "foctree") await answer(data === "focbell" ? "список " + focusLabel(radius)
             : (data === "focflat" ? "пачка ветви " : "") + focusLabel(radius));
-        const head = focusHead(row.pkey, radius, rec.dd);
+        const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
         if (selectRadius) {
             await editText(head, focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref));
             return;
@@ -380,12 +381,13 @@ export default async function (cq, ctx) {
             const kb = cq.message.reply_markup;
             try {
                 const keys = focusListKeys(pairs, spPairs, row.pkey, radius, await sexOf(), false);
-                const pack = keys.length ? await chatFlatText(chatId, keys) : '';
+                const snapshot = keys.length ? await flatRows(chatId) : null;
+                const pack = snapshot ? await chatFlatText(chatId, keys, snapshot) : '';
                 if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) { await answer("древо пусто"); return; }
                 await answer("древо " + focusLabel(radius));
                 const s = await getSettings(chatId);
                 await sendGedPdf(chatId, keys, head, row.pkey, pack, s, cq.message.message_id,
-                    kb ?? focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref));
+                    kb ?? focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), snapshot, fxref);
             } catch (e) {
                 console.error("DNA export:", e);
                 await editText(head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);

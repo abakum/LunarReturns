@@ -5,6 +5,7 @@
 // (ТГ: tg-spoiler/htmlEsc, ВК: plain). Правки — только здесь.
 
 const { newStyleDate } = require('./religion.cjs');
+const { DEAT_Y_ABT } = require('./event-time.cjs');
 
 const REPLY_TARGET_ERROR = "Не удалось найти цитируемую запись в дереве этого чата. Ответьте на актуальное событие пользователя, расчёт, фокус или экспорт ветви самого бота с однозначным героем. Для всего чата отправьте команду без ответа.";
 
@@ -24,6 +25,7 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
     + "/trim1 — импорт .ged/.ged.txt: инициалы, без мест и примечаний; /trim0 — полные данные (trim=0).\n"
+    + "/hide1 — в .ged, .html, .pdf, .epub и росписи-файле 🧬 оставлять только годы событий живых и убирать их свободные примечания; /hide0 — полные данные (hide=0). Сообщения и резерв -old.ged остаются полными. Защищённые файлы не подходят для точного восстановления.\n"
     + "/текст — поиск по началу строки (/Иван или /Иван Петров или /Иван Петров 1991).\n"
     + "/ текст — поиск по подстроке. Справочник поиска: https://github.com/abakum/LunarReturns/blob/main/SEARCH.md\n\n"
     + "Родословная роспись обычным сообщением добавляет данные; в ответ на событие ЗАМЕНЯЕТ ветвь героя.\n"
@@ -33,7 +35,8 @@ const HELP = "Отправьте событие, покажу лунно-сол�
 
 function helpText(settings = {}) {
     return HELP.replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
-        .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')');
+        .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
+        .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
 }
 
 // примерная дата текстом: гранулярность G — урезание («1234», «1234-05»),
@@ -48,6 +51,7 @@ function approxOut(d, abt) {
 
 // Mark converted full dates so copying a displayed event preserves its key.
 function eventDate(d, abt = 0) {
+    if (abt === DEAT_Y_ABT) return 'смерть без даты';
     const shown = newStyleDate(d), text = approxOut(shown, abt);
     return shown !== d && abt % 3 === 0 ? text.replace(/-/g, "_") : text;
 }
@@ -92,7 +96,7 @@ function chatPersonKey(name, date, abt) {
     if (!name || name !== name.trim() || /^[\/+\-=]/.test(name) || /[#\x00-\x1f\x7f\u2028\u2029]/.test(name)) return null;
     const query = '/' + name + (date != null ? ' ' + approxOut(date, abt) : '');
     if (TREE_EXPORT_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
-        || /^\/(?:start|today|bell[1-5]?|links|trim[01]|fynny[01])(?:@\S+)?$/i.test(query)) return null;
+        || /^\/(?:start|today|bell[1-5]?|links|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
     return query;
 }
 

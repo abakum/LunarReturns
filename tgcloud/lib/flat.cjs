@@ -18,7 +18,7 @@
 const { approxOut } = require('./text.cjs');
 const { focusDepth, focusListKeys, focusListText } = require('./tree.cjs');
 const { kinLabel } = require('./kinship.cjs');
-const { localRecord } = require('./event-time.cjs');
+const { localRecord, DEAT_Y_ABT, DEAT_Y_MARK } = require('./event-time.cjs');
 
 // ключ персоны «Имя Д» — дословно как в копиях (lunarreturns.js, bot.js:
 // там DB-тиры держат собственный; здесь у flatHitKey своя, дословная)
@@ -137,7 +137,13 @@ function subsetBranch(persons, fams, x, extraKids = null) {
 // их семей; плавающие и остаток — по возрасту. Росписи радиуса и ветви героя
 // (герой первой строкой) — как прежде
 function flatTreeText(persons, fams, canonical = false, structured = false, heroKey = null) {
-    persons = persons.map(localRecord);
+    persons = persons.map(p => {
+        const r = localRecord(p);
+        if (r.dabt !== DEAT_Y_ABT) return r;
+        const details = r.dp ? `Смерть: (${r.dp})` : null;
+        return { ...r, dd: undefined, dh: undefined, dm: undefined, dp: undefined,
+            note: [DEAT_Y_MARK, details, r.note].filter(Boolean).join('^') };
+    });
     const byKey = new Map(persons.map(p => [p.key, p]));
     const pairOf = f => f.hKey != null && f.wKey != null ? JSON.stringify([f.hKey, f.wKey].sort()) : null;
     const counts = new Map();
@@ -164,7 +170,7 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
     // «1234», «1234-05», «1234-05-06~»/«1234-05?»/«1234=»…
     const dOut = approxOut;
     const tail = r => [
-        r.d !== undefined ? dOut(r.d, r.abt) : undefined,
+        r.d !== undefined ? (r.hiddenBirth ?? dOut(r.d, r.abt)) : undefined,
         r.plac
             ? (r.srcH !== undefined && r.srcH !== null ? pad(r.srcH) + ":" + pad(r.srcM ?? 0) : null)
             : (r.h !== undefined && r.h !== null ? pad(r.h) + ":" + pad(r.m ?? 0) : null),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { eventToMsk, localEvent, localRecord, mskGedcom } = require('../tgcloud/lib/event-time.cjs');
+const { eventToMsk, localEvent, localRecord, mskGedcom, DEAT_Y_ABT } = require('../tgcloud/lib/event-time.cjs');
 const { parseTrigger, parseTreeLine, parseGedcom } = require('../tgcloud/lib/parse.cjs');
 const { flatTreeText } = require('../tgcloud/lib/flat.cjs');
 let checks = 0;
@@ -54,6 +54,78 @@ check('GED birth and death preserve Julian nested times', () => {
     assert.deepEqual([ind.deat.date, ind.deat.h], ['1900-02-29', 22]);
 });
 
+check('DEAT Y uses the earlier end of the birth and import limits', () => {
+    const ged = parseGedcom([
+        '0 HEAD',
+        '0 @OLD@ INDI', '1 NAME Old', '1 BIRT', '2 DATE 1 JAN 1900', '3 TIME 00:30', '2 PLAC UTC+5',
+        '1 DEAT y', '2 PLAC Old Town', '2 CAUS fever',
+        '0 @RECENT@ INDI', '1 NAME Recent', '1 BIRT', '2 DATE 1980', '1 DEAT Y',
+        '0 @UNKNOWN@ INDI', '1 NAME Unknown', '1 DEAT Y',
+        '0 @EST@ INDI', '1 NAME Estimated', '1 BIRT', '2 DATE EST 1900', '1 DEAT Y',
+        '0 @FUTURE@ INDI', '1 NAME Future', '1 BIRT', '2 DATE 2027', '1 DEAT Y',
+        '0 @F@ FAM', '1 HUSB @RECENT@', '1 WIFE @UNKNOWN@', '0 TRLR',
+    ].join('\n'));
+    assert.ok(ged.indis.every(ind => !ind.deat?.date), 'Parsing alone must not choose an import-year boundary');
+    const [old, recent, unknown, estimated, future] = mskGedcom(ged, 2026).indis;
+    assert.equal(old.birt.date, '1899-12-31');
+    for (const [person, year] of [[old, 2000], [recent, 2027], [unknown, 2027], [estimated, 2027]]) {
+        assert.deepEqual([person.deat.date, person.deat.abt], [`${year}-01-01`, DEAT_Y_ABT], person.name);
+        assert.ok(['h', 'm', 'srcH', 'srcM', 'time'].every(k => person.deat[k] == null), person.name);
+    }
+    assert.equal(old.deat.plac, 'Old Town');
+    assert.match(old.note, /fever/);
+    assert.equal(future.birt.date, '2027-01-01');
+    assert.ok(!future.deat?.date);
+    assert.equal(future.deat.abt, DEAT_Y_ABT);
+    assert.equal(mskGedcom(ged, 2025).indis[1].deat.date, '2026-01-01');
+});
+
+check('explicit DEAT and derived BURI dates take precedence over DEAT Y', () => {
+    const ged = parseGedcom([
+        '0 HEAD',
+        '0 @EXPLICIT@ INDI', '1 NAME Explicit', '1 BIRT', '2 DATE 1900',
+        '1 DEAT Y', '2 DATE 28 FEB 1950', '3 TIME 14:32', '1 BURI', '2 DATE 3 MAR 1950',
+        '0 @BURI@ INDI', '1 NAME Buried', '1 BIRT', '2 DATE 1900',
+        '1 DEAT Y', '2 DATE unknown', '1 BURI', '2 DATE ABT MAR 1950',
+        '0 @NONE@ INDI', '1 NAME Unspecified', '1 BIRT', '2 DATE 1900', '1 DEAT', '2 PLAC Town',
+        '0 @BOUND@ INDI', '1 NAME Prior import', '1 BIRT', '2 DATE 1980', '1 DEAT Y', '2 DATE BEF 2027', '0 TRLR',
+    ].join('\n'));
+    const [explicit, buried, none, bound] = mskGedcom(ged, 2040).indis;
+    assert.deepEqual([explicit.deat.date, explicit.deat.srcH, explicit.deat.srcM], ['1950-02-28', 14, 32]);
+    assert.deepEqual([buried.deat.date, buried.deat.abt], ['1950-03-01', 4]);
+    assert.ok(!none.deat?.date);
+    assert.equal(none.deat.plac, 'Town');
+    assert.deepEqual([bound.deat.date, bound.deat.abt], ['2027-01-01', 11]);
+});
+
+check('DEAT Y default import year changes at midnight Moscow time', () => {
+    const ged = parseGedcom('0 HEAD\n0 @I@ INDI\n1 NAME Unknown\n1 DEAT Y\n0 TRLR');
+    const realNow = Date.now;
+    try {
+        for (const [at, boundary] of [['2026-12-31T20:59:59Z', '2027-01-01'], ['2026-12-31T21:00:00Z', '2028-01-01']]) {
+            Date.now = () => Date.parse(at);
+            assert.equal(mskGedcom(ged).indis[0].deat.date, boundary);
+        }
+    } finally {
+        Date.now = realNow;
+    }
+});
+
+check('flat text preserves undated death and its place without printing the bound', () => {
+    const row = { name: 'Person', key: 'P', sex: 'M', d: '1900-01-01', dd: '2000-01-01',
+        dabt: DEAT_Y_ABT, dp: 'Town', note: 'Причина смерти: fever^' };
+    for (const r of [row, { ...row, d: undefined, nameOnly: true }]) {
+        const text = flatTreeText([r], []);
+        assert.doesNotMatch(text, /2000/);
+        assert.match(text, /\^Смерть: Y\^Смерть: \(Town\)/);
+        const parsed = parseTreeLine(text);
+        assert.deepEqual([parsed.rec.dabt, parsed.rec.plac2, parsed.note], [DEAT_Y_ABT, 'Town', row.note]);
+    }
+    const text = flatTreeText([{ ...row, dabt: 11 }], []);
+    assert.match(text, /2000< \(Town\)/);
+    assert.equal(parseTreeLine(text).rec.dabt, 11);
+});
+
 check('assumed noon restores local date without becoming explicit birth/death time', () => {
     const rec = parseTrigger('Clock 2000-01-02 (UTC+23)').rec;
     assert.equal(rec.d, '2000-01-01');
@@ -64,7 +136,7 @@ check('assumed noon restores local date without becoming explicit birth/death ti
     for (const key of ['h', 'm', 'srcH', 'srcM', 'dh', 'dm', 'dsrcH', 'dsrcM']) {
         assert.equal(local[key], undefined, key);
     }
-    const text = flatTreeText([{ ...rec, key: 'clock', sex: 'M' }], []);
+    const text = flatTreeText([{ ...rec, name: rec.n, key: 'clock', sex: 'M' }], []);
     assert.match(text, /2000-01-02 \(UTC\+23\)/);
     assert.doesNotMatch(text, /12:00/);
     const again = parseTreeLine(text.trim());
