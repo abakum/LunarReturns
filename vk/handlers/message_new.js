@@ -19,7 +19,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         isChatAdmin, linkPairs, markSeen, messagesSend, mskNowParts, ownerKeyboard, personRows, pkey,
         recordOf, relKeyboard, replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus,
         sendExactSearchResult, sendGedcom, sendJubileeMsg, sendPdf, sendViewer, setChatSetting, splitText, unpay,
-        upcomingEvents, upsertPerson, vkApi, vkUploadDoc, weddingRows,
+        todayText, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, weddingRows,
     } = deps;
     if (source === "catch_up") {
         return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id);
@@ -60,6 +60,10 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (process.env.LOG_UPDATES) console.log("msg from", peerId, ":", text);
         if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
         if (date) markSeen(date);
+        if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
+            for (const part of splitText(todayText(peerId))) await messagesSend(peerId, part, msgId, convMsgId);
+            return;
+        }
         const hidden = /^\/hide([01])(?:@[a-z0-9_]+)?$/i.exec(text.trim());
         if (hidden) {
             const enabled = hidden[1] === '1';

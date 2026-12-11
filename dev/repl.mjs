@@ -98,6 +98,9 @@ globalThis.__tgdev = {
             console.log(`[${m.n}] sendMessage:`);
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             showButtons(m);
+            if (process.env.LR_DEV_TRACE_SPOILERS && params.parse_mode === 'HTML' && entities.length) {
+                console.log(`    ↳ spoilers: ${entities.length}`);
+            }
             return { message_id: n, chat: { id: CHAT, type: CHAT_TYPE } }; // как Bot API
         } else if (method === 'editMessageReplyMarkup') {
             const m = messages.find(x => x.n === params.message_id);

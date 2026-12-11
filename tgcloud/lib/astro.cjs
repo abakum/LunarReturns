@@ -126,6 +126,11 @@ function legend(t) {
         tithiDigit(n0) + "#" + tithiName(n0) + (n0 > 15 ? "_" : "");
 }
 
+// Как в renderNow() на сайте: поля Date уже сдвинуты на TZ_MS.
+function nowText(mskDate) {
+    return "Сейчас " + mskDate.toISOString().slice(0, 16).replace("T", " ") + "\n" + legend(mskDate);
+}
+
 function la(birth, detail = false) {
     const mMid = moonNew(birth);
     const n0 = tithiInt(mMid);
@@ -199,4 +204,4 @@ const mskToday = () => {
 
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { TZ_MS, ageSuffix, la, legend, moonNew, mskToday };
+module.exports = { TZ_MS, ageSuffix, la, legend, moonNew, mskToday, nowText };

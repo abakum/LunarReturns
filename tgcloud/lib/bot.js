@@ -2,7 +2,7 @@
 import { db, api, BotApiError } from 'sdk';
 import { and, eq, or, inArray, sql } from 'sdk/db';
 import { indi, fam, chil, edges, settings, focusView } from '../schema.js';
-import { mskToday } from './astro.cjs';
+import { TZ_MS, mskToday, nowText } from './astro.cjs';
 import { kinLabel, fynny } from './kinship.cjs';
 import { REL_DEFS, religiousDigest } from './religion.cjs';
 import { normalizeSettings, settingPatch } from './settings.cjs';
@@ -1007,16 +1007,17 @@ export async function deleteEventCascade(chatId, key) {
 
 // ============================== ВЫВОД: сегодня/список ==============================
 
-// события чата на сегодня (МСК) + религиозный дайджест; "" — ничего
+// Снимок «Сейчас» по МСК, затем подписанные события чата.
 export async function todayText(chatId) {
+    const now = new Date(Date.now() + TZ_MS);
+    const parts = [nowText(now)];
     const s = await getSettings(chatId);
-    const parts = [];
     if (s.bell) {
-        const mmdd = mmddToday();
+        const mmdd = now.toISOString().slice(5, 10);
         const rows = [...await personRows(chatId), ...await weddingRows(chatId)];
         for (const r of rows) if (isExactEvent(r) && r.d.slice(5) === mmdd) parts.push(jubileeText(r, ""));
     }
-    const digest = religiousDigest(s);
+    const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
     if (digest) parts.push(digest);
     return parts.join("\n\n");
 }

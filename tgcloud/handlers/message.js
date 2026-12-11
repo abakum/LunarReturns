@@ -352,10 +352,7 @@ export default async function (message, ctx) {
 
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
     if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text)) {
-        const body = await todayText(chatId);
-        // как в VK: нечего показать — молчание (тело содержит jubileeText,
-        // HTML со спойлерами; дайджест — простой текст)
-        if (body) await api.sendMessage({ chat_id: chatId, text: body, parse_mode: 'HTML' });
+        await sendLong(chatId, await todayText(chatId), undefined, 'Сегодня', 0, true);
         return;
     }
 

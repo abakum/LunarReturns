@@ -36,7 +36,7 @@ const { kinLabel } = reqLib("kinship");
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys,
-    focusListText, eventListText, normalizeFocusRadius } = reqLib("tree");
+    focusListText, eventListText, isExactEvent, normalizeFocusRadius } = reqLib("tree");
 
 
 // ============================== ГЕДКОМ → PDF (общий модуль) ==============================
@@ -65,7 +65,7 @@ const {
 // Канон — tgcloud/lib/astro.cjs (план .kilo/plans/20261107-shared-modules-plan.md): его же импортирует
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 let replDate, replHour;
-const { TZ_MS, la, ageSuffix } = reqLib("astro");
+const { TZ_MS, la, ageSuffix, nowText } = reqLib("astro");
 
 // ============================== TEXT (общий модуль) ==============================
 // Канон примерных дат — tgcloud/lib/text.cjs (approxOut): его же импортирует
@@ -2529,16 +2529,18 @@ async function findRecordByCmid(peerId, cmid) {
 }
 
 // ============================== ПЛАНИРОВЩИК ==============================
-// Ежедневно в 09:00 МСК: события с сегодняшней датой (МСК) получают список
-// раз в год (sent.last_year — переживает замену дерева). Проверка досылаема
-// в тот же день: checkedDate пишется только в конце полного успеха, поэтому
-// падение отправки/рестарт не теряет день — повторный запуск повторит
-// несостоявшее (юбилеи защищает sent-дедуп с откатом, дайджест —
-// digest:<peer> в meta, пишется после успешной отправки).
+// Ежедневно в 09:00 МСК: годовщины раз в год (sent.last_year переживает
+// замену дерева), «Сейчас» и религиозные дни — раз в сутки на чат.
+// При прерывании до записи checkedDate повтор пропускает уже разосланное.
+// Ошибка отдельной отправки не останавливает рассылку и не отменяет checkedDate.
 
-function mskNowParts() {
-    if (replDate) return { y: replDate[0], mo: replDate[1], d: replDate[2], h: replHour ?? 9, min: 0 };
-    const t = new Date(Date.now() + TZ_MS);
+function mskNow() {
+    if (!replDate) return new Date(Date.now() + TZ_MS);
+    const [y, mo, d] = replDate;
+    return new Date(Date.UTC(y, mo - 1, d, replHour ?? 9));
+}
+
+function mskNowParts(t = mskNow()) {
     return {
         y: t.getUTCFullYear(),
         mo: t.getUTCMonth() + 1,
@@ -2555,13 +2557,27 @@ function msUntilNext9() {
     return wait;
 }
 
+function todayText(peerId) {
+    const now = mskNow();
+    const { y, mo, d } = mskNowParts(now);
+    const settings = getSettings(peerId);
+    const parts = [nowText(now)];
+    if (settings.bell) {
+        const mmdd = now.toISOString().slice(5, 10);
+        for (const r of [...personRows(peerId), ...weddingRows(peerId)]) {
+            if (isExactEvent(r) && newStyleDate(r.d).slice(5, 10) === mmdd) parts.push(jubileeText(r, ""));
+        }
+    }
+    const digest = religiousDigest(settings, [y, mo, d]);
+    if (digest) parts.push(digest);
+    return parts.join("\n\n");
+}
+
 async function dailyCheck() {
-    const n = mskNowParts();
-    const today = n.y + "-" + String(n.mo).padStart(2, "0") + "-" + String(n.d).padStart(2, "0");
-    const mmdd = String(n.mo).padStart(2, "0") + "-" + String(n.d).padStart(2, "0");
-    // checkedDate — «день полностью отработал»: пишем в конце; в начале только
-    // дешёвый пропуск уже успешного дня. Падение в середине оставляет день
-    // досылаемым при рестарте/следующем запуске в тот же день.
+    const now = mskNow();
+    const n = mskNowParts(now);
+    const today = now.toISOString().slice(0, 10);
+    const mmdd = today.slice(5);
     if ((q1("SELECT v FROM meta WHERE k='checkedDate'") || {}).v === today) return;
     // годовщины персон и свадеб с сегодняшней датой (МСК); sent — раз в год.
     // Даты до 1918 хранятся по старому стилю — оповещаем по новому (новый
@@ -2597,21 +2613,19 @@ async function dailyCheck() {
             console.error("annual send failed:", e.message);
         }
     }
-    // религиозный дайджест: чатам с включёнными религиями, только если есть дни
+    const summary = nowText(now);
     const peers = [...new Set([
         ...qa("SELECT chat AS c FROM settings").map(r => r.c),
         ...qa("SELECT DISTINCT chat AS c FROM indi").map(r => r.c),
     ])];
     for (const peer of peers) {
         const settings = getSettings(peer);
-        if (!REL_ORDER.some(k => settings[k])) continue;
-        const digest = religiousDigest(settings);
-        if (!digest) continue;
-        // суточный дедуп дайджеста per-peer: пишется после успешной отправки,
-        // неуспешная — без записи, ретрай при следующем запуске в тот же день
+        if (!settings.bell && !REL_ORDER.some(k => settings[k])) continue;
+        // Прежний ключ дайджеста сохраняет дедуп при обновлении в течение дня.
         if ((q1("SELECT v FROM meta WHERE k=?", "digest:" + peer) || {}).v === today) continue;
+        const digest = religiousDigest(settings, [n.y, n.mo, n.d]);
         try {
-            await messagesSend(peer, digest);
+            await messagesSend(peer, digest ? summary + "\n\n" + digest : summary);
             qr("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", "digest:" + peer, today);
             console.log("digest:", peer);
         } catch (e) {
@@ -2774,7 +2788,7 @@ const updateRouter = createUpdateRouter({
     holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, markSeen, messagesSend,
     mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
     replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus, sendGedcom,
-    sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText,
+    sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText, todayText,
     unpay, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, weddingRows,
     exportFocused, exportWhole, cancelDnaExport, computeExport, parseImport,
     hasDnaExport: (peer, cmid) => activeDnaExports.has(peer + ':' + cmid),

@@ -418,7 +418,7 @@ async function exec(line) {
         }
         return;
     }
-    // !daily — прогнать суточную проверку (годовщины 09:00 + религиозный дайджест)
+    // !daily — прогнать суточную проверку (годовщины + «Сейчас» и религиозные дни)
     if (line === '!daily') {
         try {
             await Promise.race([T.dailyCheck(), hang()]);

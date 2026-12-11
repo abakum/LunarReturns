@@ -258,8 +258,8 @@ function relDays(key, dayStart, dayEnd) {
 const REL_RU = { orth: "Православные", islam: "Исламские", bud: "Буддийские", cath: "Католические", jud: "Иудейские" };
 
 // дайджест на сегодня по включённым религиям; "" — молчание
-function religiousDigest(settings) {
-    const d0 = todayJdn();
+function religiousDigest(settings, date = mskToday()) {
+    const d0 = gregToJdn(...date);
     const parts = [];
     for (const key of REL_ORDER) {
         if (!settings[key]) continue;

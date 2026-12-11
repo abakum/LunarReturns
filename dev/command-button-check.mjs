@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import vm from 'node:vm';
+import { TZ_MS, nowText } from '../tgcloud/lib/astro.cjs';
 import { chatPersonKey, resolveReplyRecord, replyHeader } from '../tgcloud/lib/text.cjs';
 import { graftError } from '../tgcloud/lib/flat.cjs';
 import { parseGedcom, parseTree } from '../tgcloud/lib/parse.cjs';
@@ -50,10 +51,10 @@ function anchor(log) {
 function run(platform, name, commands, date) {
     const base = path.join(tmp, `${platform}-${++sequence}-${name}`);
     const trace = base + '.jsonl';
-    const env = { ...process.env, TMPDIR: tmp, LR_DEV_DB: base + '.json', LR_DB: base + '.db',
+    const env = { ...process.env, TMPDIR: tmp, LR_DEV_TRACE_SPOILERS: '1', LR_DEV_DB: base + '.json', LR_DB: base + '.db',
         LR_VK_TRACE: trace, LR_VKOFF: String(11000 + process.pid % 20000 + sequence) };
     const input = [...commands, ...(platform === 'vk' ? ['!wait 2500'] : [])].join('\n') + '\n';
-    // VK's !date does not reach the shared religious calendar. Pin both REPL clocks.
+    // Pin the clock for TG /today and any calendar menus opened before VK !date.
     const clock = date ? ['--import', 'data:text/javascript,' + encodeURIComponent(
         `const realNow = Date.now; const offset = Date.parse('${date}T06:00:00Z') - realNow(); Date.now = () => realNow() + offset;`)] : [];
     const result = spawnSync(process.execPath,
@@ -87,7 +88,7 @@ function run(platform, name, commands, date) {
     for (const [i, file] of files.entries()) fs.writeFileSync(base + '-export-' + i + '-' + file.name.replace(/[/\\]/g, '_'), file.bytes);
     let tree, sent;
     if (platform === 'tg') {
-        const data = JSON.parse(fs.readFileSync(base + '.json', 'utf8'));
+        const data = fs.existsSync(base + '.json') ? JSON.parse(fs.readFileSync(base + '.json', 'utf8')) : {};
         tree = Object.fromEntries(['indi', 'fam', 'chil', 'edges'].map(t => [t, data[t] || []]));
     } else {
         const db = new DatabaseSync(base + '.db');
@@ -110,6 +111,15 @@ function last(result) {
 }
 
 try {
+    // Literal output from the website's renderNow() across Moscow midnight.
+    for (const [utc, local, weekday, moon] of [
+        ['2026-02-01T20:59:00Z', '2026-02-01 23:59', '7️⃣#воскресенье', '🌕#полнолуние\n⑮#пурнима'],
+        ['2026-02-01T21:00:00Z', '2026-02-02 00:00', '1️⃣#понедельник', '🌕#полнолуние\n⑮#пурнима'],
+        ['2026-02-02T21:00:00Z', '2026-02-03 00:00', '2️⃣#вторник', '🌖#убывающая_луна\n❷#двитья_'],
+    ]) {
+        assert.equal(nowText(new Date(Date.parse(utc) + TZ_MS)),
+            `Сейчас ${local}\n♒︎#водолей\n🐎#лошадь\n${weekday}\n♌︎#лев_\n${moon}`);
+    }
     const records = [{ n: 'Hero', d: '1950-01-01', xref: 'I1' }];
     process.env.LR_DB = path.join(tmp, 'vk-direct.db');
     process.env.VK_GROUP_ID = '99';
@@ -289,6 +299,7 @@ try {
         assert.match(romanovGraft.log, /ветвь срезана/);
         assert.ok(romanovGraft.output.some(m => m.text === branchMessage.text), platform + ': Romanov branch round trip');
         const today = '2026-01-07'; // Orthodox Christmas in Moscow.
+        const summary = `Сейчас ${today} 09:00\n♑︎#козерог\n🐎#лошадь\n3️⃣#среда\n♍︎#дева_\n🌖#убывающая_луна\n❺#панчами_`;
         const date = '7 JAN 2000';
         const dailyGed = ged([{ name: 'DailySecondary', date, death: true },
             { name: 'DailyPrimary', date: 'ABT ' + date }]).replace('ABT 1 JAN 2020', 'EST 1 JAN 2020')
@@ -298,7 +309,7 @@ try {
                 '0 @F20@ FAM', '1 HUSB @I20@', '1 WIFE @I21@', '1 MARR', '2 DATE ' + date,
                 '1 DIV', '2 DATE EST 1 JAN 2020', '0 TRLR',
             ].join('\\n'));
-        const dailyCommands = platform === 'tg' ? ['/today'] : ['!date ' + today + ' 9', '!daily'];
+        const dailyCommands = platform === 'tg' ? ['/today'] : ['!date ' + today + ' 9', '!daily', '!daily'];
         const menu = platform === 'tg' ? '/start' : '/';
         const orthProbe = run(platform, 'daily-orth-menu', [dailyGed, menu], today);
         const orth = button(orthProbe.log, '☦️🔕');
@@ -309,7 +320,8 @@ try {
             ['orth-only', [orth, orth, '/bell0'], false, true],
             ['restored', [orth, orth, '/bell0', '/bell1'], true, true],
         ]) {
-            const daily = run(platform, 'daily-' + name, [dailyGed, menu, ...switches, ...dailyCommands], today);
+            const daily = run(platform, 'daily-' + name, [dailyGed, menu, ...switches, ...dailyCommands],
+                platform === 'tg' ? today : '2026-01-08');
             const boundary = daily.log.lastIndexOf(platform === 'tg' ? '    /today\n' : '«сегодня» = ' + today);
             assert.ok(boundary >= 0, daily.log);
             const notifications = /Daily(?:Secondary|Primary|Husband\+DailyWife)|^Православные:/m;
@@ -323,9 +335,57 @@ try {
             } else assert.doesNotMatch(text, /DailySecondary|DailyHusband\+DailyWife/, daily.log);
             assert.doesNotMatch(text, /DailyPrimary/, daily.log);
             assert.equal(text.split('\n').includes(digest), religious, daily.log);
-            if (!anniversaries && !religious) assert.deepEqual(dailyOutput, [], daily.log);
+            const summaries = dailyOutput.filter(m => m.text.startsWith('Сейчас '));
+            if (platform === 'tg' || anniversaries || religious) {
+                assert.equal(summaries.length, 1, daily.log);
+                assert.ok(summaries[0].text === summary || summaries[0].text.startsWith(summary + '\n\n'), daily.log);
+            } else assert.deepEqual(dailyOutput, [], daily.log);
+            if (platform === 'vk' && summaries.length) {
+                assert.equal(summaries[0].text, summary + (religious ? '\n\n' + digest : ''), daily.log);
+            }
+            if (platform === 'tg' && !anniversaries && !religious) assert.equal(text, summary, daily.log);
+            if (platform === 'tg' && anniversaries) assert.match(daily.log.slice(boundary), /↳ spoilers: [1-9]/);
             if (platform === 'vk') assert.deepEqual(daily.sent, anniversaries
                 ? ['DailyHusband+DailyWife 2000-01-07', 'DailySecondary 2000-01-07'] : [], daily.log);
+        }
+        if (platform === 'tg') {
+            const empty = run(platform, 'today-empty', ['/today@LunarReturnsBot'], today);
+            assert.deepEqual(empty.output.map(m => m.text), [summary], empty.log);
+            const count = 40;
+            const crowded = run(platform, 'today-long', [ged(Array.from({ length: count }, (_, i) => ({
+                name: 'DailyCrowd' + i, date,
+            }))), '/today'], today);
+            const file = crowded.files.find(f => f.name === 'Сегодня.txt');
+            assert.ok(file, crowded.log);
+            const body = file.bytes.toString('utf8');
+            assert.ok(body.startsWith('\uFEFF' + summary + '\n\n'), crowded.log);
+            assert.equal([...body.matchAll(/^DailyCrowd\d+ 2000-01-07/gm)].length, count, crowded.log);
+            assert.doesNotMatch(body, /<\/?tg-spoiler>/);
+        } else {
+            const manual = run(platform, 'today-repeat', [dailyGed, menu, orth, orth,
+                '!date ' + today + ' 9', '/today', '!daily', '/today@LunarReturnsBot', '!daily', '/bell0', '/today'], '2026-01-08');
+            const manualSummaries = manual.output.map(m => m.text).filter(text => text.startsWith('Сейчас '));
+            assert.equal(manualSummaries.length, 4, manual.log);
+            const [first, scheduled, repeat, muted] = manualSummaries;
+            assert.equal(first, repeat, manual.log);
+            assert.match(first, /DailySecondary 2000-01-07/);
+            assert.doesNotMatch(first, /DailyPrimary/);
+            assert.equal(scheduled, summary + '\n\n' + digest, manual.log);
+            assert.equal(muted, scheduled, manual.log);
+            assert.deepEqual(manual.sent, ['DailyHusband+DailyWife 2000-01-07', 'DailySecondary 2000-01-07'], manual.log);
+            const empty = run(platform, 'today-empty', ['!date ' + today + ' 9', '/today', '/today']);
+            assert.deepEqual(empty.output.map(m => m.text), [summary, summary], empty.log);
+            const nextDay = ['!date 2026-01-08 11', '!daily', '!daily'];
+            const noEvents = run(platform, 'daily-no-events', [dailyGed, ...nextDay]);
+            const summaries = noEvents.output.filter(m => m.text.startsWith('Сейчас '));
+            assert.equal(summaries.length, 1, noEvents.log);
+            assert.match(summaries[0].text, /^Сейчас 2026-01-08 11:00\n/);
+            const orthOnly = run(platform, 'daily-orth-next-day', [dailyGed, menu, orth, orth, '/bell0', ...dailyCommands, ...nextDay]);
+            const texts = orthOnly.output.filter(m => m.text.startsWith('Сейчас ')).map(m => m.text);
+            assert.equal(texts.length, 2, orthOnly.log);
+            assert.equal(texts[0], summary + '\n\n' + digest, orthOnly.log);
+            assert.match(texts[1], /^Сейчас 2026-01-08 11:00\n/);
+            assert.doesNotMatch(texts[1], /Православные:/);
         }
         console.log(platform + ': command/button parity, full branches, graft, daily bell switches and independent Orthodox digest OK');
     }
