@@ -29,10 +29,10 @@ function createUpdateRouter(deps, byPeer) {
             const payload = handler === messageNew ? update.object.message || update.object : update.object;
             const peerId = payload?.peer_id;
             if (peerId == null) return;
-            if (handler === messageEvent && (deps.hasDnaExport || deps.cancelWorkerIndicator)) {
+            if (handler === messageEvent && (deps.hasDnaExport || deps.cancelWorkerIndicator || deps.voiceLibrary)) {
                 const p = deps.unpay(payload.payload);
                 const close = p === 'close' || p?.c === 'close' || (p?.c === 'dateless' && p.a === 'close');
-                if (p?.c === 'work:cancel' || (close && deps.hasDnaExport?.(peerId, payload.conversation_message_id))) {
+                if (p?.c === 'voice:cancel' || p?.c === 'work:cancel' || (close && deps.hasDnaExport?.(peerId, payload.conversation_message_id))) {
                     return byPeer(peerId, () => invoke(handler, payload, peerId, 'long_poll', update, groupId),
                         trace && trace(update, payload), true);
                 }

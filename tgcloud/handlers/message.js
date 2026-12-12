@@ -9,7 +9,7 @@ import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch
 import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
     CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch } from '../lib/text.cjs';
 import {
-    helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayText, jubileeMarkup, sendLong,
+    helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
     recordOf, recordShownOf, recordByXref, replaceWithGedcom,
     linkPairs, personRows, weddingRows, sendGedcom, sendViewer, sendPdf, focusHead, focusMarkup,
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
@@ -352,7 +352,7 @@ export default async function (message, ctx) {
 
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
     if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text)) {
-        await sendLong(chatId, await todayText(chatId), undefined, 'Сегодня', 0, true);
+        for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true);
         return;
     }
 

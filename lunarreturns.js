@@ -1729,7 +1729,7 @@ async function deleteByCmid(peerId, cmid) {
 const SEND_GAP = 400; // мс между сообщениями
 let sendChain = Promise.resolve();
 
-function queueSend(params, replyCmid) {
+function queueSend(params, replyCmid, signal) {
     const queued = LOG_VK_TIMINGS && performance.now();
     const job = sendChain.then(LOG_VK_TIMINGS ? async () => {
         const started = performance.now();
@@ -1738,19 +1738,20 @@ function queueSend(params, replyCmid) {
             queue_ms: elapsedMs(queued, started) };
         let status = 'error';
         try {
-            const result = await sendWithRetry(params);
+            const result = await sendWithRetry(params, signal);
             status = 'ok';
             return result;
         } finally {
             vkTiming('send_done', { ...timing, status, api_ms: elapsedMs(started) });
         }
-    } : () => sendWithRetry(params));
+    } : () => sendWithRetry(params, signal));
     sendChain = job.then(() => sleep(SEND_GAP), () => sleep(SEND_GAP));
     return job;
 }
 
-async function sendWithRetry(params) {
+async function sendWithRetry(params, signal) {
     for (let attempt = 1; ; attempt++) {
+        signal?.throwIfAborted();
         try {
             return await vkApi("messages.send", params);
         } catch (e) {
@@ -2557,11 +2558,11 @@ function msUntilNext9() {
     return wait;
 }
 
-function todayText(peerId) {
+function todayMessages(peerId) {
     const now = mskNow();
     const { y, mo, d } = mskNowParts(now);
     const settings = getSettings(peerId);
-    const parts = [nowText(now)];
+    const parts = [];
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
         for (const r of [...personRows(peerId), ...weddingRows(peerId)]) {
@@ -2569,8 +2570,7 @@ function todayText(peerId) {
         }
     }
     const digest = religiousDigest(settings, [y, mo, d]);
-    if (digest) parts.push(digest);
-    return parts.join("\n\n");
+    return { anniversaries: parts, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
 }
 
 async function dailyCheck() {
@@ -2780,6 +2780,8 @@ async function main() {
 }
 
 const { createUpdateRouter } = reqVk('updates');
+const { createVoiceLibrary } = reqVk('lib/vk_notify');
+const voiceLibrary = createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answerEvent });
 const updateRouter = createUpdateRouter({
     GED_TTL, answerEvent, applyTree, bellKeyboard,
     clearChatTree, cmidText, cutAndGraft, deleteByCmid, deleteEventCascade, editOrigin,
@@ -2788,8 +2790,8 @@ const updateRouter = createUpdateRouter({
     holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, markSeen, messagesSend,
     mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
     replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus, sendGedcom,
-    sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText, todayText,
-    unpay, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, weddingRows,
+    sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText, todayMessages,
+    unpay, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
     exportFocused, exportWhole, cancelDnaExport, computeExport, parseImport,
     hasDnaExport: (peer, cmid) => activeDnaExports.has(peer + ':' + cmid),
     cancelWorkerIndicator, isWorkerCancelled,

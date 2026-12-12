@@ -1007,10 +1007,10 @@ export async function deleteEventCascade(chatId, key) {
 
 // ============================== ВЫВОД: сегодня/список ==============================
 
-// Снимок «Сейчас» по МСК, затем подписанные события чата.
-export async function todayText(chatId) {
+// Подписанные события чата, затем снимок «Сейчас» по МСК.
+export async function todayMessages(chatId) {
     const now = new Date(Date.now() + TZ_MS);
-    const parts = [nowText(now)];
+    const parts = [];
     const s = await getSettings(chatId);
     if (s.bell) {
         const mmdd = now.toISOString().slice(5, 10);
@@ -1018,8 +1018,8 @@ export async function todayText(chatId) {
         for (const r of rows) if (isExactEvent(r) && r.d.slice(5) === mmdd) parts.push(jubileeText(r, ""));
     }
     const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
-    if (digest) parts.push(digest);
-    return parts.join("\n\n");
+    parts.push(nowText(now) + (digest ? "\n\n" + digest : ""));
+    return parts;
 }
 
 // «Имя ГГГГ-ММ-ДД[ ГГГГ-ММ-ДД смерти][ ЧЧ:ММ]»; "" — событий нет.

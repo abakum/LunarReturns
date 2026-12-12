@@ -19,7 +19,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         isChatAdmin, linkPairs, markSeen, messagesSend, mskNowParts, ownerKeyboard, personRows, pkey,
         recordOf, relKeyboard, replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus,
         sendExactSearchResult, sendGedcom, sendJubileeMsg, sendPdf, sendViewer, setChatSetting, splitText, unpay,
-        todayText, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, weddingRows,
+        todayMessages, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
     } = deps;
     if (source === "catch_up") {
         return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id);
@@ -48,6 +48,13 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, msg.reply_message || null);
         return;
     }
+    if (voiceLibrary && msg.attachments?.length && peerId === msg.from_id) {
+        const reply = msg.reply_message;
+        const person = groupId > 0 && reply?.from_id === -groupId
+            && /\n#\d{4}г\s/.test(reply.text || '') && !/^[1-9] /.test(reply.text || '') && resolveReply(peerId, reply);
+        const personKey = person && personRows(peerId).some(row => pkey(row) === pkey(person)) ? pkey(person) : '';
+        if (await voiceLibrary.offer(msg, peerId, ownerId, personKey)) return;
+    }
     if (!msg.text && !msg.payload) return;
     return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id, msg.from_id, unpay(msg.payload || ""), msg.reply_message || null);
 
@@ -61,7 +68,22 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
         if (date) markSeen(date);
         if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
-            for (const part of splitText(todayText(peerId))) await messagesSend(peerId, part, msgId, convMsgId);
+            const { anniversaries, summary } = todayMessages(peerId);
+            for (const message of [...anniversaries, summary]) {
+                for (const part of splitText(message)) await messagesSend(peerId, part);
+            }
+            return;
+        }
+        const ls = /^\/ls(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
+        const rm = /^\/rm(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
+        if (ls || rm) {
+            if (source === 'catch_up') return;
+            const result = rm ? await voiceLibrary?.remove(peerId, fromId, rm[1])
+                : ls[1] ? await voiceLibrary?.show(peerId, fromId, ls[1]) : await voiceLibrary?.list(peerId, fromId);
+            if (result !== undefined) for (const part of splitText(result)) {
+                if (ls && !ls[1]) await messagesSend(peerId, part, msgId, convMsgId);
+                else await messagesSend(peerId, part);
+            }
             return;
         }
         const hidden = /^\/hide([01])(?:@[a-z0-9_]+)?$/i.exec(text.trim());

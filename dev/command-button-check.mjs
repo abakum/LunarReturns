@@ -329,8 +329,9 @@ try {
             const dailyOutput = messages(daily.log.slice(boundary));
             const text = dailyOutput.map(m => m.text).join('\n');
             if (anniversaries) {
-                for (const label of [/DailySecondary 2000-01-07 2020-01-01~/g, /DailyHusband\+DailyWife 2000-01-07 2020-01-01~/g]) {
-                    assert.equal([...text.matchAll(label)].length, 1, daily.log);
+                assert.equal(dailyOutput.length, 3, daily.log);
+                for (const [i, label] of [/^DailySecondary 2000-01-07 2020-01-01~/, /^DailyHusband\+DailyWife 2000-01-07 2020-01-01~/].entries()) {
+                    assert.match(dailyOutput[i].text, label, daily.log);
                 }
             } else assert.doesNotMatch(text, /DailySecondary|DailyHusband\+DailyWife/, daily.log);
             assert.doesNotMatch(text, /DailyPrimary/, daily.log);
@@ -338,13 +339,11 @@ try {
             const summaries = dailyOutput.filter(m => m.text.startsWith('Сейчас '));
             if (platform === 'tg' || anniversaries || religious) {
                 assert.equal(summaries.length, 1, daily.log);
-                assert.ok(summaries[0].text === summary || summaries[0].text.startsWith(summary + '\n\n'), daily.log);
-            } else assert.deepEqual(dailyOutput, [], daily.log);
-            if (platform === 'vk' && summaries.length) {
                 assert.equal(summaries[0].text, summary + (religious ? '\n\n' + digest : ''), daily.log);
-            }
+                assert.equal(dailyOutput.at(-1), summaries[0], daily.log);
+            } else assert.deepEqual(dailyOutput, [], daily.log);
             if (platform === 'tg' && !anniversaries && !religious) assert.equal(text, summary, daily.log);
-            if (platform === 'tg' && anniversaries) assert.match(daily.log.slice(boundary), /↳ spoilers: [1-9]/);
+            if (platform === 'tg' && anniversaries) assert.equal([...daily.log.slice(boundary).matchAll(/↳ spoilers: [1-9]/g)].length, 2, daily.log);
             if (platform === 'vk') assert.deepEqual(daily.sent, anniversaries
                 ? ['DailyHusband+DailyWife 2000-01-07', 'DailySecondary 2000-01-07'] : [], daily.log);
         }
@@ -355,26 +354,34 @@ try {
             const crowded = run(platform, 'today-long', [ged(Array.from({ length: count }, (_, i) => ({
                 name: 'DailyCrowd' + i, date,
             }))), '/today'], today);
-            const file = crowded.files.find(f => f.name === 'Сегодня.txt');
-            assert.ok(file, crowded.log);
-            const body = file.bytes.toString('utf8');
-            assert.ok(body.startsWith('\uFEFF' + summary + '\n\n'), crowded.log);
-            assert.equal([...body.matchAll(/^DailyCrowd\d+ 2000-01-07/gm)].length, count, crowded.log);
-            assert.doesNotMatch(body, /<\/?tg-spoiler>/);
+            assert.ok(!crowded.files.some(f => f.name === 'Сегодня.txt'), crowded.log);
+            const boundary = crowded.log.lastIndexOf('    /today\n');
+            assert.ok(boundary >= 0, crowded.log);
+            const output = messages(crowded.log.slice(boundary)).map(m => m.text);
+            assert.equal(output.length, count + 1, crowded.log);
+            assert.deepEqual(new Set(output.slice(0, -1).map(text => /^DailyCrowd\d+ 2000-01-07\b/.exec(text)?.[0])),
+                new Set(Array.from({ length: count }, (_, i) => `DailyCrowd${i} 2000-01-07`)), crowded.log);
+            assert.equal(output.at(-1), summary, crowded.log);
         } else {
             const manual = run(platform, 'today-repeat', [dailyGed, menu, orth, orth,
                 '!date ' + today + ' 9', '/today', '!daily', '/today@LunarReturnsBot', '!daily', '/bell0', '/today'], '2026-01-08');
-            const manualSummaries = manual.output.map(m => m.text).filter(text => text.startsWith('Сейчас '));
-            assert.equal(manualSummaries.length, 4, manual.log);
-            const [first, scheduled, repeat, muted] = manualSummaries;
-            assert.equal(first, repeat, manual.log);
-            assert.match(first, /DailySecondary 2000-01-07/);
-            assert.doesNotMatch(first, /DailyPrimary/);
-            assert.equal(scheduled, summary + '\n\n' + digest, manual.log);
-            assert.equal(muted, scheduled, manual.log);
+            const boundary = manual.log.lastIndexOf('«сегодня» = ' + today);
+            assert.ok(boundary >= 0, manual.log);
+            const output = messages(manual.log.slice(boundary)).map(m => m.text)
+                .filter(text => /^(?:Сейчас |Daily)/.test(text));
+            assert.equal(output.length, 10, manual.log);
+            const first = output.slice(0, 3);
+            assert.match(first[0], /^DailySecondary 2000-01-07/);
+            assert.match(first[1], /^DailyHusband\+DailyWife 2000-01-07/);
+            assert.equal(first[2], summary + '\n\n' + digest, manual.log);
+            assert.deepEqual(output.slice(3, 6), first, manual.log);
+            assert.deepEqual(output.slice(6, 9), first, manual.log);
+            assert.equal(output[9], first[2], manual.log);
             assert.deepEqual(manual.sent, ['DailyHusband+DailyWife 2000-01-07', 'DailySecondary 2000-01-07'], manual.log);
             const empty = run(platform, 'today-empty', ['!date ' + today + ' 9', '/today', '/today']);
             assert.deepEqual(empty.output.map(m => m.text), [summary, summary], empty.log);
+            const manualOnly = run(platform, 'today-manual-only', [dailyGed, '!date ' + today + ' 9', '/today']);
+            assert.deepEqual(manualOnly.sent, [], manualOnly.log);
             const nextDay = ['!date 2026-01-08 11', '!daily', '!daily'];
             const noEvents = run(platform, 'daily-no-events', [dailyGed, ...nextDay]);
             const summaries = noEvents.output.filter(m => m.text.startsWith('Сейчас '));

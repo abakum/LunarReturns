@@ -30,6 +30,10 @@ function createStore(DB_FILE) {
         PRIMARY KEY(chat, key));
     CREATE TABLE IF NOT EXISTS settings(
         chat INTEGER PRIMARY KEY, config TEXT NOT NULL DEFAULT '{}');
+    CREATE TABLE IF NOT EXISTS voice_greetings(
+        source_key TEXT PRIMARY KEY, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL,
+        stereo_cmid INTEGER, stereo_url TEXT, media_kind TEXT NOT NULL DEFAULT '',
+        person_key TEXT NOT NULL DEFAULT '', sent_count INTEGER NOT NULL DEFAULT 0, anchor_cmid INTEGER);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         // WAL: запись в разы быстрее и чтения не блокируются записью; цена —
         // при обрыве питания может откатиться последний коммит (для бота ок).
@@ -42,7 +46,11 @@ function createStore(DB_FILE) {
             ["indi", "deat_plac", "TEXT"],
             // признаки примерных дат (юбилеи по ним не оповещаются)
             ["indi", "birt_abt", "INTEGER"], ["indi", "deat_abt", "INTEGER"],
-            ["fam", "marr_abt", "INTEGER"], ["fam", "div_abt", "INTEGER"]]) {
+            ["fam", "marr_abt", "INTEGER"], ["fam", "div_abt", "INTEGER"],
+            ["voice_greetings", "stereo_cmid", "INTEGER"], ["voice_greetings", "stereo_url", "TEXT"],
+            ["voice_greetings", "media_kind", "TEXT NOT NULL DEFAULT ''"],
+            ["voice_greetings", "person_key", "TEXT NOT NULL DEFAULT ''"],
+            ["voice_greetings", "sent_count", "INTEGER NOT NULL DEFAULT 0"], ["voice_greetings", "anchor_cmid", "INTEGER"]]) {
             const cols = qa("PRAGMA table_info(" + t + ")");
             if (!cols.some(x => x.name === c)) { try { qr("ALTER TABLE " + t + " ADD COLUMN " + c + " " + ty); } catch (e) { /* уже есть */ } }
         }

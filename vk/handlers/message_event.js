@@ -6,7 +6,7 @@ const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
 const { HELP, helpText } = require('../../tgcloud/lib/text.cjs');
 const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs');
 
-module.exports = async (o, { deps, peerId, source }) => {
+module.exports = async (o, { deps, peerId, source, ownerId }) => {
     const {
         GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, exportWhole, parseImport,
         clearChatTree, cmidText, deleteByCmid, deleteEventCascade, editOrigin,
@@ -19,6 +19,9 @@ module.exports = async (o, { deps, peerId, source }) => {
     const p = unpay(o.payload);
     console.log("кнопка:", JSON.stringify(p), "peer", peerId);
     const action = p && typeof p === "object" ? p.c : p;
+    if (action === 'voice:add') return deps.voiceLibrary?.confirm(o, p, peerId, ownerId);
+    if (action === 'voice:cancel') return deps.voiceLibrary?.cancel(o, p, peerId, ownerId);
+    if (action === 'voice:delete') return deps.voiceLibrary?.deleteAudio(o, peerId, p.reply === true);
     if (action === 'work:cancel') return deps.cancelWorkerIndicator(o, p.id);
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;
