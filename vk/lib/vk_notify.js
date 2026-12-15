@@ -4,7 +4,7 @@ const { execFile } = require('node:child_process');
 const { randomBytes, randomInt } = require('node:crypto');
 const dns = require('node:dns');
 const { createReadStream, createWriteStream, openAsBlob } = require('node:fs');
-const { mkdtemp, open, rm, stat } = require('node:fs/promises');
+const { mkdtemp, open, readFile, rm, stat } = require('node:fs/promises');
 const https = require('node:https');
 const { BlockList, isIP } = require('node:net');
 const { tmpdir } = require('node:os');
@@ -22,6 +22,7 @@ const AUDIO_EXT = /^(?:aac|ac3|aif|aiff|alac|amr|ape|au|caf|flac|m4a|m4b|mp3|oga
 const TGZ_EXT = /^(?:tgz|tar\.gz)$/i;
 const MPEG_EXT = /^mpe?g$/i;
 const AUDIO_FORMATS = 'aac,ac3,aiff,amr,ape,asf,au,avi,caf,flac,matroska,webm,mov,mp3,mpeg,mpegts,ogg,wav,wv';
+const HTML_LIMIT = 256 * 1024;
 const DOWNLOAD_ERRORS = {
     url: 'ВК передал некорректную ссылку на вложение.',
     source: 'Для скачивания вложения разрешены только публичные HTTPS-адреса.',
@@ -111,9 +112,27 @@ async function download(url, fetchMedia, destination, signal) {
                 throw new DownloadError('http', details);
             }
             if (!res.body) throw new DownloadError('empty', details);
-            await pipeline(res.body, createWriteStream(destination), { signal });
-            if (!(await stat(destination)).size) throw new DownloadError('empty', details);
-            return;
+            const prefix = Buffer.alloc(256);
+            let prefixBytes = 0;
+            await pipeline(res.body, async function* (source) {
+                for await (const chunk of source) {
+                    if (prefixBytes < prefix.length) {
+                        const length = Math.min(chunk.length, prefix.length - prefixBytes);
+                        prefix.set(chunk.subarray(0, length), prefixBytes);
+                        prefixBytes += length;
+                    }
+                    yield chunk;
+                }
+            }, createWriteStream(destination), { signal });
+            const { size: bytes } = await stat(destination);
+            if (!bytes) throw new DownloadError('empty', details);
+            const contentType = res.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+            const contentRange = res.headers.get('content-range');
+            const html = contentType === 'text/html'
+                || /^\s*<(?:!doctype\s+html\b|html\b|head\b|body\b)/i.test(prefix.toString('utf8', 0, prefixBytes));
+            return { bytes, status: res.status, host: target.hostname, html,
+                contentRange: /^bytes (?:\d{1,20}-\d{1,20}|\*)\/(?:\d{1,20}|\*)$/i.test(contentRange) ? contentRange : null,
+            };
         } catch (err) {
             signal.throwIfAborted();
             if (err instanceof DownloadError) throw err;
@@ -127,13 +146,37 @@ async function download(url, fetchMedia, destination, signal) {
     }
 }
 
+async function resolveVkDocPreview(destination, downloaded, doc, signal) {
+    if (!doc) return { reason: 'missing-document-identity' };
+    if (downloaded.bytes > HTML_LIMIT) return { reason: 'preview-too-large' };
+    if (!/^(?:www\.)?vk\.(?:ru|com)$/i.test(downloaded.host)) return { reason: 'unexpected-preview-host' };
+    const html = await readFile(destination, { encoding: 'latin1', signal });
+    const match = /\bDocs\.initDoc\(\s*(\{(?:"(?:[^"\\]|\\[\s\S])*"|[^"}])*\})\s*\)/.exec(html);
+    if (!match) return { reason: html.includes('Docs.initDoc(') ? 'invalid-init-doc-json' : 'missing-init-doc' };
+    let data;
+    try { data = JSON.parse(match[1]); }
+    catch { return { reason: 'invalid-init-doc-json' }; }
+    if (data.docOwnerId !== doc.owner_id || data.docId !== doc.id) return { reason: 'document-identity-mismatch' };
+    if (!Number.isSafeInteger(data.docSize) || data.docSize <= 0) return { reason: 'invalid-document-size' };
+    const url = typeof data.docUrl === 'string' && URL.parse(data.docUrl);
+    return url ? { url, bytes: data.docSize } : { reason: 'invalid-document-url' };
+}
+
 async function encodeOgg(input, output, signal) {
     signal.throwIfAborted();
-    await exec('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-y', '-filter_threads', '1', '-protocol_whitelist', 'file',
+    const args = ['-nostdin', '-v', 'error', '-xerror', '-y', '-filter_threads', '1', '-protocol_whitelist', 'file',
         '-format_whitelist', AUDIO_FORMATS, '-threads', '1', '-i', input,
         '-map', '0:a:0', '-vn', '-map_metadata', '-1', '-ac', '1', '-ar', '48000',
-        '-c:a', 'libopus', '-b:a', '256k', '-vbr', 'on', '-f', 'ogg', output],
-    { signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
+        '-c:a', 'libopus', '-b:a', '256k', '-vbr', 'on', '-f', 'ogg', output];
+    try {
+        await exec('ffmpeg', args, { signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
+    } catch (err) {
+        if (!signal.aborted) console.error('VK voice library: ffmpeg failed', JSON.stringify({
+            args, code: err.code ?? null, signal: err.signal ?? null,
+            stdout: err.stdout ?? '', stderr: err.stderr ?? '',
+        }));
+        throw err;
+    }
     signal.throwIfAborted();
     const file = await open(output);
     try {
@@ -141,7 +184,6 @@ async function encodeOgg(input, output, signal) {
         const { bytesRead } = await file.read(header, 0, header.length, 0);
         const opusHead = header.subarray(0, bytesRead).indexOf('OpusHead');
         if (opusHead < 0 || header[opusHead + 9] !== 1) throw new Error('Unexpected local Opus channel count');
-        console.log('VK voice library: encoded', JSON.stringify({ profile: 'mono', channels: 1 }));
     } finally { await file.close(); }
 }
 
@@ -331,11 +373,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             try { anchorCmid = await sendAnchor(peer, 'audio_file', cmid); }
             catch { console.error('VK voice library: audio anchor reply failed:', cmid); }
         }
-        console.log('VK voice library: uploaded', JSON.stringify({ cmid, profile: 'mono', type,
-            duration: Number.isFinite(media.duration) ? media.duration : null,
-            ogg: Boolean(mediaUrl), link_ogg: mediaUrl, mp3: Boolean(media.link_mp3),
-            waveformPoints: Array.isArray(media.waveform) ? media.waveform.length : null }));
-        return { cmid, anchorCmid };
+        return { cmid, anchorCmid, duration: Number.isFinite(media.duration) ? media.duration : null };
     }
 
     async function offer(msg, peer, owner, personKey = '') {
@@ -366,11 +404,13 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const cmid = msg.conversation_message_id;
             const attachmentKey = media.id && media.owner_id ? `${type}:${media.owner_id}:${media.id}`
                 : `${type}:${peer}:${msg.conversation_message_id || msg.id}:${index}`;
-            files.push({ kind, media, archive, attachmentKey, probe });
+            const doc = type === 'doc' && Number.isSafeInteger(media.owner_id) && Number.isSafeInteger(media.id)
+                ? { owner_id: media.owner_id, id: media.id } : undefined;
+            files.push({ kind, media, archive, attachmentKey, probe, doc });
         }
         if (files.length > 1) files.splice(0, files.length, { kind: 'files', media: {}, archive: false,
             attachmentKey: `files:${peer}:${msg.conversation_message_id}` });
-        for (const { kind, media, archive, attachmentKey, probe } of files) {
+        for (const { kind, media, archive, attachmentKey, probe, doc } of files) {
             const cmid = msg.conversation_message_id;
             const key = personKey ? `personal:${JSON.stringify([peer, personKey, attachmentKey])}` : attachmentKey;
             const reply = (text, kb) => messagesSend(peer, text, msg.id, msg.conversation_message_id, kb);
@@ -384,7 +424,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             if (pending.size >= 100) pending.delete(pending.keys().next().value);
             pending.set(id, { peer, key, kind, personKey, cmid,
                 url: kind === 'audio_file' || kind === 'video_file' ? media.url : undefined,
-                name: typeof media.title === 'string' ? media.title : '', archive, probe, expires: now + TTL });
+                name: typeof media.title === 'string' ? media.title : '', archive, probe, doc, expires: now + TTL });
             const label = String(media.title || (archive ? 'Архив с аудио' : MEDIA_TAGS[kind])).replace(/\s+/g, ' ').slice(0, 160);
             const question = personKey ? `Добавить в медиатеку как персональное поздравление для «${personKey}»?`
                 : 'Добавить в медиатеку для общих поздравлений?';
@@ -435,7 +475,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         let fallback = p.voice === true && !processing && item.kind !== 'audio_message';
         if (processing) active.set(p.id, { peer, cmid: o.conversation_message_id, controller });
         let errorText = 'Не удалось сохранить запись в медиатеке. Пришлите её заново.';
-        let dir, added = 0;
+        let dir, added = 0, viaPreview = false;
         const save = (key, cmid, anchorCmid = null) => {
             qr(`INSERT INTO voice_greetings(source_key, source_peer, source_cmid, media_kind, person_key, anchor_cmid) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(source_key) DO UPDATE SET source_cmid=excluded.source_cmid, media_kind=excluded.media_kind, anchor_cmid=excluded.anchor_cmid
@@ -445,9 +485,10 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const saveAudio = async (key, input, name, deferAnchor = false) => {
             const mono = join(dir, 'mono.ogg');
             await encode(input, mono, signal);
-            const { cmid, anchorCmid } = await sendAudio(peer, mono, signal, name, deferAnchor);
+            const { cmid, anchorCmid, duration } = await sendAudio(peer, mono, signal, name, deferAnchor);
             save(key, cmid, anchorCmid);
-            return cmid;
+            trace('saved-voice', { sourceCmid: item.cmid, voiceCmid: cmid, viaPreview, duration });
+            return { cmid, anchorCmid };
         };
         const convert = async () => {
                 errorText = 'Не удалось начать обработку вложения.';
@@ -459,9 +500,27 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 dir = await mkdtemp(join(tmpdir(), 'lr-voice-'));
                 const input = join(dir, 'input');
                 const archive = join(dir, 'archive.tgz');
-                trace('download-start');
-                await download(item.url, fetchMedia, item.archive ? archive : input, signal);
-                trace('download-complete');
+                const destination = item.archive ? archive : input;
+                const downloaded = await download(item.url, fetchMedia, destination, signal);
+                if (downloaded.html) {
+                    const rejectPreview = (reason, details) => {
+                        trace('doc-preview-failed', { reason, ...details });
+                        throw Object.assign(new Error(reason), { stage: 'doc-preview' });
+                    };
+                    const file = await resolveVkDocPreview(destination, downloaded, item.doc, signal);
+                    if (file.reason) rejectPreview(file.reason, { host: downloaded.host, bytes: downloaded.bytes });
+                    let media;
+                    try { media = await download(file.url, fetchMedia, destination, signal); }
+                    catch (err) {
+                        if (err instanceof DownloadError) trace('doc-preview-failed', { reason: 'document-download-' + err.reason, ...err.details });
+                        throw err;
+                    }
+                    const reason = media.html ? 'document-is-html' : media.status === 206 ? 'partial-document'
+                        : media.bytes !== file.bytes ? 'document-size-mismatch' : null;
+                    if (reason) rejectPreview(reason, { status: media.status, bytes: media.bytes, expectedBytes: file.bytes,
+                        ...(media.status === 206 && { contentRange: media.contentRange }) });
+                    viaPreview = true;
+                }
                 item.kind = 'audio_file';
                 if (item.archive) {
                     errorText = 'Не удалось распаковать архив. Нужен .tgz или .tar.gz с аудиофайлами.';
@@ -482,7 +541,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                             if (!stored(key, peer)) {
                                 try {
                                     await pipeline(createReadStream(tar, { start: track.start, end: track.end }), createWriteStream(input), { signal });
-                                    const cmid = await saveAudio(key, input, track.name, !first);
+                                    const { cmid } = await saveAudio(key, input, track.name, !first);
                                     first ??= { key, cmid };
                                 } catch (err) {
                                     signal.throwIfAborted();
@@ -510,25 +569,22 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 }
                 if (item.probe) {
                     errorText = 'Не удалось определить формат вложения. Пришлите видео или аудио в архиве .tgz.';
-                    let format;
-                    try { format = await probeMpeg(input, signal); }
+                    try { await probeMpeg(input, signal); }
                     catch (err) {
                         console.error('VK voice library: MPEG probe failed', JSON.stringify({ peer, cmid: item.cmid,
                             code: err.code ?? null, killed: Boolean(err.killed), aborted: signal.aborted }));
                         throw err;
                     }
-                    console.log('VK voice library: MPEG probed', JSON.stringify({ peer, cmid: item.cmid,
-                        format: /^[\w,]+$/.test(format) ? format : null, action: 'try-convert' }));
                     item.name = item.name.replace(/\.mpe?g\s*$/i, '');
                     signal.throwIfAborted();
                 }
                 errorText = 'Не удалось подготовить или отправить голосовое.';
-                const savedCmid = await saveAudio(item.key, input, item.name);
+                const { cmid, anchorCmid } = await saveAudio(item.key, input, item.name);
                 signal.throwIfAborted();
-                return await finish(mediaAnchor(item.kind, savedCmid));
+                if (anchorCmid) return await clearPrompt();
+                return await finish(mediaAnchor(item.kind, cmid));
         };
         try {
-            trace('accepted', { kind: item.kind, voice: p.voice === true, probe: Boolean(item.probe), archive: item.archive });
             await answer(processing ? 'Обрабатываю вложение' : 'Сохраняю запись');
             if (processing) {
                 try {
@@ -538,7 +594,8 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     if (added) throw err;
                     fallback = true;
                     if (err instanceof DownloadError) console.error('VK voice library: download', err.reason, JSON.stringify(err.details));
-                    else console.error('VK voice library: keeping original after voice failure:', err.stage || 'prepare', err.code || err.name);
+                    else if (err.stage !== 'doc-preview') console.error('VK voice library: keeping original after voice failure:',
+                        err.stage || 'prepare', err.stage ? err.message : err.code || err.name);
                 }
             }
                 item.kind = originalKind;

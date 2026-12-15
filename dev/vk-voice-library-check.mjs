@@ -42,7 +42,7 @@ function setup(t, opts = {}) {
         fetchMedia: async (url, options) => {
             calls.push(['fetch', String(url)]);
             assert.equal(options.redirect, 'manual');
-            return opts.download?.(options.signal) ?? new Response('input audio');
+            return opts.download?.(options.signal, url) ?? new Response('input audio');
         },
         fetchUpload: async (url, options) => {
             calls.push(['fetch', url]);
@@ -54,13 +54,13 @@ function setup(t, opts = {}) {
             assert.equal(await file.text(), 'OggS');
             return opts.upload?.(options.signal, url) ?? Response.json({ file: 'upload-ticket' });
         },
-        encode: async (input, output, signal) => {
+        encode: opts.encode ?? (async (input, output, signal) => {
             const bytes = await readFile(input);
             calls.push(['encode', bytes.length > 100 ? bytes.length : bytes.toString()]);
             if (opts.encodeError === true || opts.encodeError?.(bytes)) throw new Error('ffmpeg');
             await opts.encodeWork?.(signal);
             await writeFile(output, 'OggS');
-        },
+        }),
         queueSend: async params => {
             calls.push(['messages.send', params]);
             if (params.peer_id) return opts.giftSend ? opts.giftSend(params) : 40;
@@ -403,12 +403,13 @@ test('reply dislike attempts both deletions and clears SQLite even when VK refus
         const button = JSON.parse(keyboard).buttons[0][0];
         assert.equal(button.action.label, '👎');
         assert.equal(button.color, 'secondary');
+        const afterConversion = s.calls.length;
         await s.tapAudioDelete(button, 60, 43);
         await s.tapAudioDelete(button, 60, owner, 2000000001);
         await s.tapAudioDelete(button, 49);
-        assert.ok(!s.calls.some(([method]) => method === 'messages.delete'));
+        assert.ok(!s.calls.slice(afterConversion).some(([method]) => method === 'messages.delete'));
         await s.tapAudioDelete(button, 60);
-        assert.deepEqual(s.calls.filter(([method]) => method === 'messages.delete').map(([, params]) => params),
+        assert.deepEqual(s.calls.slice(afterConversion).filter(([method]) => method === 'messages.delete').map(([, params]) => params),
             [50, 60].map(cmid => ({ peer_id: owner, conversation_message_ids: cmid, delete_for_all: 1 })));
         assert.deepEqual(s.rows().map(r => r.source_peer), [43]);
     }
@@ -420,8 +421,9 @@ test('delete button refuses a quote that does not match the saved audio', async 
     await s.offer([document()]);
     await s.voice(s.sent[0]);
     const [button] = JSON.parse(s.sent.at(-1)[4]).buttons[0];
+    const afterConversion = s.calls.length;
     await s.tapAudioDelete(button, 60);
-    assert.ok(!s.calls.some(([method]) => method === 'messages.delete'));
+    assert.ok(!s.calls.slice(afterConversion).some(([method]) => method === 'messages.delete'));
     assert.equal(s.rows()[0].source_cmid, 50);
 });
 
@@ -536,8 +538,9 @@ test('personal greetings bind to a bot jubilee in the sender own dialog; media f
     for (const [i, file] of [photo, video, document()].entries()) {
         await s.offer([file], 43, 43, { reply_message: reply, conversation_message_id: i === 0 ? 3 : i + 4 });
         assert.match(s.sent[i][1], /персональное поздравление для «Анна 2000-01-07»/);
-        await s.tap(s.sent[i], i === 2 ? 'Как звукозапись' : 'Да', 43, 43);
-        assert.equal(s.calls.at(-1)[1].message, ['#Фотофайл3', '#Видеофайл5', '#Аудиофайл50'][i]);
+        await s.tap(s.sent.at(-1), i === 2 ? 'Как звукозапись' : 'Да', 43, 43);
+        const anchor = i === 2 ? s.sent.at(-1)[1] : s.calls.at(-1)[1].message;
+        assert.equal(anchor, ['#Фотофайл3', '#Видеофайл5', '#Аудиофайл50'][i]);
     }
     await s.offer([document()]);
     await s.voice(s.sent.at(-1));
@@ -591,7 +594,7 @@ test('consented audio file is uploaded as voice and saves the returned CMID', as
     const source = fileUrl + '?signature=source';
     const monoOgg = 'https://cdn.example/mono.ogg';
     const s = setup(t, { save: {
-        audio_message: { owner_id: -99, id: 3, access_key: 'key', link_ogg: monoOgg, link_mp3: 'https://cdn.example/voice.mp3' },
+        audio_message: { owner_id: -99, id: 3, access_key: 'key', link_ogg: monoOgg, duration: 150 },
     } });
     const attachment = document(source);
     attachment.doc.title = '🎵 Original Track.mp3';
@@ -609,17 +612,82 @@ test('consented audio file is uploaded as voice and saves the returned CMID', as
     assert.deepEqual(plainSend, { peer_ids: owner, attachment: 'audio_message-99_3_key', message: '🎵 Original Track' });
     assert.deepEqual(JSON.parse(format_data), { version: 1, items: [{ type: 'url', offset: 0, length: 17, url: monoOgg }] });
     assert.equal(s.calls.filter(c => c[0] === 'messages.send').length, 1);
+    assert.equal(s.sent.filter(([, text]) => text === '#Аудиофайл50').length, 1);
+    assert.ok(!s.calls.some(([method, params]) => method === 'messages.edit' && params.message === '#Аудиофайл50'));
+    assert.deepEqual(s.calls.at(-1), ['messages.delete', { peer_id: owner, conversation_message_ids: 4, delete_for_all: 1 }]);
     assert.deepEqual(s.rows().map(r => ({ ...r })), [{ source_key: 'doc:42:100', source_peer: 42, source_cmid: 50 }]);
-    const records = new Map(log.mock.calls.map(call => call.arguments));
-    assert.ok(!records.has('VK voice library: source'));
-    assert.doesNotMatch(JSON.stringify(log.mock.calls.map(call => call.arguments)), /signature=source/);
-    const versions = log.mock.calls.map(call => call.arguments).filter(([event]) => event === 'VK voice library: uploaded');
-    assert.deepEqual(versions.map(([, json]) => {
-        const { cmid, profile, type, link_tgz, link_ogg, link_mp3, access_key } = JSON.parse(json);
-        assert.equal(link_mp3, undefined);
-        assert.equal(access_key, undefined);
-        return [cmid, profile, type, link_tgz, link_ogg];
-    }), [[50, 'mono', 'audio_message', undefined, monoOgg]]);
+    const records = log.mock.calls.map(call => call.arguments);
+    assert.deepEqual(records
+        .filter(([event]) => event === 'VK voice library: confirmation')
+        .map(([, data]) => JSON.parse(data)), [{ stage: 'saved-voice', peer: owner, cmid: 4,
+        sourceCmid: 2, voiceCmid: 50, viaPreview: false, duration: 150 }]);
+    assert.doesNotMatch(JSON.stringify(records), /signature=source|https:\/\/cdn\.example/);
+});
+
+test('voice conversion keeps the progress message as the anchor if the reply is unconfirmed', async t => {
+    const s = setup(t, { cmid: () => 50 });
+    await s.offer([document()]);
+    await s.voice(s.sent[0]);
+    assert.equal(s.rows()[0].source_cmid, 50);
+    assert.ok(!s.calls.some(([method]) => method === 'messages.delete'));
+    assert.equal(s.calls.at(-1)[0], 'messages.edit');
+    assert.equal(s.calls.at(-1)[1].message, '#Аудиофайл50');
+});
+
+test('unexpected HTML is detected without logging page content', async t => {
+    const log = t.mock.method(console, 'log', () => {});
+    for (const type of ['text/html', 'application/octet-stream']) {
+        const s = setup(t, { download: () => new Response('<!doctype html><title>private response</title>',
+            { headers: { 'content-type': type } }) });
+        await s.offer([document(fileUrl, 'mp4')]);
+        await s.voice(s.sent[0]);
+        assert.ok(!s.calls.some(([method]) => method === 'encode'));
+    }
+    assert.doesNotMatch(JSON.stringify(log.mock.calls.map(call => call.arguments)), /private response/);
+});
+
+test('VK document preview resolves only the matching document to complete CDN media', async t => {
+    const fixture = await readFile(new URL('./vk-doc-preview-4690.html', import.meta.url), 'utf8');
+    const preview = 'https://vk.ru/doc229928246_710676206';
+    const cdn = 'https://psv4.vkuserphoto.ru/s/v1/d2/REDACTED/WhatsApp_Video_2021-12-31_at_17_14_05.mp4';
+    const publicMedia = 'https://example.com/media';
+    const html = fixture.replace('12552338', '11');
+    const log = t.mock.method(console, 'log', () => {});
+    for (const [page, second, expected, reason] of [
+        [html, () => new Response('input audio'), [preview, cdn]],
+        [html.replace('Docs.initDoc', 'Docs.other'), null, [preview], 'missing-init-doc'],
+        [html.replace('"docSize":11', '"docSize":invalid'), null, [preview], 'invalid-init-doc-json'],
+        [html.replace('710676206', '710676207'), null, [preview], 'document-identity-mismatch'],
+        [html.replaceAll('psv4.vkuserphoto.ru', '127.0.0.1'), null, [preview], 'document-download-source'],
+        [html, url => url.href === cdn ? Response.redirect(publicMedia) : new Response('input audio'), [preview, cdn, publicMedia]],
+        [html, () => Response.redirect('https://127.0.0.1/media'), [preview, cdn], 'document-download-source'],
+        [html, () => new Response('input audio', { status: 206, headers: { 'content-range': 'bytes 0-10/22' } }),
+            [preview, cdn], 'partial-document'],
+        [html, () => new Response('short'), [preview, cdn], 'document-size-mismatch'],
+    ]) {
+        const from = log.mock.calls.length;
+        const s = setup(t, { download: (_signal, url) => url.href === preview
+            ? new Response(Buffer.from(page, 'latin1'), { headers: { 'content-type': 'text/html; charset=windows-1251' } }) : second(url) });
+        const attachment = document(preview, 'mp4');
+        Object.assign(attachment.doc, { owner_id: 229928246, id: 710676206 });
+        await s.offer([attachment]);
+        await s.voice(s.sent[0]);
+        assert.deepEqual(s.calls.filter(([method, url]) => method === 'fetch' && url !== uploadUrl).map(([, url]) => url), expected);
+        assert.deepEqual(s.calls.filter(([method]) => method === 'encode'), reason ? [] : [['encode', 'input audio']]);
+        assert.equal(s.metadata()[0].media_kind, reason ? 'video_file' : 'audio_file');
+        const events = log.mock.calls.slice(from).map(call => call.arguments)
+            .filter(([event]) => event === 'VK voice library: confirmation')
+            .map(([, data]) => JSON.parse(data));
+        if (!reason) assert.deepEqual(events, [{ stage: 'saved-voice', peer: owner, cmid: 4,
+            sourceCmid: 2, voiceCmid: 50, viaPreview: true, duration: null }]);
+        const failures = events.filter(data => data.stage === 'doc-preview-failed');
+        assert.deepEqual(failures.map(data => data.reason), reason ? [reason] : []);
+        if (reason === 'partial-document') assert.equal(failures[0].contentRange, 'bytes 0-10/22');
+        if (reason === 'document-size-mismatch') assert.deepEqual(failures[0], {
+            stage: 'doc-preview-failed', peer: owner, cmid: 4, reason, status: 200, bytes: 5, expectedBytes: 11,
+        });
+    }
+    assert.doesNotMatch(JSON.stringify(log.mock.calls.map(call => call.arguments)), /REDACTED/);
 });
 
 test('failed voice conversion keeps the original without unsafe downloads or retries', async t => {
@@ -927,10 +995,18 @@ test('MPEG documents can convert renamed MP3 and fall back for video without aud
         await s.offer([file]);
         assert.match(s.sent.at(-1)[1], /^#Аудиофайл/);
     }
-    const s = setup(t, { download: () => new Response(video), encodeError: true });
+    const errors = t.mock.method(console, 'error', () => {});
+    const s = setup(t, { download: () => new Response(video), encode: encodeOgg });
     await s.offer([document(fileUrl, 'mpeg')]);
     await s.voice(s.sent[0]);
-    assert.ok(s.calls.some(([method]) => method === 'encode'));
+    const failure = errors.mock.calls.find(({ arguments: [message] }) => message === 'VK voice library: ffmpeg failed');
+    assert.ok(failure);
+    const { args, code, signal, stdout, stderr } = JSON.parse(failure.arguments[1]);
+    assert.deepEqual(args.slice(args.indexOf('-map'), args.indexOf('-map') + 2), ['-map', '0:a:0']);
+    assert.equal(code, 1);
+    assert.equal(signal, null);
+    assert.equal(stdout, '');
+    assert.match(stderr, /0:a:0/);
     assert.ok(!s.calls.some(([method]) => method === 'messages.send'));
     assert.equal(s.metadata()[0].media_kind, 'video_file');
     assert.equal(s.rows()[0].source_cmid, 2);
