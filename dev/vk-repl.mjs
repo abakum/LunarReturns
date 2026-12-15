@@ -2,7 +2,7 @@
 // dev/vk-repl.mjs — консольная отладка lunarreturns.js (ВК-бот) без API ВК:
 //   node dev/vk-repl.mjs [--fresh] [--chat 2000000001] [--admin] [--user 1001]
 //   LR_DB sets the scratch DB path; --raw prints mocked VK API calls.
-//   --long-poll: real VK bot in a child process; !chat ID switches chat,
+//   !chat ID switches chat; --long-poll runs the real VK bot in a child process,
 //   !post <input> queues text, replies, taps or files without waiting.
 // Ввод: текст сообщения (триггер/роспись/команды), `/N M [uID]` — нажать кнопку
 // M ответа N (можно от участника uID), `>N текст` — ответ (reply) на сообщение
@@ -181,11 +181,10 @@ const srv = http.createServer((req, res) => {
                 return json({ response: 1 });
             }
             if (method === 'messages.getByConversationMessageId') {
-                const cmid = Number(String(p.conversation_message_ids || '').split(',')[0]);
-                const m = msgs.find(x => x.cmid === cmid && (!LONG_POLL || x.peer === Number(p.peer_id)));
-                // как ВК: старое/не своё сообщение не отдаётся → items пусто → null у бота
-                if (!m || !m.fromBot) return json({ response: { items: [] } });
-                return json({ response: { items: [{ id: 1, text: m.text }] } });
+                const ids = String(p.conversation_message_ids || '').split(',').map(Number);
+                const items = msgs.filter(m => m.peer === Number(p.peer_id) && ids.includes(m.cmid))
+                    .map(m => ({ id: m.mid ?? 1, peer_id: m.peer, conversation_message_id: m.cmid, text: m.text, attachments: m.attachments }));
+                return json({ response: { items } });
             }
             if (method === 'messages.getConversationMembers') {
                 return json({ response: { items: ADMIN
@@ -302,20 +301,20 @@ const pending = { text: '' }; // «\n» — продолжение строки,
 
 function fail(e) { console.log('ERROR:', e.message || e); if (process.env.LR_DEBUG) { if (e.stack) console.log(e.stack); if (e.cause) console.log('cause:', e.cause); } }
 
-async function handleMessageText(text, replyMsg = null) {
+async function handleMessageText(text, replyMsg = null, attachments) {
     const cmid = ++myCmid;
     const n = msgs.length + 1;
     console.log(`[${n}] ты:`);
     console.log('    ' + text.split('\n').join('\n    '));
     // своё сообщение в журнал (для reply-цитат и toggle-сравнений не существенно)
-    msgs.push({ cmid, peer: CHAT, fromBot: false, text, kb: null });
+    msgs.push({ cmid, peer: CHAT, fromBot: false, text, kb: null, attachments });
     try {
         if (LONG_POLL) return await enqueue('message_new', { peer_id: CHAT, from_id: USER, text,
             date: Math.floor(Date.now() / 1000), id: CHAT >= 2000000000 ? 0 : ++mid0,
-            conversation_message_id: cmid, reply_message: replyMsg });
+            conversation_message_id: cmid, reply_message: replyMsg, attachments });
         await Promise.race([
             T.dispatch('message_new', { peer_id: CHAT, text, date: Math.floor(Date.now() / 1000),
-                id: msgId++, conversation_message_id: cmid, from_id: USER, reply_message: replyMsg }),
+                id: msgId++, conversation_message_id: cmid, from_id: USER, reply_message: replyMsg, attachments }),
             hang(),
         ]);
     } catch (e) { fail(e); }
@@ -390,12 +389,15 @@ async function exec(line) {
     line = String(line).replace(/\\n/g, '\n'); // «\n» внутри строки — тоже перевод
     if (line === '!dump') { try { dump(); } catch (e) { fail(e); } return; }
     let m;
+    if ((m = line.match(/^!photo ([1-9]\d*)$/))) {
+        return handleMessageText('', null, [{ type: 'photo', photo: { owner_id: CHAT, id: Number(m[1]) } }]);
+    }
+    if ((m = line.match(/^!chat\s+([1-9]\d*)$/))) {
+        CHAT = Number(m[1]);
+        console.log('chat=' + CHAT);
+        return;
+    }
     if (LONG_POLL) {
-        if ((m = line.match(/^!chat\s+([1-9]\d*)$/))) {
-            CHAT = Number(m[1]);
-            console.log('chat=' + CHAT);
-            return;
-        }
         if (!post && line.startsWith('!post ')) {
             post = true;
             try { await exec(line.slice('!post '.length)); } finally { post = false; }

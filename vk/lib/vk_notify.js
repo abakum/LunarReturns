@@ -20,7 +20,8 @@ const TTL = 30 * 60 * 1000;
 const EMPTY_KEYBOARD = JSON.stringify({ inline: true, buttons: [] });
 const AUDIO_EXT = /^(?:aac|ac3|aif|aiff|alac|amr|ape|au|caf|flac|m4a|m4b|mp3|oga|ogg|opus|wav|webm|wma|wv)$/i;
 const TGZ_EXT = /^(?:tgz|tar\.gz)$/i;
-const AUDIO_FORMATS = 'aac,ac3,aiff,amr,ape,asf,au,caf,flac,matroska,webm,mov,mp3,ogg,wav,wv';
+const MPEG_EXT = /^mpe?g$/i;
+const AUDIO_FORMATS = 'aac,ac3,aiff,amr,ape,asf,au,avi,caf,flac,matroska,webm,mov,mp3,mpeg,mpegts,ogg,wav,wv';
 const DOWNLOAD_ERRORS = {
     url: 'ВК передал некорректную ссылку на вложение.',
     source: 'Для скачивания вложения разрешены только публичные HTTPS-адреса.',
@@ -144,8 +145,24 @@ async function encodeOgg(input, output, signal) {
     } finally { await file.close(); }
 }
 
+async function probeMpeg(input, signal) {
+    const { stdout } = await exec('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
+        '-format_whitelist', 'mp3,mpeg,mpegts,mpegvideo,matroska,webm,mov,avi',
+        '-show_entries', 'format=format_name', '-of', 'default=noprint_wrappers=1:nokey=1', input],
+    { signal, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, timeout: 30000 });
+    return stdout.trim();
+}
+
 async function* filesFromTar(path, signal) {
     const field = (buffer, start, end) => buffer.subarray(start, end).toString('utf8').split('\0', 1)[0].trim();
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
+    const legacy = new TextDecoder('windows-1251');
+    const nameField = (buffer, end) => {
+        const nul = buffer.subarray(0, end).indexOf(0);
+        const bytes = buffer.subarray(0, nul < 0 ? end : nul);
+        try { return utf8.decode(bytes); }
+        catch { return legacy.decode(bytes); }
+    };
     const octal = (buffer, start, end) => {
         const value = field(buffer, start, end);
         return /^[0-7]+$/.test(value) ? Number.parseInt(value, 8) : NaN;
@@ -154,11 +171,12 @@ async function* filesFromTar(path, signal) {
     try {
         const { size: length } = await archive.stat();
         const header = Buffer.alloc(512);
+        let nextName;
         for (let offset = 0; offset + 512 <= length;) {
             signal.throwIfAborted();
             if ((await archive.read(header, 0, 512, offset)).bytesRead !== 512) break;
             if (header.every(byte => byte === 0)) {
-                if (offset + 1024 <= length) {
+                if (nextName === undefined) {
                     for await (const chunk of createReadStream(path, { start: offset + 512, signal }))
                         if (chunk.some(byte => byte !== 0)) throw new Error('Invalid tar trailer');
                     return;
@@ -171,9 +189,29 @@ async function* filesFromTar(path, signal) {
             const start = offset + 512;
             offset = start + Math.ceil(size / 512) * 512;
             if (checksum !== octal(header, 148, 156) || !Number.isSafeInteger(offset) || offset > length) break;
+            if (type === 76 || type === 120) { // GNU long name or local PAX metadata.
+                if (!size || size > 64 * 1024) break;
+                const data = Buffer.alloc(size);
+                if ((await archive.read(data, 0, size, start)).bytesRead !== size) break;
+                if (type === 76) nextName = nameField(data, size);
+                else for (let i = 0; i < size;) {
+                    const space = data.indexOf(32, i);
+                    const digits = data.toString('ascii', i, space);
+                    const end = i + Number(digits);
+                    if (space < 0 || !/^\d+$/.test(digits) || end <= space + 1 || end > size || data[end - 1] !== 10)
+                        throw new Error('Invalid PAX record');
+                    const entry = data.toString('utf8', space + 1, end - 1);
+                    if (entry.startsWith('path=')) nextName = entry.slice(5);
+                    else if (/^(?:size=|GNU\.sparse\.)/.test(entry)) throw new Error('Unsupported PAX file layout');
+                    i = end;
+                }
+                continue;
+            }
+            const pathName = nextName ?? nameField(header, 100);
+            nextName = undefined;
             if (type === 53 && size === 0) continue; // Directory records do not yield files.
             if (type !== 0 && type !== 48) break;
-            const name = field(header, 0, 100).split('/').pop();
+            const name = pathName.split('/').pop();
             const audio = size > 0 && name.includes('.') && AUDIO_EXT.test(name.split('.').pop());
             yield { name, audio, start, end: start + size - 1 };
         }
@@ -182,11 +220,26 @@ async function* filesFromTar(path, signal) {
 }
 
 const MEDIA_TAGS = { audio_message: 'Звукозапись', video_message: 'Видеозапись', audio_file: 'Аудиофайл',
-    video_file: 'Видеофайл', photo_file: 'Фотофайл', files: 'Файлы' };
+    video_file: 'Видеофайл', photo_file: 'Фотофайл', audio: 'Трек', files: 'Файлы' };
 const mediaAnchor = (kind, cmid) => `#${MEDIA_TAGS[kind]}${cmid}`;
 function greetingAnchor({ source_key, source_cmid, media_kind }) {
     const kind = media_kind || (source_key.startsWith('doc:') ? 'audio_file' : source_key.split(':', 1)[0]);
     return mediaAnchor(Object.hasOwn(MEDIA_TAGS, kind) ? kind : 'audio_message', source_cmid);
+}
+
+function giftAttachments(message) {
+    const attachments = message?.attachments;
+    if (!Array.isArray(attachments) || !attachments.length) return null;
+    const refs = [];
+    for (const entry of attachments) {
+        const type = entry?.type;
+        if (!['audio', 'audio_message', 'video_message', 'photo', 'video', 'doc'].includes(type)) return null;
+        const media = entry[type];
+        if (!Number.isSafeInteger(media?.owner_id) || !media.owner_id || !Number.isSafeInteger(media.id) || media.id <= 0
+            || (media.access_key && (typeof media.access_key !== 'string' || !/^[\w-]+$/.test(media.access_key)))) return null;
+        refs.push(`${type === 'video_message' ? 'video' : type}${media.owner_id}_${media.id}${media.access_key ? '_' + media.access_key : ''}`);
+    }
+    return refs.join(',');
 }
 
 function anchorCmid(tag) {
@@ -199,13 +252,15 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     fetchMedia = fetchPublicMedia, fetchUpload = fetch, encode = encodeOgg }) {
     const pending = new Map();
     const active = new Map();
+    const giftQueue = new Map();
+    const lists = new Map();
     const isPrivateUser = (peer, user) => Number.isSafeInteger(peer) && peer > 0 && peer < 2000000000 && peer === user;
-    const button = (label, id, accept) => ({ color: accept ? 'positive' : 'secondary',
-        action: { type: 'callback', label, payload: JSON.stringify({ c: 'voice:add', id, accept }) } });
+    const button = (label, id, accept, voice = false) => ({ color: accept && !voice ? 'positive' : 'secondary',
+        action: { type: 'callback', label, payload: JSON.stringify({ c: 'voice:add', id, accept, ...(voice ? { voice } : {}) }) } });
     const deleteKeyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary', action: {
-        type: 'callback', label: '❌', payload: JSON.stringify({ c: 'voice:delete', reply: true }),
+        type: 'callback', label: '👎', payload: JSON.stringify({ c: 'voice:delete', reply: true }),
     } }]] });
-    const stored = (key, peer) => q1('SELECT source_cmid FROM voice_greetings WHERE source_key=? AND source_peer=? AND source_cmid>0', key, peer);
+    const stored = (key, peer) => q1('SELECT source_cmid, media_kind FROM voice_greetings WHERE source_key=? AND source_peer=? AND source_cmid>0', key, peer);
 
     async function sendAnchor(peer, kind, cmid, summary = '') {
         const reply = await messagesSend(peer, summary + mediaAnchor(kind, cmid), 0, cmid, deleteKeyboard, undefined, true);
@@ -293,45 +348,51 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const type = attachment?.type;
             const media = attachment?.[type];
             if (!media) continue;
-            if (type === 'audio') {
-                await messagesSend(peer, 'Чтобы добавить трек из «Музыки ВК», пришлите его аудиофайлом или в архиве .tgz.', msg.id, msg.conversation_message_id);
-                found = true;
-                continue;
-            }
-            const ext = media.ext || media.title?.split('.').pop() || '';
+            const titleExt = typeof media.title === 'string' ? /\.([\w]{1,12})\s*$/.exec(media.title)?.[1] || '' : '';
+            const ext = media.ext || titleExt;
             const archive = type === 'doc' && (TGZ_EXT.test(media.ext || '') || /\.(?:tgz|tar\.gz)$/i.test(media.title || ''));
-            const kind = type === 'audio_message' || type === 'video_message' ? type
+            const mpeg = MPEG_EXT.test(ext) || MPEG_EXT.test(titleExt);
+            const probe = !archive && type === 'doc' && mpeg;
+            const kind = type === 'audio' || type === 'audio_message' || type === 'video_message' ? type
+                : probe ? 'video_file'
                 : type === 'photo' || (type === 'doc' && (media.type === 4 || /^(?:jpe?g|png|gif|webp|avif|heic|bmp|tiff?)$/i.test(ext))) ? 'photo_file'
-                : type === 'video' || (type === 'doc' && /^(?:mp4|m4v|mov|mkv|avi|mpeg|mpg|3gp|wmv|webm)$/i.test(ext)) ? 'video_file'
+                : type === 'video' || (type === 'doc' && /^(?:mp4|m4v|mov|mkv|avi|3gp|wmv|webm)$/i.test(ext)) ? 'video_file'
                 : archive || (type === 'doc' && (media.type === 5 || AUDIO_EXT.test(ext))) ? 'audio_file' : '';
+            if (type === 'doc' || type === 'video' || mpeg) console.log('VK voice library: attachment received', JSON.stringify({ peer, cmid: msg.conversation_message_id,
+                type, ext: /^[\w.]{1,12}$/.test(media.ext || '') ? media.ext : null, titleExt, kind,
+                probe, hasUrl: Boolean(media.url), attachments: msg.attachments.length }));
             if (!kind) continue;
             found = true;
             const cmid = msg.conversation_message_id;
             const attachmentKey = media.id && media.owner_id ? `${type}:${media.owner_id}:${media.id}`
                 : `${type}:${peer}:${msg.conversation_message_id || msg.id}:${index}`;
-            files.push({ kind, media, archive, attachmentKey });
+            files.push({ kind, media, archive, attachmentKey, probe });
         }
         if (files.length > 1) files.splice(0, files.length, { kind: 'files', media: {}, archive: false,
             attachmentKey: `files:${peer}:${msg.conversation_message_id}` });
-        for (const { kind, media, archive, attachmentKey } of files) {
+        for (const { kind, media, archive, attachmentKey, probe } of files) {
             const cmid = msg.conversation_message_id;
             const key = personKey ? `personal:${JSON.stringify([peer, personKey, attachmentKey])}` : attachmentKey;
             const reply = (text, kb) => messagesSend(peer, text, msg.id, msg.conversation_message_id, kb);
-            if (kind === 'audio_file' ? !media.url : !Number.isSafeInteger(cmid) || cmid <= 0) {
+            if (!Number.isSafeInteger(cmid) || cmid <= 0) {
                 await reply('ВК не передал данные для сохранения. Пришлите запись ещё раз.');
                 continue;
             }
             const existing = stored(key, peer);
-            if (existing) { await reply(mediaAnchor(kind, existing.source_cmid)); continue; }
+            if (existing) { await reply(mediaAnchor(existing.media_kind || kind, existing.source_cmid)); continue; }
             const id = randomBytes(12).toString('hex');
             if (pending.size >= 100) pending.delete(pending.keys().next().value);
-            pending.set(id, { peer, key, kind, personKey, cmid: kind === 'audio_file' ? null : cmid,
-                url: media.url, name: typeof media.title === 'string' ? media.title : '', archive, expires: now + TTL });
+            pending.set(id, { peer, key, kind, personKey, cmid,
+                url: kind === 'audio_file' || kind === 'video_file' ? media.url : undefined,
+                name: typeof media.title === 'string' ? media.title : '', archive, probe, expires: now + TTL });
             const label = String(media.title || (archive ? 'Архив с аудио' : MEDIA_TAGS[kind])).replace(/\s+/g, ' ').slice(0, 160);
-            const question = personKey ? `Добавить в медиатеку как персональное поздравление для «${personKey}» в групповых чатах ВК?`
-                : 'Добавить в медиатеку для общих поздравлений в других чатах ВК?';
+            const question = personKey ? `Добавить в медиатеку как персональное поздравление для «${personKey}»?`
+                : 'Добавить в медиатеку для общих поздравлений?';
+            const buttons = [button('Да', id, true)];
+            if (kind !== 'audio') buttons.push(button('Как звукозапись', id, true, true));
+            buttons.push(button('Нет', id, false));
             await reply(`${label}\n${question}`,
-                JSON.stringify({ inline: true, buttons: [[button('Да', id, true), button('Нет', id, false)]] }));
+                JSON.stringify({ inline: true, buttons: [buttons] }));
         }
         return found;
     }
@@ -340,8 +401,17 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (!isPrivateUser(peer, o.user_id) || typeof p.accept !== 'boolean') return;
         const answer = text => answerEvent(o.event_id || o.id, o.user_id, peer, text);
         const item = pending.get(p.id);
-        if (!item || item.peer !== peer || item.expires <= Date.now()) return answer('Подтверждение устарело');
-        if (!item.personKey && peer !== owner) return;
+        const trace = (stage, details = {}) => console.log('VK voice library: confirmation', JSON.stringify({
+            stage, peer, cmid: o.conversation_message_id, ...details,
+        }));
+        if (!item || item.peer !== peer || item.expires <= Date.now()) {
+            trace('expired-or-missing');
+            return answer('Подтверждение устарело');
+        }
+        if (!item.personKey && peer !== owner) {
+            trace('not-owner');
+            return;
+        }
         pending.delete(p.id);
         const edit = (message, keyboard = EMPTY_KEYBOARD) => vkApi('messages.edit', { peer_id: peer, cmid: o.conversation_message_id,
             message, keyboard });
@@ -351,14 +421,21 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 await vkApi('messages.delete', { peer_id: peer, conversation_message_ids: o.conversation_message_id, delete_for_all: 1 });
             } catch (err) { console.error('VK voice library: prompt cleanup:', err.message); }
         };
-        if (!p.accept) { await answer(''); return clearPrompt(); }
+        if (!p.accept) { trace('declined'); await answer(''); return clearPrompt(); }
         const existing = stored(item.key, peer);
-        if (existing) { await answer('Уже в медиатеке'); return finish(mediaAnchor(item.kind, existing.source_cmid)); }
+        if (existing) {
+            trace('already-saved', { kind: existing.media_kind || item.kind });
+            await answer('Уже в медиатеке');
+            return finish(mediaAnchor(existing.media_kind || item.kind, existing.source_cmid));
+        }
         const controller = new AbortController();
         const { signal } = controller;
-        if (!item.cmid) active.set(p.id, { peer, cmid: o.conversation_message_id, controller });
+        const originalKind = item.kind === 'audio_file' ? 'files' : item.kind;
+        const processing = p.voice === true && Boolean(item.url);
+        let fallback = p.voice === true && !processing && item.kind !== 'audio_message';
+        if (processing) active.set(p.id, { peer, cmid: o.conversation_message_id, controller });
         let errorText = 'Не удалось сохранить запись в медиатеке. Пришлите её заново.';
-        let dir, added = 0, savedCmid = item.cmid;
+        let dir, added = 0;
         const save = (key, cmid, anchorCmid = null) => {
             qr(`INSERT INTO voice_greetings(source_key, source_peer, source_cmid, media_kind, person_key, anchor_cmid) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(source_key) DO UPDATE SET source_cmid=excluded.source_cmid, media_kind=excluded.media_kind, anchor_cmid=excluded.anchor_cmid
@@ -372,9 +449,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             save(key, cmid, anchorCmid);
             return cmid;
         };
-        try {
-            await answer(item.cmid ? 'Сохраняю запись' : 'Готовлю голосовое');
-            if (!item.cmid) {
+        const convert = async () => {
                 errorText = 'Не удалось начать обработку вложения.';
                 const keyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary', action: {
                     type: 'callback', label: '❌', payload: JSON.stringify({ c: 'voice:cancel', id: p.id }),
@@ -384,7 +459,10 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 dir = await mkdtemp(join(tmpdir(), 'lr-voice-'));
                 const input = join(dir, 'input');
                 const archive = join(dir, 'archive.tgz');
+                trace('download-start');
                 await download(item.url, fetchMedia, item.archive ? archive : input, signal);
+                trace('download-complete');
+                item.kind = 'audio_file';
                 if (item.archive) {
                     errorText = 'Не удалось распаковать архив. Нужен .tgz или .tar.gz с аудиофайлами.';
                     const tar = join(dir, 'archive.tar');
@@ -395,7 +473,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     if (!hasFiles) throw new Error('Empty archive');
                     let index = 0;
                     let summary = `${item.name.replace(/\s+/g, ' ').trim().slice(0, 255) || 'Архив'}:`;
-                    let first, truncated = false;
+                    let first, truncated = false, alreadySaved = false;
                     for await (const track of filesFromTar(tar, signal)) {
                         let line = '\n• ' + track.name.replace(/[\x00-\x1f\x7f]+/g, ' ');
                         if (track.audio) {
@@ -411,7 +489,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                                     console.error('VK voice library: archive track', i + 1, err.stage || 'prepare', err.stage ? err.message : err.code || err.name);
                                     line += ' (не удалось добавить)';
                                 }
-                            }
+                            } else alreadySaved = true;
                         }
                         if (!truncated && summary.length + line.length <= 3500) summary += line;
                         else truncated = true;
@@ -427,18 +505,51 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                             return;
                         } catch { console.error('VK voice library: archive anchor reply failed:', first.cmid); }
                     }
-                    return await finish(summary);
+                    if (first || alreadySaved) return await finish(summary);
+                    throw new Error('No archive tracks converted');
                 }
-                errorText = 'Не удалось подготовить или отправить голосовое. Пришлите запись заново.';
-                savedCmid = await saveAudio(item.key, input, item.name);
-            } else {
+                if (item.probe) {
+                    errorText = 'Не удалось определить формат вложения. Пришлите видео или аудио в архиве .tgz.';
+                    let format;
+                    try { format = await probeMpeg(input, signal); }
+                    catch (err) {
+                        console.error('VK voice library: MPEG probe failed', JSON.stringify({ peer, cmid: item.cmid,
+                            code: err.code ?? null, killed: Boolean(err.killed), aborted: signal.aborted }));
+                        throw err;
+                    }
+                    console.log('VK voice library: MPEG probed', JSON.stringify({ peer, cmid: item.cmid,
+                        format: /^[\w,]+$/.test(format) ? format : null, action: 'try-convert' }));
+                    item.name = item.name.replace(/\.mpe?g\s*$/i, '');
+                    signal.throwIfAborted();
+                }
+                errorText = 'Не удалось подготовить или отправить голосовое.';
+                const savedCmid = await saveAudio(item.key, input, item.name);
+                signal.throwIfAborted();
+                return await finish(mediaAnchor(item.kind, savedCmid));
+        };
+        try {
+            trace('accepted', { kind: item.kind, voice: p.voice === true, probe: Boolean(item.probe), archive: item.archive });
+            await answer(processing ? 'Обрабатываю вложение' : 'Сохраняю запись');
+            if (processing) {
+                try {
+                    return await convert();
+                } catch (err) {
+                    signal.throwIfAborted();
+                    if (added) throw err;
+                    fallback = true;
+                    if (err instanceof DownloadError) console.error('VK voice library: download', err.reason, JSON.stringify(err.details));
+                    else console.error('VK voice library: keeping original after voice failure:', err.stage || 'prepare', err.code || err.name);
+                }
+            }
+                item.kind = originalKind;
                 save(item.key, item.cmid);
+                trace('saved-original', { kind: item.kind, sourceCmid: item.cmid });
                 let anchorId;
                 try {
                     const id = o.conversation_message_id;
                     if (!Number.isSafeInteger(id) || id <= 0 || id === item.cmid || !await vkApi('messages.edit', {
                         peer_id: peer, conversation_message_id: id, keep_forward_messages: 1,
-                        message: mediaAnchor(item.kind, item.cmid), keyboard: deleteKeyboard,
+                        message: (fallback ? 'Не удалось подготовить звукозапись. Сохранён оригинал.\n' : '') + mediaAnchor(item.kind, item.cmid), keyboard: deleteKeyboard,
                     })) throw new Error('Anchor edit not confirmed');
                     anchorId = id;
                 } catch {
@@ -448,8 +559,6 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 }
                 if (anchorId) qr('UPDATE voice_greetings SET anchor_cmid=? WHERE source_peer=? AND source_key=?', anchorId, peer, item.key);
                 return;
-            }
-            signal.throwIfAborted();
         } catch (err) {
             active.delete(p.id);
             if (signal.aborted) return await finish(`Обработка отменена. Добавлено записей: ${added}.`);
@@ -463,7 +572,6 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             active.delete(p.id);
             if (dir) await rm(dir, { recursive: true, force: true });
         }
-        await finish(mediaAnchor(item.kind, savedCmid));
     }
 
     async function cancel(o, p, peer) {
@@ -477,8 +585,10 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     const greetingRows = (peer, cmid = null) => qa(`SELECT source_key, source_cmid, media_kind, person_key, anchor_cmid FROM voice_greetings
         WHERE source_peer=? AND source_cmid>0 AND (? IS NULL OR source_cmid=?) ORDER BY source_cmid, source_key`, peer, cmid, cmid);
 
-    async function availableGreetings(peer, cmid = null) {
-        const rows = greetingRows(peer, cmid);
+    const apiErrorCode = (err, method) => err?.message?.startsWith(method + ' ')
+        ? err.message.slice(method.length + 1).match(/^(?:HTTP )?\d+(?=[: ]|$)/)?.[0] : undefined;
+
+    async function greetingAvailability(peer, rows) {
         const ids = [...new Set(rows.map(row => row.source_cmid))];
         const status = new Map();
         for (let i = 0; i < ids.length; i += 50) {
@@ -488,11 +598,12 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 const result = await vkApi('messages.getByConversationMessageId', {
                     peer_id: peer, conversation_message_ids: batch.join(','),
                 });
-                if (!Array.isArray(result?.items) || result.items.some(msg => !batch.includes(msg?.conversation_message_id)))
+                if (!Array.isArray(result?.items) || result.items.some(msg => !batch.includes(msg?.conversation_message_id)
+                    || (msg.peer_id != null && msg.peer_id !== peer)))
                     throw new Error('Unexpected message lookup response');
-                available = new Set(result.items.filter(msg => !msg.deleted).map(msg => msg.conversation_message_id));
+                available = new Map(result.items.filter(msg => !msg.deleted).map(msg => [msg.conversation_message_id, msg]));
             } catch (err) {
-                console.error('VK voice library: lookup:', err.message);
+                console.error('VK voice library: lookup:', peer, apiErrorCode(err, 'messages.getByConversationMessageId') ?? 'unconfirmed');
                 continue;
             }
             const missing = batch.filter(cmid => !available.has(cmid));
@@ -500,18 +611,122 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 qr(`DELETE FROM voice_greetings WHERE source_peer=?
                     AND source_cmid IN (${missing.map(() => '?').join(',')})`, peer, ...missing);
             }
-            for (const cmid of batch) status.set(cmid, available.has(cmid));
+            for (const cmid of batch) status.set(cmid, available.get(cmid) ?? false);
         }
-        return rows.filter(row => status.get(row.source_cmid) !== false)
-            .map(row => ({ ...row, available: status.get(row.source_cmid) === true }));
+        return status;
     }
 
-    async function list(peer, user) {
+    async function availableGreetings(peer, cmid = null) {
+        const rows = greetingRows(peer, cmid);
+        const status = await greetingAvailability(peer, rows);
+        return rows.filter(row => status.get(row.source_cmid) !== false)
+            .map(row => ({ ...row, original: status.get(row.source_cmid) }));
+    }
+
+    function giftParams(peer, original) {
+        const attachment = giftAttachments(original);
+        if (!attachment) return null;
+        const params = { peer_id: peer, random_id: randomInt(1, 2 ** 31), attachment };
+        if (typeof original.text === 'string' && original.text) {
+            params.message = original.text;
+            if (original.format_data) params.format_data = original.format_data;
+        }
+        return params;
+    }
+
+    async function sendGift(peer, personKey) {
+        if (!Number.isSafeInteger(peer) || peer <= 0 || peer === 2000000000 || typeof personKey !== 'string') return;
+        const job = (giftQueue.get(personKey) || Promise.resolve()).then(async () => {
+            const rows = qa(`SELECT source_key, source_peer, source_cmid, sent_count FROM voice_greetings
+                WHERE person_key=? AND source_cmid>0 AND source_peer>0 AND source_peer<2000000000
+                AND (? > 2000000000 OR source_peer=?) ORDER BY sent_count, source_key`, personKey, peer, peer);
+
+            async function deliver(row, original) {
+                const { source_key: key, source_peer: source, source_cmid: cmid } = row;
+                if (!original || stored(key, source)?.source_cmid !== cmid) return false;
+                const params = giftParams(peer, original);
+                if (!params) {
+                    console.error('VK voice library: gift attachments unavailable:', source, cmid);
+                    return false;
+                }
+                try {
+                    const sent = await queueSend(params);
+                    if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
+                } catch (err) {
+                    console.error('VK voice library: gift send:', source, cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
+                    return true; // An unconfirmed send may still have reached VK.
+                }
+                qr(`UPDATE voice_greetings SET sent_count=sent_count+1
+                    WHERE source_key=? AND source_peer=? AND source_cmid=?`, key, source, cmid);
+                return true;
+            }
+
+            const fresh = personKey ? rows.filter(row => row.sent_count === 0) : [];
+            if (fresh.length) {
+                const availability = new Map();
+                for (const [source, batch] of Map.groupBy(fresh, row => row.source_peer))
+                    availability.set(source, await greetingAvailability(source, batch));
+                let attempted = false;
+                for (const row of fresh) {
+                    if (await deliver(row, availability.get(row.source_peer).get(row.source_cmid))) attempted = true;
+                }
+                if (attempted) return;
+            }
+            for (const row of rows) {
+                if (personKey && row.sent_count === 0) continue;
+                const status = await greetingAvailability(row.source_peer, [row]);
+                if (await deliver(row, status.get(row.source_cmid))) return;
+            }
+        }).catch(() => console.error('VK voice library: gift processing failed:', peer));
+        giftQueue.set(personKey, job);
+        await job;
+        if (giftQueue.get(personKey) === job) giftQueue.delete(personKey);
+    }
+
+    async function list(peer, user, msgId, convMsgId, splitText) {
         if (!isPrivateUser(peer, user)) return;
         const remaining = await availableGreetings(peer);
-        return remaining.length ? 'Поздравления в медиатеке:\n' + remaining.map((row, i) => {
-            return `${i + 1}. ${greetingAnchor(row)}${row.person_key ? ' · ' + row.person_key : ''}${row.available ? '' : ' (не удалось проверить)'}`;
-        }).join('\n') : 'Медиатека пуста.';
+        if (!remaining.length) return messagesSend(peer, 'Медиатека пуста.', msgId, convMsgId);
+        const text = 'Поздравления в медиатеке:\n' + remaining.map((row, i) => {
+            return `${i + 1}. ${greetingAnchor(row)}${row.person_key ? ' · ' + row.person_key : ''}${row.original ? '' : ' (не удалось проверить)'}`;
+        }).join('\n');
+        const id = randomBytes(12).toString('hex');
+        const keyboard = JSON.stringify({ inline: true, buttons: [
+            [['👎', true], ['❌', false]].map(([label, clear]) => ({ color: 'secondary', action: {
+                type: 'callback', label, payload: JSON.stringify({ c: 'voice:list', id, clear }),
+            } })),
+        ] });
+        const parts = splitText(text);
+        const ids = [];
+        for (const [i, part] of parts.entries()) {
+            const last = i === parts.length - 1;
+            const sent = await messagesSend(peer, part, msgId, convMsgId, last ? keyboard : undefined, undefined, true);
+            const item = Array.isArray(sent) && sent.find(row => row.peer_id === peer && !row.error);
+            const cmid = item?.conversation_message_id;
+            if (!Number.isSafeInteger(cmid) || cmid <= 0) continue;
+            ids.push(cmid);
+            if (last) {
+                if (lists.size >= 1000) lists.delete(lists.keys().next().value);
+                lists.set(id, { peer, cmid, ids });
+            }
+        }
+    }
+
+    async function listAction(o, peer, p) {
+        if (!isPrivateUser(peer, o.user_id) || typeof p.clear !== 'boolean') return;
+        const answer = text => answerEvent(o.event_id || o.id, o.user_id, peer, text);
+        const panel = lists.get(p.id);
+        if (!panel || panel.peer !== peer || panel.cmid !== o.conversation_message_id)
+            return answer('Список устарел. Вызовите /ls заново.');
+        lists.delete(p.id);
+        await answer(p.clear ? 'Очищаю медиатеку' : 'Закрываю список');
+        const result = p.clear ? await remove(peer, o.user_id, '*') : undefined;
+        let failed = false;
+        for (const id of panel.ids) {
+            try { await deleteMessage(peer, id); }
+            catch { failed = true; }
+        }
+        if (result || failed) await messagesSend(peer, [result, failed ? 'Не удалось удалить весь список.' : ''].filter(Boolean).join(' '));
     }
 
     async function show(peer, user, anchor) {
@@ -522,14 +737,15 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             return 'Укажи якорь из списка, например /ls #Аудиофайл4248.';
         const row = (await availableGreetings(peer, cmid)).find(row => greetingAnchor(row).toLowerCase() === tag);
         if (!row) return 'Запись не найдена в медиатеке этой лички.';
-        if (!row.available) return 'Не удалось проверить исходное сообщение в ВК.';
+        if (!row.original) return 'Не удалось проверить исходное сообщение в ВК.';
+        const params = giftParams(peer, row.original);
+        if (!params) return 'Не удалось получить все вложения подарка.';
         try {
-            const sent = await queueSend({ peer_id: peer, random_id: randomInt(1, 2 ** 31),
-                forward: { peer_id: peer, conversation_message_ids: [cmid] } });
-            if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Forward not confirmed');
+            const sent = await queueSend(params);
+            if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
         } catch (err) {
-            console.error('VK voice library: show:', cmid, err.message);
-            return 'Не удалось переслать исходное сообщение.';
+            console.error('VK voice library: show:', cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
+            return 'Не удалось показать подарок.';
         }
     }
 
@@ -590,18 +806,19 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         return answer('Удалено');
     }
 
+    async function deleteMessage(peer, id) {
+        const result = await vkApi('messages.delete', { peer_id: peer, conversation_message_ids: id, delete_for_all: 1 });
+        const item = Array.isArray(result) && result.find(row => row.peer_id === peer && row.conversation_message_id === id);
+        if (item?.error || (item?.response !== 1 && item?.response !== true)) throw new Error('VK did not confirm deletion');
+    }
+
     async function deleteGreeting(peer, cmid, rows) {
-        const deleteMessage = async id => {
-            const result = await vkApi('messages.delete', { peer_id: peer, conversation_message_ids: id, delete_for_all: 1 });
-            const item = Array.isArray(result) && result.find(row => row.peer_id === peer && row.conversation_message_id === id);
-            if (item?.error || (item?.response !== 1 && item?.response !== true)) throw new Error('VK did not confirm deletion');
-        };
         qr('DELETE FROM voice_greetings WHERE source_peer=? AND source_cmid=?', peer, cmid);
         // Only converted audio is stored by the CMID of an outgoing bot message.
         let deleted = null;
         if (rows.some(row => greetingAnchor(row) === mediaAnchor('audio_file', cmid))) {
             try {
-                await deleteMessage(cmid);
+                await deleteMessage(peer, cmid);
                 deleted = true;
             } catch (err) {
                 console.error('VK voice library: delete:', cmid, err.message);
@@ -611,7 +828,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         let anchorFailed = 0;
         for (const id of new Set(rows.map(row => row.anchor_cmid))) {
             if (!Number.isSafeInteger(id) || id <= 0 || id === cmid) continue;
-            try { await deleteMessage(id); }
+            try { await deleteMessage(peer, id); }
             catch (err) {
                 anchorFailed++;
                 console.error('VK voice library: delete anchor:', id, err.message);
@@ -620,7 +837,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         return { deleted, anchorFailed };
     }
 
-    return { offer, confirm, cancel, list, show, remove, deleteAudio };
+    return { offer, confirm, cancel, list, listAction, show, remove, deleteAudio, sendGift };
 }
 
 module.exports = { createVoiceLibrary, encodeOgg, publicLookup };

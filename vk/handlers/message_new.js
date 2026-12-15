@@ -2,8 +2,8 @@
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
-const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, exportReplyRadius, helpText } = require('../../tgcloud/lib/text.cjs');
-const { COMMAND_MAX_RADIUS, focusDepth, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
+const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, eventDate, exportReplyRadius, helpText } = require('../../tgcloud/lib/text.cjs');
+const { COMMAND_MAX_RADIUS, focusDepth, isExactEvent, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
 
 // «Начать» (payload {"command":"start"}) работает как «/»
 const isStart = (text, payload) => {
@@ -50,9 +50,15 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
     }
     if (voiceLibrary && msg.attachments?.length && peerId === msg.from_id) {
         const reply = msg.reply_message;
-        const person = groupId > 0 && reply?.from_id === -groupId
-            && /\n#\d{4}г\s/.test(reply.text || '') && !/^[1-9] /.test(reply.text || '') && resolveReply(peerId, reply);
-        const personKey = person && personRows(peerId).some(row => pkey(row) === pkey(person)) ? pkey(person) : '';
+        const event = groupId > 0 && reply?.from_id === -groupId
+            && /\n#\d{4}г\s/.test(reply.text || '') && !/^[1-9] /.test(reply.text || '') && resolveReply(peerId, reply, true);
+        const wedding = event && event.fx;
+        const personKey = event && (wedding ? !event.partialWedding && isExactEvent(event)
+            : personRows(peerId).some(row => pkey(row) === pkey(event))) ? pkey(event) : '';
+        if (wedding && !personKey) {
+            await messagesSend(peerId, 'Для подарка к свадьбе нужны оба имени и точная дата свадьбы.', msg.id, msg.conversation_message_id);
+            return;
+        }
         if (await voiceLibrary.offer(msg, peerId, ownerId, personKey)) return;
     }
     if (!msg.text && !msg.payload) return;
@@ -69,21 +75,34 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (date) markSeen(date);
         if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
             const { anniversaries, summary } = todayMessages(peerId);
-            for (const message of [...anniversaries, summary]) {
-                for (const part of splitText(message)) await messagesSend(peerId, part);
+            const gifts = source !== 'catch_up' && (peerId > 2000000000 || (peerId > 0 && fromId === peerId));
+            const sendText = async text => {
+                let confirmed = true;
+                for (const part of splitText(text)) {
+                    const id = await messagesSend(peerId, part);
+                    confirmed &&= Number.isSafeInteger(id) && id > 0;
+                }
+                return confirmed;
+            };
+            let anniversarySent = false;
+            for (const { text, giftKey } of anniversaries) {
+                if (await sendText(text)) {
+                    anniversarySent = true;
+                    if (gifts && giftKey) await voiceLibrary?.sendGift(peerId, giftKey);
+                }
             }
+            const confirmed = await sendText(summary);
+            if (gifts && anniversarySent && confirmed) await voiceLibrary?.sendGift(peerId, '');
             return;
         }
         const ls = /^\/ls(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
         const rm = /^\/rm(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
         if (ls || rm) {
             if (source === 'catch_up') return;
+            if (ls && !ls[1]) return voiceLibrary?.list(peerId, fromId, msgId, convMsgId, splitText);
             const result = rm ? await voiceLibrary?.remove(peerId, fromId, rm[1])
-                : ls[1] ? await voiceLibrary?.show(peerId, fromId, ls[1]) : await voiceLibrary?.list(peerId, fromId);
-            if (result !== undefined) for (const part of splitText(result)) {
-                if (ls && !ls[1]) await messagesSend(peerId, part, msgId, convMsgId);
-                else await messagesSend(peerId, part);
-            }
+                : await voiceLibrary?.show(peerId, fromId, ls[1]);
+            if (result !== undefined) for (const part of splitText(result)) await messagesSend(peerId, part);
             return;
         }
         const hidden = /^\/hide([01])(?:@[a-z0-9_]+)?$/i.exec(text.trim());
@@ -386,6 +405,18 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             let hits, hit, line;
             try {
                 if (!msg.reply_message && !/[\r\n\u2028\u2029]/.test(text)) {
+                    const condition = parsed.conditions[0];
+                    const exactWedding = condition && !condition.sub && !condition.mark && condition.comment === null
+                        && /^\/([^+]+\+[^+]+) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(q);
+                    if (exactWedding) {
+                        const [, name, date] = exactWedding;
+                        const matches = weddingRows(peerId).filter(r => r.n === name && (date.includes('_')
+                            ? eventDate(r.d, r.mabt) === date : r.d === date));
+                        if (matches.length === 1) {
+                            await sendJubileeMsg(peerId, matches[0], '', msgId, convMsgId, fromId);
+                            return;
+                        }
+                    }
                     ({ hits, hit, line } = await computeExport(peerId, 'flat_search', {}, { query: parsed, exact: true }));
                     if (hit && await sendExactSearchResult(peerId, hit, line, msgId, convMsgId, fromId)) return;
                     if (hit && !hits?.length) hits = await computeExport(peerId, 'flat_search', {}, parsed);

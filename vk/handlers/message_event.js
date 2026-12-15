@@ -22,6 +22,7 @@ module.exports = async (o, { deps, peerId, source, ownerId }) => {
     if (action === 'voice:add') return deps.voiceLibrary?.confirm(o, p, peerId, ownerId);
     if (action === 'voice:cancel') return deps.voiceLibrary?.cancel(o, p, peerId, ownerId);
     if (action === 'voice:delete') return deps.voiceLibrary?.deleteAudio(o, peerId, p.reply === true);
+    if (action === 'voice:list') return deps.voiceLibrary?.listAction(o, peerId, p);
     if (action === 'work:cancel') return deps.cancelWorkerIndicator(o, p.id);
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;

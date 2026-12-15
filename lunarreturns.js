@@ -166,7 +166,7 @@ function personRows(peerId) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в базе нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
-function weddingRows(peerId) {
+function weddingRows(peerId, withCompleteness = false) {
     const out = [], seen = new Set();
     for (const r of qa(`SELECT f.xref AS fx, f.marr_d AS d, f.marr_abt AS mabt, f.marr_plac AS plac, f.div_d AS dd, f.div_abt AS dabt, f.div_plac AS plac2, f.note AS note,
         (SELECT name FROM indi WHERE chat=f.chat AND xref=f.husb) AS hn,
@@ -174,12 +174,13 @@ function weddingRows(peerId) {
         FROM fam f WHERE f.chat=? AND f.marr_d IS NOT NULL ORDER BY f.rowid`, peerId)) {
         if (!r.hn && !r.wn) continue;
         const o = { n: (r.hn || "Муж") + "+" + (r.wn || "Жена"), d: r.d };
+        if (withCompleteness && (!r.hn || !r.wn)) o.partialWedding = true;
         if (r.mabt) o.mabt = r.mabt;
         if (seen.has(pkey(o))) continue;
         seen.add(pkey(o));
         if (r.plac) o.plac = r.plac;
         if (r.note) o.note = r.note;
-        if (r.dd) { o.dd = r.dd; if (r.plac2) o.plac2 = r.plac2; }
+        if (r.dd) { o.dd = r.dd; if (r.dabt) o.dabt = r.dabt; if (r.plac2) o.plac2 = r.plac2; }
         o.fx = r.fx;
         out.push(o);
     }
@@ -2360,12 +2361,12 @@ async function sendChatFlatArtifacts(peerId, pack, target, keyboard, log = "flat
 
 // ответ на «/» или «Начать»: справка + клавиатура по чату/роли;
 // replyMsg — msg.reply_message (ответ триггером на триггер = связь)
-function resolveReply(peerId, reply) {
+function resolveReply(peerId, reply, withWeddingCompleteness = false) {
     if (!reply || !Number.isInteger(reply.from_id) || reply.from_id === 0
         || (reply.peer_id != null && reply.peer_id !== peerId)) return null;
     const bot = reply.from_id < 0;
     if (bot && reply.from_id !== -groupId) return null;
-    return resolveReplyRecord([...personRows(peerId), ...weddingRows(peerId)], reply.text, bot);
+    return resolveReplyRecord([...personRows(peerId), ...weddingRows(peerId, withWeddingCompleteness)], reply.text, bot);
 }
 
 
@@ -2562,15 +2563,17 @@ function todayMessages(peerId) {
     const now = mskNow();
     const { y, mo, d } = mskNowParts(now);
     const settings = getSettings(peerId);
-    const parts = [];
+    const anniversaries = [];
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
-        for (const r of [...personRows(peerId), ...weddingRows(peerId)]) {
-            if (isExactEvent(r) && newStyleDate(r.d).slice(5, 10) === mmdd) parts.push(jubileeText(r, ""));
+        for (const r of [...personRows(peerId), ...weddingRows(peerId, true)]) {
+            if (isExactEvent(r) && newStyleDate(r.d).slice(5, 10) === mmdd) {
+                anniversaries.push({ text: jubileeText(r, ""), giftKey: r.partialWedding ? null : pkey(r) });
+            }
         }
     }
     const digest = religiousDigest(settings, [y, mo, d]);
-    return { anniversaries: parts, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
+    return { anniversaries, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
 }
 
 async function dailyCheck() {
@@ -2600,38 +2603,54 @@ async function dailyCheck() {
                 rec: { n: r.hn + "+" + r.wn, d: r.marr_d, ...(r.div_d ? { dd: r.div_d, dabt: r.div_abt || 0 } : {}) },
             })),
     ];
-    for (const j of jobs) {
-        if (!getSettings(j.chat).bell) continue;
+    const anniversaryPeers = new Set();
+    for (const j of jobs) await byPeer(j.chat, async () => {
+        if (!getSettings(j.chat).bell) return;
         const s = q1("SELECT last_year FROM sent WHERE chat=? AND key=?", j.chat, j.key);
-        if (s && s.last_year >= n.y) continue;
+        if (s && s.last_year >= n.y) {
+            anniversaryPeers.add(j.chat);
+            return;
+        }
         qr("INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)", j.chat, j.key, n.y); // до отправки — не задвоить
+        let sent;
         try {
-            await messagesSend(j.chat, jubileeText(j.rec, ""));
+            sent = await messagesSend(j.chat, jubileeText(j.rec, ""));
             console.log("annual:", j.rec.n, j.rec.d, "peer", j.chat);
         } catch (e) {
             qr("INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)", j.chat, j.key, s ? s.last_year : 0); // откат
             console.error("annual send failed:", e.message);
+            return;
         }
-    }
+        if (Number.isSafeInteger(sent) && sent > 0) {
+            anniversaryPeers.add(j.chat);
+            await voiceLibrary.sendGift(j.chat, j.key);
+        }
+    });
     const summary = nowText(now);
     const peers = [...new Set([
         ...qa("SELECT chat AS c FROM settings").map(r => r.c),
         ...qa("SELECT DISTINCT chat AS c FROM indi").map(r => r.c),
+        ...anniversaryPeers,
     ])];
-    for (const peer of peers) {
+    for (const peer of peers) await byPeer(peer, async () => {
         const settings = getSettings(peer);
-        if (!settings.bell && !REL_ORDER.some(k => settings[k])) continue;
+        if (!settings.bell && !REL_ORDER.some(k => settings[k])) return;
         // Прежний ключ дайджеста сохраняет дедуп при обновлении в течение дня.
-        if ((q1("SELECT v FROM meta WHERE k=?", "digest:" + peer) || {}).v === today) continue;
+        if ((q1("SELECT v FROM meta WHERE k=?", "digest:" + peer) || {}).v === today) return;
         const digest = religiousDigest(settings, [n.y, n.mo, n.d]);
+        let sent;
         try {
-            await messagesSend(peer, digest ? summary + "\n\n" + digest : summary);
+            sent = await messagesSend(peer, digest ? summary + "\n\n" + digest : summary);
             qr("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", "digest:" + peer, today);
             console.log("digest:", peer);
         } catch (e) {
             console.error("digest send failed:", e.message);
+            return;
         }
-    }
+        if (settings.bell && anniversaryPeers.has(peer) && Number.isSafeInteger(sent) && sent > 0) {
+            await voiceLibrary.sendGift(peer, '');
+        }
+    });
     qr("INSERT OR REPLACE INTO meta(k,v) VALUES('checkedDate',?)", today);
 }
 

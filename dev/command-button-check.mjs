@@ -93,7 +93,7 @@ function run(platform, name, commands, date) {
     } else {
         const db = new DatabaseSync(base + '.db');
         tree = Object.fromEntries(['indi', 'fam', 'chil', 'links'].map(t => [t, db.prepare('SELECT * FROM ' + t).all()]));
-        if (date) sent = db.prepare('SELECT key FROM sent ORDER BY key').all().map(r => r.key);
+        sent = db.prepare('SELECT key FROM sent ORDER BY key').all().map(r => r.key);
         db.close();
     }
     return { log, files, output: messages(log), tree, sent };

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { createStore } from '../vk/lib/sqlite.js';
 import { createVoiceLibrary, encodeOgg, publicLookup } from '../vk/lib/vk_notify.js';
 import { createUpdateRouter } from '../vk/updates.js';
@@ -33,7 +33,9 @@ function setup(t, opts = {}) {
     };
     const messagesSend = async (...params) => {
         sent.push(params);
-        if (params[6]) return [{ peer_id: params[0], conversation_message_id: 60 }];
+        calls.push(...(opts.trace ? [['text', params]] : []));
+        if (params[6]) return [{ peer_id: params[0], conversation_message_id: opts.cmid?.() ?? 60 }];
+        return 40;
     };
     const voiceLibrary = createVoiceLibrary({ qa: store.qa, q1, qr, vkApi, messagesSend,
         answerEvent: async () => {},
@@ -61,16 +63,16 @@ function setup(t, opts = {}) {
         },
         queueSend: async params => {
             calls.push(['messages.send', params]);
-            if (params.forward) return 40;
+            if (params.peer_id) return opts.giftSend ? opts.giftSend(params) : 40;
             return opts.send ?? [{ peer_id: params.peer_ids, message_id: 40,
                 conversation_message_id: 49 + calls.filter(c => c[0] === 'messages.send').length }];
         },
     });
     let tail = Promise.resolve();
     const router = createUpdateRouter({ ownerId: owner, groupId: 99, voiceLibrary, unpay: value => value && JSON.parse(value),
-        resolveReply: (_peer, reply) => reply ? opts.person : null, personRows: () => opts.person ? [opts.person] : [],
+        resolveReply: (_peer, reply) => reply ? opts.wedding ?? opts.person : null, personRows: () => opts.person ? [opts.person] : [],
         pkey: row => `${row.n} ${row.d}`, todayMessages: () => ({ anniversaries: opts.anniversaries ?? [], summary: 'Сейчас' }),
-        splitText: text => [text], messagesSend,
+        splitText: opts.splitText ?? (text => [text]), messagesSend,
     }, (_, fn, _trace, urgent) => {
         if (urgent) return fn();
         const next = tail.then(fn);
@@ -81,12 +83,17 @@ function setup(t, opts = {}) {
         peer_id, user_id, conversation_message_id, event_id: 'evt', payload });
     return { sent, calls, rows: () => store.qa('SELECT source_key, source_peer, source_cmid FROM voice_greetings ORDER BY rowid'),
         metadata: () => store.qa('SELECT person_key, media_kind, sent_count FROM voice_greetings ORDER BY rowid').map(row => ({ ...row })),
-        seed: (key, peer, cmid, anchor = null) => qr('INSERT INTO voice_greetings(source_key, source_peer, source_cmid, anchor_cmid) VALUES(?,?,?,?)', key, peer, cmid, anchor),
+        seed: (key, peer, cmid, anchor = null, personKey = '', count = 0) => qr(`INSERT INTO voice_greetings
+            (source_key, source_peer, source_cmid, anchor_cmid, person_key, sent_count) VALUES(?,?,?,?,?,?)`, key, peer, cmid, anchor, personKey, count),
+        sendGift: voiceLibrary.sendGift,
+        unseed: key => qr('DELETE FROM voice_greetings WHERE source_key=?', key),
         catchUp: () => router.catchUp({ text: '/today' }, owner),
         offer: (attachments, peer = owner, from = owner, extra = {}) => router.direct('message_new', {
             peer_id: peer, from_id: from, id: 1, conversation_message_id: 2, attachments, ...extra }),
-        tap: (prompt, index = 0, user = owner, peer = owner) => router.longPoll({ type: 'message_event',
-            object: event(JSON.parse(prompt[4]).buttons[0][index].action.payload, user, 4, peer) }),
+        tap: (prompt, mode = 'Да', user = owner, peer = owner) => router.longPoll({ type: 'message_event',
+            object: event(JSON.parse(prompt[4]).buttons[0].find(b => b.action.label === mode).action.payload, user, 4, peer) }),
+        voice: prompt => router.longPoll({ type: 'message_event',
+            object: event(JSON.parse(prompt[4]).buttons[0].find(b => b.action.label === 'Как звукозапись').action.payload) }),
         tapAudioDelete: (button, cmid, user = owner, peer = owner) => router.longPoll({ type: 'message_event',
             object: event(button.action.payload, user, cmid, peer) }),
         cancel: (user = owner, cmid = 4) => {
@@ -99,17 +106,169 @@ function setup(t, opts = {}) {
     };
 }
 
-test('today no longer touches saved circles even on an anniversary', async t => {
-    const s = setup(t, { anniversaries: ['Юбилей'] });
-    s.seed('video_message:42:7', owner, 7);
-    s.seed('video_message:42:8', owner, 8);
-    s.seed('audio_message:42:9', owner, 9);
-    s.seed('video_message:43:10', 43, 10);
-    await s.offer([], owner, owner, { text: '/today@LunarReturnsBot' });
-    assert.deepEqual(s.sent, [[owner, 'Юбилей'], [owner, 'Сейчас']]);
+const present = ({ peer_id, conversation_message_ids }) => ({ items: conversation_message_ids.split(',')
+    .map(id => ({ peer_id, conversation_message_id: Number(id), text: 'Private caption', reply_message: { text: 'Private quote' },
+        attachments: [{ type: 'photo', photo: { owner_id: peer_id, id: Number(id) } }] })) });
+const forwarded = ({ peer_id, forward, attachment }) => forward ? [peer_id, forward.peer_id, ...forward.conversation_message_ids]
+    : [peer_id, attachment];
+
+test('today delivers exact-key gifts after each anniversary and one common gift after the summary', async t => {
+    const person = 'Анна 1900-01-01', wedding = 'Иван+Анна 2000-01-07';
+    const s = setup(t, { lookup: present, trace: true, anniversaries: [
+        { text: 'Анна 1900_01_13', giftKey: person }, { text: wedding, giftKey: wedding },
+    ] });
+    s.seed('a', owner, 7, null, person);
+    s.seed('b', 43, 7, 16, person);
+    s.seed('c', 43, 8, null, person, 2);
+    s.seed('d', 43, 9, null, wedding);
+    s.seed('e', 43, 10, null, 'Анна 1900-01-13');
+    s.seed('f', owner, 11, null, '', 1);
+    s.seed('g', 43, 11);
+    s.seed('h', 2000000001, 12);
+    const group = 2000000001;
+    const output = () => s.calls.flatMap(([method, args]) => method === 'text' ? [[args[0], args[1]]]
+        : method === 'messages.send' ? [forwarded(args)] : []);
+    await s.offer([], group, 44, { text: '/today@LunarReturnsBot' });
+    assert.deepEqual(output(), [[group, 'Анна 1900_01_13'], [group, 'photo42_7'], [group, 'photo43_7'],
+        [group, wedding], [group, 'photo43_9'], [group, 'Сейчас'], [group, 'photo43_11']]);
+    s.calls.length = 0;
+    await s.offer([], owner, owner, { text: '/today' });
+    assert.deepEqual(output(), [[owner, 'Анна 1900_01_13'], [owner, 'photo42_7'], [owner, wedding], [owner, 'Сейчас'], [owner, 'photo42_11']]);
+    s.calls.length = 0;
+    await s.offer([], 44, 44, { text: '/today' });
     await s.catchUp();
-    assert.deepEqual(s.calls, []);
-    assert.deepEqual(s.rows().map(row => row.source_cmid), [7, 8, 9, 10]);
+    assert.equal(s.calls.length, 6);
+    assert.ok(s.calls.every(([method]) => method === 'text'));
+    assert.deepEqual(s.metadata().map(row => row.sent_count), [2, 1, 2, 1, 0, 2, 1, 0]);
+});
+
+test('gift rotation serializes concurrent deliveries and skips unavailable originals', async t => {
+    let s;
+    s = setup(t, { lookup: params => {
+        if (params.peer_id === 40) return { items: [] };
+        if (params.peer_id === 41) throw new Error('lookup failed');
+        if (params.peer_id === 44) s.unseed('e');
+        return present(params);
+    } });
+    for (const [i, key] of [...'abcde'].entries()) s.seed(key, 40 + i, 7);
+    await Promise.all([s.sendGift(2000000051, ''), s.sendGift(2000000052, ''), s.sendGift(2000000053, '')]);
+    assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, args]) => forwarded(args)),
+        [[2000000051, 'photo42_7'], [2000000052, 'photo43_7'], [2000000053, 'photo42_7']]);
+    assert.deepEqual(s.rows().map(r => r.source_key), ['b', 'c', 'd']);
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 2, 1]);
+});
+
+test('VK REPL sends group gifts from all sources and private gifts only from their own library', async t => {
+    const dir = await mkdtemp(join('/tmp/kilo', 'lr-vk-gifts-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const db = join(dir, 'bot.db'), trace = join(dir, 'trace.jsonl');
+    const store = createStore(db);
+    const { qr } = store;
+    const wedding = 'Иван+Анна 2000-01-07', birth = 'Лев 1900-01-01';
+    for (const [key, peer, cmid, event] of [['a', 42, 1, wedding], ['b', 43, 2, wedding],
+        ['c', 43, 2, ''], ['d', 42, 1, birth], ['e', 44, 3, birth]]) {
+        qr('INSERT INTO voice_greetings(source_key,source_peer,source_cmid,person_key) VALUES(?,?,?,?)', key, peer, cmid, event);
+    }
+    store.close();
+    const input = [
+        '!chat 42', '!photo 1', '!chat 43', '!photo 2',
+        '!chat 44', '!photo 3', wedding, 'Лев 1900-01-01', 'Пётр+Мария 1900-01-01',
+        '/' + wedding, '/Пётр+Мария 1900_01_13', '/Анна+Иван 2000-01-07', '/Иван+Анна 2000-01-08', '/Лев',
+        '!chat 45', '/' + wedding, wedding,
+        '!chat 2000000001', wedding,
+        '!date 2026-01-07 9', '!daily', '!daily', '/today',
+        '!chat 44', '/today', '/bell0', '/today',
+        '!date 2026-01-08 9', '!daily', '/bell1', '!date 2026-01-13 9', '!daily', '!daily',
+    ].join('\n') + '\n';
+    const run = spawnSync(process.execPath, ['dev/vk-repl.mjs', '--user', '44'], {
+        cwd: new URL('../', import.meta.url), env: { ...process.env, LR_DB: db, LR_VK_TRACE: trace,
+            LR_VKOFF: String(22000 + process.pid % 17000) }, input, encoding: 'utf8', timeout: 45000,
+    });
+    assert.ifError(run.error);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.doesNotMatch(run.stdout + run.stderr, /ERROR:|TypeError|ReferenceError|gift processing failed/);
+    const entries = (await readFile(trace, 'utf8')).trim().split('\n').map(JSON.parse);
+    const sent = entries.filter(row => row.method === 'messages.send').map(row => row.params);
+    const kind = (params) => {
+        const f = params.forward && JSON.parse(params.forward);
+        return params.attachment ?? (f && !f.is_reply ? `${f.peer_id}:${f.conversation_message_ids.join(',')}` : params.message?.split('\n')[0]);
+    };
+    const inPeer = peer => sent.filter(p => Number(p.peer_id) === peer).map(kind);
+    const main = inPeer(44), other = inPeer(45), group = inPeer(2000000001);
+    assert.match(main[3], /^Иван\+Анна 2000-01-07/);
+    assert.match(main[4], /^Пётр\+Мария 1900_01_13/);
+    assert.deepEqual(main.slice(5, 7), ['Ничего не найдено', 'Ничего не найдено']);
+    assert.match(main[7], /^Лев 1900_01_13/);
+    assert.equal(other[0], 'Ничего не найдено');
+    const giftsAndSummary = rows => rows.filter(s => /^(?:photo\d+_\d+|Сейчас )/.test(s));
+    assert.deepEqual(giftsAndSummary(other), ['Сейчас 2026-01-07 09:00', 'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);
+    assert.deepEqual(giftsAndSummary(group), ['photo42_1', 'photo43_2', 'Сейчас 2026-01-07 09:00', 'photo43_2',
+        'photo42_1', 'Сейчас 2026-01-07 09:00', 'photo43_2', 'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);
+    assert.deepEqual(main.filter(s => s.startsWith('Сейчас ')), [...Array(3).fill('Сейчас 2026-01-07 09:00'), 'Сейчас 2026-01-13 09:00']);
+    assert.match(main.at(-4), /^Лев 1900_01_13/);
+    assert.equal(main.at(-3), 'photo44_3');
+    assert.match(main.at(-2), /^Пётр\+Мария 1900_01_13/);
+    assert.equal(main.at(-1), 'Сейчас 2026-01-13 09:00');
+    assert.deepEqual(main.filter(s => /^photo/.test(s)), ['photo44_3']);
+    const live = new DatabaseSync(db);
+    try {
+        assert.deepEqual(live.prepare('SELECT sent_count FROM voice_greetings ORDER BY source_key').all()
+            .map(r => r.sent_count), [2, 1, 2, 0, 1]);
+    } finally { live.close(); }
+});
+
+test('unconfirmed gifts do not increment counters or cause duplicate single-gift attempts', async t => {
+    const s = setup(t, { lookup: present, giftSend: params => params.attachment.startsWith('photo42_') ? 0 : 40 });
+    const key = 'Анна 2000-01-07';
+    s.seed('a', owner, 7);
+    s.seed('b', 43, 7);
+    s.seed('c', owner, 8, null, key);
+    s.seed('d', 43, 8, null, key);
+    await s.sendGift(2000000001, '');
+    await s.sendGift(2000000001, key);
+    assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, args]) => forwarded(args)),
+        [[2000000001, 'photo42_7'], [2000000001, 'photo42_8'], [2000000001, 'photo43_8']]);
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 0, 0, 1]);
+});
+
+test('common and personal gifts copy formatted text and attachments without the quote or forwards', async t => {
+    const key = 'Анна 2000-01-07';
+    const format_data = { version: 1, items: [{ type: 'url', offset: 2, length: 8, url: 'https://example.org/gift' }] };
+    const s = setup(t, { lookup: params => ({ items: present(params).items.map(msg => ({ ...msg,
+        text: 'С юбилеем!\nВсего доброго.', format_data, fwd_messages: [{ text: 'Not part of the greeting' }],
+        attachments: msg.conversation_message_id === 7 ? [
+            { type: 'audio_message', audio_message: { owner_id: -99, id: 3, access_key: 'voice-key' } },
+            { type: 'video_message', video_message: { owner_id: 43, id: 4 } },
+            { type: 'doc', doc: { owner_id: 43, id: 5 } },
+        ] : [...msg.attachments, { type: 'video', video: { id: 4 } }],
+    })) }) });
+    s.seed('valid', 43, 7, null, key);
+    s.seed('invalid', 43, 8, null, key);
+    s.seed('common', 43, 7);
+    await s.sendGift(43, key);
+    await s.sendGift(43, '');
+    const expected = { peer_id: 43, message: 'С юбилеем!\nВсего доброго.', format_data, attachment: 'audio_message-99_3_voice-key,video43_4,doc43_5' };
+    assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...args }]) => args),
+        [expected, expected]);
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [1, 0, 1]);
+});
+
+test('a reply to a complete wedding card saves a keyed gift; partial/approximate weddings do not', async t => {
+    const wedding = { n: 'Иван+Анна', d: '2000-01-07', fx: 'F1' };
+    const reply_message = { from_id: -99, text: 'Иван+Анна 2000-01-07\n#2026г Юбилей' };
+    const photo = { type: 'photo', photo: { id: 12, owner_id: 43 } };
+    const s = setup(t, { wedding });
+    await s.offer([photo], 43, 43, { reply_message });
+    assert.match(s.sent[0][1], /Добавить в медиатеку как персональное поздравление для «Иван\+Анна 2000-01-07»\?$/);
+    await s.tap(s.sent[0], 'Да', 43, 43);
+    assert.deepEqual(s.metadata(), [{ person_key: 'Иван+Анна 2000-01-07', media_kind: 'photo_file', sent_count: 0 }]);
+    for (const partial of [{ partialWedding: true }, { mabt: 3 }]) {
+        const bad = setup(t, { wedding: { ...wedding, ...partial } });
+        await bad.offer([photo], owner, owner, { reply_message });
+        assert.match(bad.sent[0][1], /нужны оба имени и точная дата/);
+        assert.equal(bad.sent[0][4], undefined);
+        assert.deepEqual(bad.rows(), []);
+    }
 });
 
 test('today without anniversaries does not look up circles; owner ls checks saved messages', async t => {
@@ -126,8 +285,8 @@ test('today without anniversaries does not look up circles; owner ls checks save
     await s.offer([], 2000000001, 43, { text: '/ls' });
     assert.deepEqual(s.calls, []);
     await s.offer([], owner, owner, { text: '/ls@LunarReturnsBot' });
-    assert.deepEqual(s.sent.slice(1), [[owner, 'Сейчас'], [owner,
-        'Поздравления в медиатеке:\n1. #Видеозапись7', 1, 2]]);
+    assert.deepEqual(s.sent[1], [owner, 'Сейчас']);
+    assert.deepEqual(s.sent[2].slice(0, 4), [owner, 'Поздравления в медиатеке:\n1. #Видеозапись7', 1, 2]);
     assert.deepEqual(s.calls, [['messages.getByConversationMessageId', { peer_id: owner, conversation_message_ids: '7,9,10' }]]);
     assert.deepEqual(s.rows().map(r => r.source_cmid), [7, 11]);
     await s.offer([], owner, owner, { text: '/ls' });
@@ -135,10 +294,10 @@ test('today without anniversaries does not look up circles; owner ls checks save
     assert.match(s.sent.at(-1)[1], /#Видеозапись7$/);
 });
 
-test('ls with an anchor forwards only the matching original in the current private chat', async t => {
+test('ls with an anchor shows only the matching gift without a quote in the current private chat', async t => {
     const log = t.mock.method(console, 'log', () => {});
     const response = { count: 1, items: [{ conversation_message_id: 4248, deleted: 0, is_hidden: false,
-        attachments: [{ type: 'audio_message', audio_message: { link_ogg: 'https://cdn.example/sample.ogg' } }] }] };
+        attachments: [{ type: 'audio_message', audio_message: { owner_id: -99, id: 4, link_ogg: 'https://cdn.example/sample.ogg' } }] }] };
     const s = setup(t, { lookup: ({ conversation_message_ids: id }) => id === '4248' ? response : { items: [] } });
     s.seed('doc:42:100', owner, 4248);
     s.seed('doc:42:101', owner, 4249);
@@ -158,7 +317,9 @@ test('ls with an anchor forwards only the matching original in the current priva
     const [method, params] = s.calls.at(-1);
     assert.equal(method, 'messages.send');
     assert.equal(params.peer_id, owner);
-    assert.deepEqual(params.forward, { peer_id: owner, conversation_message_ids: [4248] });
+    assert.equal(params.attachment, 'audio_message-99_4');
+    assert.equal(params.forward, undefined);
+    assert.equal(params.reply_to, undefined);
     assert.doesNotMatch(JSON.stringify(log.mock.calls.map(c => c.arguments)), /ls lookup response|cdn\.example\/sample\.ogg/);
 });
 
@@ -197,12 +358,42 @@ test('rm star deletes each saved original once and reports VK refusals without t
     assert.match(s.sent.at(-1)[1], /Удалено записей из медиатеки: 4.*исходных сообщений: 1.*реплик с хештегом: 1/);
 });
 
-test('reply cross attempts both deletions and clears SQLite even when VK refuses', async t => {
+test('ls cross closes only the list and dislike performs rm star in the same private chat', async t => {
+    let cmid = 60;
+    const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
+    s.seed('doc:42:100', owner, 7, 20);
+    s.seed('audio_message:42:11', owner, 11, 21);
+    s.seed('doc:43:100', 43, 7, 20);
+    const open = async () => {
+        await s.offer([], owner, owner, { text: '/ls' });
+        assert.ok(s.sent.slice(-3, -1).every(args => !args[4]));
+        const buttons = JSON.parse(s.sent.at(-1)[4]).buttons[0];
+        assert.deepEqual(buttons.map(b => b.action.label), ['👎', '❌']);
+        return buttons;
+    };
+    const deletions = () => s.calls.filter(([method]) => method === 'messages.delete').map(([, p]) => [p.peer_id, p.conversation_message_ids]);
+    const [dislike, close] = await open();
+    await s.tapAudioDelete(dislike, cmid, 43, 43);
+    await s.tapAudioDelete(dislike, cmid, owner, 2000000001);
+    await s.tapAudioDelete(dislike, cmid - 1);
+    assert.deepEqual(deletions(), []);
+    await s.tapAudioDelete(close, cmid);
+    await s.tapAudioDelete(dislike, cmid);
+    assert.equal(s.rows().length, 3);
+    assert.deepEqual(deletions(), [61, 62, 63].map(id => [owner, id]));
+    const [clear] = await open();
+    await s.tapAudioDelete(clear, cmid);
+    assert.deepEqual(s.rows().map(row => row.source_peer), [43]);
+    assert.deepEqual(deletions().slice(3), [7, 20, 21, 64, 65, 66].map(id => [owner, id]));
+    assert.equal(s.sent.at(-1)[1], 'Удалено записей из медиатеки: 2.');
+});
+
+test('reply dislike attempts both deletions and clears SQLite even when VK refuses', async t => {
     for (const deleteError of [false, true]) {
         const s = setup(t, { deleteError, lookup: () => ({ items: [{ peer_id: owner, conversation_message_id: 60,
             reply_message: { peer_id: owner, conversation_message_id: 50 } }] }) });
         await s.offer([document()]);
-        await s.tap(s.sent[0]);
+        await s.voice(s.sent[0]);
         s.seed('doc:43:100', 43, 50);
         const send = s.calls.find(([method]) => method === 'messages.send')[1];
         assert.equal(send.keyboard, undefined);
@@ -210,7 +401,7 @@ test('reply cross attempts both deletions and clears SQLite even when VK refuses
         const [peer, text, , quoted, keyboard, , withCmid] = s.sent.at(-1);
         assert.deepEqual([peer, text, quoted, withCmid], [owner, '#Аудиофайл50', 50, true]);
         const button = JSON.parse(keyboard).buttons[0][0];
-        assert.equal(button.action.label, '❌');
+        assert.equal(button.action.label, '👎');
         assert.equal(button.color, 'secondary');
         await s.tapAudioDelete(button, 60, 43);
         await s.tapAudioDelete(button, 60, owner, 2000000001);
@@ -227,7 +418,7 @@ test('delete button refuses a quote that does not match the saved audio', async 
     const s = setup(t, { lookup: () => ({ items: [{ peer_id: owner, conversation_message_id: 60,
         reply_message: { peer_id: owner, conversation_message_id: 51 } }] }) });
     await s.offer([document()]);
-    await s.tap(s.sent[0]);
+    await s.voice(s.sent[0]);
     const [button] = JSON.parse(s.sent.at(-1)[4]).buttons[0];
     await s.tapAudioDelete(button, 60);
     assert.ok(!s.calls.some(([method]) => method === 'messages.delete'));
@@ -250,10 +441,10 @@ test('a native voice saves the incoming CMID without fetching, encoding or re-se
     const s = setup(t);
     const voice = { type: 'audio_message', audio_message: { owner_id: owner, id: 9 } };
     await s.offer([voice]);
-    assert.match(s.sent[0][1], /в других чатах ВК/);
+    assert.equal(s.sent[0][1].split('\n').at(-1), 'Добавить в медиатеку для общих поздравлений?');
     assert.equal(s.calls.length, 0);
-    await s.tap(s.sent[0], 0, 11);
-    await s.tap(s.sent[0], 0, owner, 2000000001);
+    await s.tap(s.sent[0], 'Да', 11);
+    await s.tap(s.sent[0], 'Да', owner, 2000000001);
     assert.deepEqual(s.rows(), []);
     await s.tap(s.sent[0]);
     await s.tap(s.sent[0]);
@@ -272,7 +463,7 @@ test('native video messages are saved by incoming CMID without downloading or tr
     assert.deepEqual(s.sent, []);
     await s.offer([video]);
     assert.match(s.sent[0][1], /Видеозапись/);
-    await s.tap(s.sent[0], 1);
+    await s.tap(s.sent[0], 'Нет');
     assert.deepEqual(s.rows(), []);
     await s.offer([video]);
     await s.tap(s.sent[1]);
@@ -325,11 +516,9 @@ test('only the owner can add common greetings and refusal does not download', as
     await s.offer([document()], owner, owner, { out: 1 });
     await s.offer([document(fileUrl, 'pdf')]);
     assert.deepEqual(s.sent, []);
-    await s.offer([{ type: 'audio', audio: { id: 7 } }]);
-    assert.match(s.sent[0][1], /пришлите его аудиофайлом/);
     await s.offer([document()]);
-    await s.tap(s.sent[1], 1);
-    await s.tap(s.sent[1]);
+    await s.tap(s.sent[0], 'Нет');
+    await s.tap(s.sent[0]);
     assert.deepEqual(s.rows(), []);
     assert.deepEqual(s.calls.map(c => c[0]), ['messages.delete']);
 });
@@ -347,11 +536,11 @@ test('personal greetings bind to a bot jubilee in the sender own dialog; media f
     for (const [i, file] of [photo, video, document()].entries()) {
         await s.offer([file], 43, 43, { reply_message: reply, conversation_message_id: i === 0 ? 3 : i + 4 });
         assert.match(s.sent[i][1], /персональное поздравление для «Анна 2000-01-07»/);
-        await s.tap(s.sent[i], 0, 43, 43);
+        await s.tap(s.sent[i], i === 2 ? 'Как звукозапись' : 'Да', 43, 43);
         assert.equal(s.calls.at(-1)[1].message, ['#Фотофайл3', '#Видеофайл5', '#Аудиофайл50'][i]);
     }
     await s.offer([document()]);
-    await s.tap(s.sent.at(-1));
+    await s.voice(s.sent.at(-1));
     assert.deepEqual(s.metadata(), ['photo_file', 'video_file', 'audio_file', 'audio_file'].map((media_kind, i) => ({
         media_kind, person_key: i === 3 ? '' : 'Анна 2000-01-07', sent_count: 0,
     })));
@@ -360,6 +549,41 @@ test('personal greetings bind to a bot jubilee in the sender own dialog; media f
     assert.doesNotMatch(s.sent.at(-1)[1], /#Аудиофайл51/);
     assert.deepEqual(s.calls.at(-1), ['messages.getByConversationMessageId',
         { peer_id: 43, conversation_message_ids: '3,5,50' }]);
+});
+
+test('VK Music is saved and delivered as a native track without downloading it', async t => {
+    const track = { type: 'audio', audio: { owner_id: owner, id: 101, title: 'Track', url: fileUrl, access_key: 'track-key' } };
+    const format_data = { version: 1, items: [{ type: 'url', offset: 0, length: 5, url: 'https://example.org' }] };
+    const s = setup(t, { lookup: () => ({ items: [{ peer_id: owner, conversation_message_id: 2, attachments: [track],
+        text: 'Песня', format_data, reply_message: { text: 'Not included' } }] }) });
+    await s.offer([track]);
+    assert.match(s.sent[0][1], /Добавить в медиатеку для общих поздравлений\?$/);
+    assert.deepEqual(JSON.parse(s.sent[0][4]).buttons[0].map(b => b.action.label), ['Да', 'Нет']);
+    await s.tap(s.sent[0], 'Нет');
+    assert.deepEqual(s.rows(), []);
+    await s.offer([track]);
+    await s.tap(s.sent.at(-1));
+    assert.equal(s.metadata()[0].media_kind, 'audio');
+    await s.offer([], owner, owner, { text: '/ls' });
+    assert.match(s.sent.at(-1)[1], /#Трек2/);
+    await s.offer([], owner, owner, { text: '/ls #Трек2' });
+    assert.equal(s.metadata()[0].sent_count, 0);
+    await s.sendGift(2000000001, '');
+    const sends = s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...args }]) => args);
+    assert.deepEqual(sends, [owner, 2000000001].map(peer_id => ({ peer_id, attachment: 'audio42_101_track-key', message: 'Песня', format_data })));
+    assert.ok(!s.calls.some(([method]) => method === 'fetch' || method === 'encode'));
+});
+
+test('yes keeps a downloadable original and voice keeps a video without a download URL', async t => {
+    const s = setup(t);
+    await s.offer([document(fileUrl, 'mpg')]);
+    assert.deepEqual(JSON.parse(s.sent[0][4]).buttons[0].map(b => b.action.label), ['Да', 'Как звукозапись', 'Нет']);
+    await s.tap(s.sent[0]);
+    await s.offer([{ type: 'video', video: { owner_id: owner, id: 101 } }], owner, owner, { conversation_message_id: 3 });
+    await s.voice(s.sent.at(-1));
+    assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 3]);
+    assert.ok(!s.calls.some(([method]) => ['fetch', 'encode', 'messages.send'].includes(method)));
+    assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
 });
 
 test('consented audio file is uploaded as voice and saves the returned CMID', async t => {
@@ -373,8 +597,7 @@ test('consented audio file is uploaded as voice and saves the returned CMID', as
     attachment.doc.title = '🎵 Original Track.mp3';
     await s.offer([attachment]);
     assert.deepEqual(s.calls, []);
-    assert.equal(log.mock.calls.length, 0);
-    await s.tap(s.sent[0]);
+    await s.voice(s.sent[0]);
     assert.deepEqual(s.calls.slice(1, 6), [
         ['fetch', source], ['encode', 'input audio'],
         ['docs.getMessagesUploadServer', { peer_id: owner, type: 'audio_message' }],
@@ -399,7 +622,7 @@ test('consented audio file is uploaded as voice and saves the returned CMID', as
     }), [[50, 'mono', 'audio_message', undefined, monoOgg]]);
 });
 
-test('rejects private redirects, bad audio and unconfirmed uploads/sends', async t => {
+test('failed voice conversion keeps the original without unsafe downloads or retries', async t => {
     for (const [opts, absent] of [
         [{ download: () => Response.redirect('https://127.0.0.1/file') }, 'encode'],
         [{ encodeError: true }, 'docs.getMessagesUploadServer'],
@@ -408,9 +631,10 @@ test('rejects private redirects, bad audio and unconfirmed uploads/sends', async
     ]) {
         const s = setup(t, opts);
         await s.offer([document()]);
-        await s.tap(s.sent[0]);
-        assert.deepEqual(s.rows(), []);
-        assert.match(s.sent.at(-1)[1], /Не удалось/);
+        await s.voice(s.sent[0]);
+        assert.equal(s.rows()[0].source_cmid, 2);
+        assert.equal(s.metadata()[0].media_kind, 'files');
+        assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
         assert.ok(!s.calls.some(c => c[0] === absent));
     }
 });
@@ -421,7 +645,7 @@ test('permanent upload rejection does not retry and does not block the next arch
     const s = setup(t, { download: () => new Response(tgz(['first.flac', 'source'], ['next.flac', 'next'])),
         upload: () => ++uploads === 1 ? Response.json({ error: 'invalid_file' }) : undefined });
     await s.offer([document(fileUrl, 'tgz')]);
-    await s.tap(s.sent[0]);
+    await s.voice(s.sent[0]);
     assert.deepEqual(log.mock.calls[0].arguments, ['VK voice library: archive track', 1, 'upload', 'VK did not accept the file: invalid_file']);
     assert.deepEqual(s.calls.filter(c => c[0] === 'messages.send').map(c => c[1].attachment), ['audio_message-99_3_key']);
     assert.equal(s.rows()[0].source_cmid, 50);
@@ -438,7 +662,7 @@ test('mono upload retries beyond three attempts with fresh URLs', async t => {
     const s = setup(t, { uploadServer: () => `${uploadUrl}?ticket=${++ticket}`,
         upload: () => ticket <= 3 ? new Response(null, { status: [500, 429, 408][ticket - 1] }) : undefined });
     await s.offer([document()]);
-    const work = s.tap(s.sent[0]);
+    const work = s.voice(s.sent[0]);
     for (const [i, retry] of retries.entries()) {
         await retry.promise;
         t.mock.timers.tick((i + 1) * 1000);
@@ -455,7 +679,7 @@ test('cancel stops an upload during the retry pause', { timeout: 5000 }, async t
     t.mock.method(console, 'warn', () => retry.resolve());
     const s = setup(t, { upload: () => new Response(null, { status: 500 }) });
     await s.offer([document()]);
-    const work = s.tap(s.sent[0]);
+    const work = s.voice(s.sent[0]);
     await retry.promise;
     await s.cancel();
     await work;
@@ -467,7 +691,7 @@ test('cancel stops an upload during the retry pause', { timeout: 5000 }, async t
 test('download diagnostics distinguish HTTP, blocked hosts and network failures', async t => {
     const secret = 'signed-path?access_key=do-not-log';
     const errorLog = t.mock.method(console, 'error', () => {});
-    for (const [download, reason, text, details] of [
+    for (const [download, reason, , details] of [
         [() => new Response(null, { status: 403, headers: { 'Content-Length': '10500000' } }), 'http', /HTTP 403/, /"status":403/],
         [() => Response.redirect('https://127.0.0.1/' + secret), 'source', /публичные HTTPS-адреса/, /"host":"127.0.0.1"/],
         [() => { throw Object.assign(new Error(secret), { code: 'VK_DOWNLOAD_PRIVATE_IP' }); }, 'source', /публичные HTTPS-адреса/, /"code":"VK_DOWNLOAD_PRIVATE_IP"/],
@@ -477,9 +701,9 @@ test('download diagnostics distinguish HTTP, blocked hosts and network failures'
     ]) {
         const s = setup(t, { download });
         await s.offer([document()]);
-        await s.tap(s.sent[0]);
-        assert.match(s.sent.at(-1)[1], text);
-        assert.deepEqual(s.rows(), []);
+        await s.voice(s.sent[0]);
+        assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
+        assert.equal(s.rows()[0].source_cmid, 2);
         const log = errorLog.mock.calls.at(-1).arguments.join(' ');
         assert.match(log, new RegExp('download ' + reason));
         assert.match(log, details);
@@ -498,9 +722,9 @@ test('follows a new public HTTPS CDN but not private IP literals or HTTP', async
             return Response.redirect(url);
         } });
         await s.offer([document(fileUrl, 'tgz')]);
-        await s.tap(s.sent[0]);
+        await s.voice(s.sent[0]);
         assert.equal(s.calls.some(c => c[0] === 'fetch' && c[1] === url), allowed);
-        assert.equal(s.rows().length, Number(allowed));
+        assert.equal(s.rows()[0].source_cmid, allowed ? 50 : 2);
     }
 });
 
@@ -530,7 +754,7 @@ function tgz(...entries) {
     const blocks = entries.flatMap(([name, contents = '', type = '0']) => {
         const data = Buffer.from(contents);
         const header = Buffer.alloc(512);
-        header.write(name);
+        Buffer.from(name).copy(header, 0, 0, 100);
         header.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
         header.fill(32, 148, 156);
         header.write(type, 156);
@@ -549,10 +773,10 @@ test('TGZ and tar.gz extract one audio file only after confirmation', async t =>
         attachment.doc.title = title;
         await s.offer([attachment]);
         assert.deepEqual(s.calls, []);
-        await s.tap(s.sent[0], 1);
+        await s.tap(s.sent[0], 'Нет');
         assert.deepEqual(s.calls.map(c => c[0]), ['messages.delete']);
         await s.offer([attachment]);
-        await s.tap(s.sent[1]);
+        await s.voice(s.sent[1]);
         assert.deepEqual(s.calls.find(c => c[0] === 'encode'), ['encode', 'input audio']);
         assert.equal(s.calls.find(c => c[0] === 'messages.send')[1].message, 'track');
         assert.equal(s.calls.find(c => c[0] === 'messages.send')[1].format_data, undefined);
@@ -564,6 +788,30 @@ test('TGZ and tar.gz extract one audio file only after confirmation', async t =>
     }
 });
 
+test('GNU and PAX TAR archives preserve long Cyrillic MP3 and FLAC names with spaces', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-archive-names-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const names = ['Длинное название песни '.repeat(3) + 'один.mp3', 'Длинное название записи '.repeat(3) + 'два.flac'];
+    for (const name of names) await writeFile(join(dir, name), name.slice(-4));
+    for (const format of ['gnu', 'pax']) {
+        const archive = execFileSync('tar', ['--format=' + format, '-czf', '-', '--', ...names], { cwd: dir });
+        const s = setup(t, { download: () => new Response(archive) });
+        await s.offer([document(fileUrl, 'tgz')]);
+        await s.voice(s.sent[0]);
+        assert.deepEqual(s.calls.filter(c => c[0] === 'encode').map(c => c[1]), ['.mp3', 'flac']);
+        assert.equal(s.sent.at(-1)[1], `Архив:\n• ${names.join('\n• ')}\n#Аудиофайл50`);
+    }
+});
+
+test('legacy TAR accepts one zero block and decodes a Windows-1251 filename', async t => {
+    const raw = gunzipSync(tgz([Buffer.from('d2e5f1f220312e666c6163', 'hex'), 'flac']));
+    const s = setup(t, { download: () => new Response(gzipSync(raw.subarray(0, -512))) });
+    await s.offer([document(fileUrl, 'tgz')]);
+    await s.voice(s.sent[0]);
+    assert.deepEqual(s.calls.find(c => c[0] === 'encode'), ['encode', 'flac']);
+    assert.equal(s.sent.at(-1)[1], 'Архив:\n• Тест 1.flac\n#Аудиофайл50');
+});
+
 test('archive tracks are sent separately; a failed track does not block later tracks or duplicate others on retry', async t => {
     const archive = tgz(['first.mp3', 'first'], ['readme.txt', 'ignored'], ['bad.mp3', 'retry'], ['last.wav', 'last']);
     let fail = true;
@@ -572,7 +820,7 @@ test('archive tracks are sent separately; a failed track does not block later tr
     await s.tap(s.sent[0]);
     assert.equal(s.calls.at(-1)[1].message, '#Видеозапись2');
     await s.offer([document(fileUrl, 'tgz')]);
-    await s.tap(s.sent[1]);
+    await s.voice(s.sent[1]);
     assert.deepEqual(s.rows().filter(r => r.source_key.startsWith('doc:')).map(r => [r.source_key, r.source_cmid]), [
         ['doc:42:100:archive:0', 50], ['doc:42:100:archive:2', 51],
     ]);
@@ -580,7 +828,7 @@ test('archive tracks are sent separately; a failed track does not block later tr
     assert.equal(s.sent.at(-1)[3], 50);
     fail = false;
     await s.offer([document(fileUrl, 'tgz')]);
-    await s.tap(s.sent.at(-1));
+    await s.voice(s.sent.at(-1));
     assert.deepEqual(s.calls.filter(c => c[0] === 'encode').map(c => c[1]), ['first', 'retry', 'last', 'retry']);
     assert.equal(s.rows().find(r => r.source_key.endsWith(':1')).source_cmid, 52);
     assert.equal(s.sent.at(-1)[1], 'Архив:\n• first.mp3\n• readme.txt\n• bad.mp3\n• last.wav\n#Аудиофайл52');
@@ -591,9 +839,9 @@ test('malformed or unsupported TGZ never reaches the encoder', async t => {
         tgz(['link.mp3', '', '2'])]) {
         const s = setup(t, { download: () => new Response(archive) });
         await s.offer([document(fileUrl, 'tgz')]);
-        await s.tap(s.sent[0]);
-        assert.deepEqual(s.rows(), []);
-        assert.match(s.sent.at(-1)[1], /не удалось распаковать/i);
+        await s.voice(s.sent[0]);
+        assert.equal(s.rows()[0].source_cmid, 2);
+        assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
         assert.ok(!s.calls.some(c => c[0] === 'encode'));
     }
 });
@@ -601,9 +849,9 @@ test('malformed or unsupported TGZ never reaches the encoder', async t => {
 test('an archive with only non-audio files lists them without sending voice', async t => {
     const s = setup(t, { download: () => new Response(tgz(['readme.txt', 'not audio'])) });
     await s.offer([document(fileUrl, 'tgz')]);
-    await s.tap(s.sent[0]);
-    assert.equal(s.calls.at(-1)[1].message, 'Архив:\n• readme.txt');
-    assert.deepEqual(s.rows(), []);
+    await s.voice(s.sent[0]);
+    assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
+    assert.equal(s.rows()[0].source_cmid, 2);
     assert.ok(!s.calls.some(c => c[0] === 'encode'));
 });
 
@@ -613,7 +861,7 @@ test('an archive larger than 20 MiB with more than ten tracks is accepted', asyn
     assert.ok(archive.length > 20 * 1024 ** 2);
     const s = setup(t, { download: () => new Response(archive, { headers: { 'content-length': String(archive.length) } }) });
     await s.offer([document(fileUrl, 'tgz')]);
-    await s.tap(s.sent[0]);
+    await s.voice(s.sent[0]);
     assert.deepEqual(s.calls.find(c => c[0] === 'encode'), ['encode', bytes]);
     assert.equal(s.rows().length, 11);
 });
@@ -628,7 +876,7 @@ test('owner can cancel downloads, conversion and uploads ahead of the queued wor
             return new Promise((_, reject) => current.addEventListener('abort', () => reject(current.reason), { once: true }));
         } });
         await s.offer([document()]);
-        const work = s.tap(s.sent[0]);
+        const work = s.voice(s.sent[0]);
         await reached.promise;
         await s.cancel(11);
         await s.cancel(owner, 9);
@@ -653,13 +901,39 @@ test('cancelling an archive preserves confirmed sends and skips the remaining tr
         return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     } });
     await s.offer([document(fileUrl, 'tgz')]);
-    const work = s.tap(s.sent[0]);
+    const work = s.voice(s.sent[0]);
     await reached.promise;
     await s.cancel();
     await work;
     assert.equal(attempts, 2);
     assert.deepEqual(s.rows().map(r => r.source_cmid), [50]);
     assert.match(s.calls.at(-1)[1].message, /отменена.*Добавлено записей: 1/);
+});
+
+test('MPEG documents can convert renamed MP3 and fall back for video without audio', { skip: !process.argv.includes('--ffmpeg') }, async t => {
+    const mp3 = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=duration=0.2', '-f', 'mp3', '-']);
+    const video = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:d=0.2', '-c:v', 'mpeg1video', '-f', 'mpeg', '-']);
+    for (const ext of ['mpg', 'mpeg']) {
+        const s = setup(t, { download: () => new Response(mp3) });
+        const file = document(fileUrl, ext === 'mpg' ? 'bin' : ext);
+        file.doc.title = `Запись.${ext}`;
+        await s.offer([file]);
+        await s.tap(s.sent[0], 'Нет');
+        assert.ok(!s.calls.some(([method]) => method === 'fetch'));
+        await s.offer([file]);
+        await s.voice(s.sent.at(-1));
+        assert.equal(s.calls.find(([method]) => method === 'messages.send')[1].message, 'Запись');
+        assert.equal(s.metadata()[0].media_kind, 'audio_file');
+        await s.offer([file]);
+        assert.match(s.sent.at(-1)[1], /^#Аудиофайл/);
+    }
+    const s = setup(t, { download: () => new Response(video), encodeError: true });
+    await s.offer([document(fileUrl, 'mpeg')]);
+    await s.voice(s.sent[0]);
+    assert.ok(s.calls.some(([method]) => method === 'encode'));
+    assert.ok(!s.calls.some(([method]) => method === 'messages.send'));
+    assert.equal(s.metadata()[0].media_kind, 'video_file');
+    assert.equal(s.rows()[0].source_cmid, 2);
 });
 
 test('FFmpeg emits 48 kHz mono Opus with VBR without trimming long audio', { skip: !process.argv.includes('--ffmpeg') }, async t => {
