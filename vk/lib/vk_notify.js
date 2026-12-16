@@ -307,8 +307,8 @@ function giftAttachments(message) {
     for (const entry of attachments) {
         const type = entry?.type;
         if (type === 'link') continue;
+        const media = entry?.[type];
         if (!['audio', 'audio_message', 'video_message', 'photo', 'video', 'doc'].includes(type)) return null;
-        const media = entry[type];
         if (!Number.isSafeInteger(media?.owner_id) || !media.owner_id || !Number.isSafeInteger(media.id) || media.id <= 0
             || (media.access_key && (typeof media.access_key !== 'string' || !/^[\w-]+$/.test(media.access_key)))) return null;
         refs.push(`${type === 'video_message' ? 'video' : type}${media.owner_id}_${media.id}${media.access_key ? '_' + media.access_key : ''}`);
@@ -720,12 +720,8 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             .map(row => ({ ...row, original: status.get(row.source_cmid) }));
     }
 
-    function giftParams(peer, original, row) {
+    function giftParams(peer, original) {
         const params = { peer_id: peer, random_id: randomInt(1, 2 ** 31) };
-        if (row.media_kind === 'link') {
-            params.forward = { peer_id: row.source_peer, conversation_message_ids: [row.source_cmid] };
-            return params;
-        }
         const attachment = giftAttachments(original);
         if (attachment === null) return null;
         const { message, format } = giftText(original);
@@ -733,6 +729,17 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (attachment) params.attachment = attachment;
         if (message) params.message = message;
         if (format) params.format_data = format;
+        const url = !attachment && !format && message === original.text && httpsUrl(message.trim());
+        const link = url && original.attachments?.find(entry => entry?.type === 'link' && httpsUrl(entry.link?.url) === url)?.link;
+        if (link) {
+            const label = [...new Set([link.title, link.description, link.caption]
+                .filter(value => typeof value === 'string').map(value => value.replace(/\s+/g, ' ').trim())
+                .filter(value => value && !httpsUrl(value)))].join('\n');
+            if (label && label.length <= 4096) {
+                params.message = label;
+                params.format_data = JSON.stringify({ version: 1, items: [{ type: 'url', offset: 0, length: label.length, url }] });
+            }
+        }
         return params;
     }
 
@@ -782,7 +789,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 const fresh = personKey ? rows.filter(row => row.sent_count === 0) : [];
                 const eligible = (row, original) => {
                     if (original === undefined) uncertain = true;
-                    return original && giftParams(peer, original, row) && stored(row.source_key, row.source_peer)?.source_cmid === row.source_cmid;
+                    return original && giftParams(peer, original) && stored(row.source_key, row.source_peer)?.source_cmid === row.source_cmid;
                 };
                 const originals = new Map();
                 for (const [source, batch] of Map.groupBy(fresh, row => row.source_peer))
@@ -816,7 +823,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             for (const row of choices) {
                 const original = selected.get(row.source_key) ?? originals.get(row.source_peer)?.get(row.source_cmid);
                 if (!original || !q1('SELECT 1 FROM voice_gift_choices WHERE id=?', row.id)) continue;
-                const params = giftParams(peer, original, row);
+                const params = giftParams(peer, original);
                 if (!params) continue;
                 try { await sendGiftMessage(params, row, row.id); }
                 catch (err) {
@@ -885,7 +892,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const [row] = matches;
         if (!row) return 'Запись не найдена в медиатеке этой лички.';
         if (!row.original) return 'Не удалось проверить исходное сообщение в ВК.';
-        const params = giftParams(peer, row.original, { ...row, source_peer: peer });
+        const params = giftParams(peer, row.original);
         if (!params) return 'Не удалось получить все вложения подарка.';
         try {
             await sendGiftMessage(params, row);
@@ -1009,6 +1016,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     }
 
     return { offer, isTextGift: msg => giftAttachments(msg) === '' && Boolean(giftText(msg).kind),
+        isRichText: msg => Boolean(giftText(msg).format || msg.attachments?.some(entry => entry?.type === 'link' && httpsUrl(entry.link?.url))),
         confirm, cancel, list, listAction, show, rebind, remove, deleteAudio, sendGift };
 }
 

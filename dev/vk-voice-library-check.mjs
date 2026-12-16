@@ -74,6 +74,8 @@ function setup(t, opts = {}) {
         resolveReply: (_peer, reply) => reply ? opts.wedding ?? opts.person : null,
         personRows: () => opts.people ?? (opts.person ? [opts.person] : []), weddingRows: () => opts.wedding ? [opts.wedding] : [],
         parseImport: async () => null,
+        upsertPerson: (...args) => calls.push(['upsertPerson', args]), sendJubileeMsg: async () => {},
+        editTrigger: (...args) => { calls.push(['editTrigger', args]); },
         pkey: row => `${row.n} ${row.d}`, todayMessages: () => ({ day, anniversaries: opts.anniversaries ?? [], summary: 'Сейчас' }),
         splitText: opts.splitText ?? (text => [text]), messagesSend,
     }, (_, fn, _trace, urgent) => {
@@ -92,7 +94,7 @@ function setup(t, opts = {}) {
         rebind: (reply, key, peer = owner) => voiceLibrary.rebind(peer, peer, 99, owner, reply, () => key),
         close: () => store.close(),
         unseed: key => qr('DELETE FROM voice_greetings WHERE source_key=?', key),
-        catchUp: () => router.catchUp({ text: '/today' }, owner),
+        catchUp: (extra = {}) => router.catchUp({ text: '/today', ...extra }, owner),
         offer: (attachments, peer = owner, from = owner, extra = {}) => router.direct('message_new', {
             peer_id: peer, from_id: from, id: 1, conversation_message_id: 2, attachments, ...extra }),
         tap: (prompt, mode = 'Да', user = owner, peer = owner) => router.longPoll({ type: 'message_event',
@@ -116,20 +118,60 @@ const present = ({ peer_id, conversation_message_ids }) => ({ items: conversatio
         attachments: [{ type: 'photo', photo: { owner_id: peer_id, id: Number(id) } }] })) });
 const forwarded = ({ peer_id, peer_ids, attachment }) => [peer_id ?? peer_ids, attachment];
 
-test('HTTPS gifts forward originals and formatted text gifts remain quote-free', async t => {
+test('formatted text and link previews with years do not enter the tree', async t => {
+    const s = setup(t);
+    const text = 'Сергей Крава • Трек • 2018';
+    const format_data = { version: 1, items: [{ type: 'bold', offset: 0, length: text.length }] };
+    await s.offer([], owner, owner, { text, format_data });
+    assert.match(s.sent.at(-1)[1], /Добавить в медиатеку/);
+    await s.offer([{ type: 'link', link: { url: 'https://music.yandex.ru/example' } }], owner, owner, { text });
+    assert.match(s.sent.at(-1)[1], /Добавить в медиатеку/);
+    await s.offer([], 2000000001, owner, { text, format_data });
+    assert.equal(s.sent.length, 2);
+    assert.ok(!s.calls.some(([method]) => method === 'upsertPerson' || method === 'editTrigger'));
+    await s.offer([], owner, owner, { text: 'Анна 2000-01-07' });
+    assert.ok(s.calls.some(([method]) => method === 'upsertPerson'));
+});
+
+test('formatted commands are ignored before dispatch, including gift replies and catch-up', async t => {
+    const s = setup(t, { person: { n: 'Анна', d: '2000-01-07' } });
+    s.seed('a', owner, 7);
+    const format_data = { items: [{ type: 'bold', offset: 0, length: 1 }] };
+    const reply_message = { from_id: owner, conversation_message_id: 7 };
+    for (const text of ['/today', '/ls', '/rm *', '/bell0', '/', '/Анна 2000-01-07', '# заметка\n/today']) {
+        await s.offer([], owner, owner, { text, format_data, reply_message });
+        await s.offer([], 2000000001, owner, { text, format_data });
+    }
+    await s.catchUp({ format_data });
+    await s.offer([], owner, owner, { text: '/today', format_data, payload: '{"command":"start"}' });
+    assert.deepEqual(s.sent, []);
+    assert.deepEqual(s.calls, []);
+    assert.equal(s.metadata()[0].person_key, '');
+    await s.offer([], owner, owner, { text: '/today' });
+    assert.equal(s.sent[0][1], 'Сейчас');
+});
+
+test('only a bare HTTPS URL becomes a clickable preview label, without a photo', async t => {
     const person = { n: 'Анна', d: '2000-01-07' };
     const reply = { from_id: -99, text: 'Анна 2000-01-07\n#2026г Юбилей' };
     const format_data = { version: 1, items: [{ type: 'bold', offset: 0, length: 6 }] };
-    const link = { type: 'link', link: { url: 'https://example.org/' } };
-    const originals = new Map([[2, { text: 'https://example.org/', attachments: [link] }],
+    const link = { type: 'link', link: { url: 'https://example.org/', title: 'Альбом', description: 'Альбом', caption: 'example.org', photo: { owner_id: -99, id: 3,
+        sizes: [{ width: 480, url: 'https://cs1.userapi.com/preview.jpg' }] } } };
+    const originals = new Map([[2, { text: 'https://example.org/ Привет', attachments: [link],
+        format_data: { version: 1, items: [{ type: 'bold', offset: 21, length: 6 }] } }],
         [3, { text: 'Привет', format_data: JSON.stringify(format_data), reply_message: reply }],
-        [4, { attachments: [link] }],
-        [5, { text: 'Привет', format_data: { items: [{ type: 'url', offset: 0, length: 6, url: link.link.url }] } }]]);
-    const s = setup(t, { person, lookup: ({ peer_id, conversation_message_ids }) => ({ items: conversation_message_ids.split(',')
-        .map(Number).filter(id => originals.has(id)).map(id => ({ peer_id, conversation_message_id: id, ...originals.get(id) })) }) });
+        [4, { text: link.link.url, attachments: [link] }],
+        [5, { text: 'Привет', format_data: { items: [{ type: 'url', offset: 0, length: 6, url: link.link.url }] } }],
+        [6, { text: link.link.url, attachments: [link], format_data }],
+        [7, { text: 'Привет ' + link.link.url, attachments: [link] }],
+        [8, { attachments: [link] }],
+        [9, { text: 'https://example.net' }]]);
+    const s = setup(t, { person,
+        lookup: ({ peer_id, conversation_message_ids }) => ({ items: conversation_message_ids.split(',')
+        .map(Number).flatMap(id => originals.has(id) ? [{ peer_id, conversation_message_id: id, ...originals.get(id) }] : []) }) });
     for (const text of ['http://example.org/', 'Привет']) await s.offer([], owner, owner, { text });
     await s.offer([], owner, owner, { text: '/today', format_data });
-    assert.equal(s.sent.length, 1);
+    assert.equal(s.sent.length, 0);
     for (const [id, original] of originals) {
         const peer = id === 3 ? 43 : owner;
         await s.offer(original.attachments || [], peer, peer, { ...original, conversation_message_id: id });
@@ -138,17 +180,27 @@ test('HTTPS gifts forward originals and formatted text gifts remain quote-free',
     }
     await s.offer([link], owner, owner, { ...originals.get(2), conversation_message_id: 2 });
     assert.equal(s.sent.at(-1)[1], '#Ссылка2');
-    assert.deepEqual(s.metadata().map(r => r.media_kind), ['link', 'text', 'link', 'link']);
+    assert.deepEqual(s.metadata().map(r => r.media_kind), ['link', 'text', ...Array(6).fill('link')]);
     await s.offer([], 43, 43, { text: '/ls #Текст3' });
     await s.offer([], owner, owner, { text: '/ls #Ссылка4' });
+    await s.offer([], owner, owner, { text: '/ls #Ссылка5' });
     await s.sendGift(2000000001, '');
+    for (const id of [6, 7, 8, 9]) await s.offer([], owner, owner, { text: `/ls #Ссылка${id}` });
     const sends = s.calls.filter(([name]) => name === 'messages.send').map(([, { random_id, ...params }]) => params);
+    const label = 'Альбом\nexample.org';
+    const clickable = JSON.stringify({ version: 1, items: [{ type: 'url', offset: 0, length: label.length, url: link.link.url }] });
     assert.deepEqual(sends, [{ peer_ids: 43, message: 'Привет', format_data: JSON.stringify(format_data) },
-        { peer_ids: owner, forward: { peer_id: owner, conversation_message_ids: [4] } },
-        { peer_id: 2000000001, forward: { peer_id: owner, conversation_message_ids: [2] } }]);
+        { peer_ids: owner, message: label, format_data: clickable },
+        { peer_ids: owner, message: 'Привет', format_data: originals.get(5).format_data },
+        { peer_id: 2000000001, message: originals.get(2).text, format_data: originals.get(2).format_data },
+        { peer_ids: owner, message: link.link.url, format_data },
+        { peer_ids: owner, message: originals.get(7).text },
+        { peer_ids: owner, message: link.link.url },
+        { peer_ids: owner, message: originals.get(9).text }]);
+    assert.ok(!s.calls.some(([method]) => method === 'fetch' || method.startsWith('photos.')));
     await s.offer([], owner, owner, { text: '/rm #Ссылка4' });
     await s.offer([], 43, 43, { text: '/rm #Текст3' });
-    assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 5]);
+    assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 5, 6, 7, 8, 9]);
 });
 
 test('rebinds original, anchor and persistent private copies without reviving the day choice', async t => {

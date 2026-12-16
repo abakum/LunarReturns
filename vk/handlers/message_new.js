@@ -21,7 +21,9 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         sendExactSearchResult, sendGedcom, sendJubileeMsg, sendPdf, sendViewer, setChatSetting, splitText, unpay,
         todayMessages, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
     } = deps;
+    const richText = voiceLibrary?.isRichText(msg);
     if (source === "catch_up") {
+        if (richText) return;
         return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id);
     }
     if (msg.action) { // сервисное: вход/выход участника и т.п.
@@ -62,6 +64,15 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         return voiceLibrary.offer(msg, peerId, ownerId, personKey, textOnly);
     }
     const giftDialog = voiceLibrary && !msg.out && peerId === msg.from_id && peerId > 0 && peerId < 2000000000;
+    const textGift = giftDialog && !msg.payload && voiceLibrary.isTextGift(msg);
+    if (richText) {
+        if (msg.date) markSeen(msg.date);
+        const firstLine = String(msg.text || '').split(/\r?\n/).map(line => line.trim())
+            .find(line => line && !line.startsWith('#'));
+        if (msg.payload || firstLine?.startsWith('/')) return;
+        if (giftDialog && (textGift || msg.attachments?.length)) await offerGift(textGift);
+        return;
+    }
     if (giftDialog && msg.reply_message && !msg.payload) {
         const command = String(msg.text || '').trim();
         const match = /^\/([^\s/#!?=+\r\n][^/#!?=\r\n]*?) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(command);
@@ -77,7 +88,6 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             if (result !== undefined) return messagesSend(peerId, result, msg.id, msg.conversation_message_id);
         }
     }
-    const textGift = giftDialog && !msg.payload && voiceLibrary.isTextGift(msg);
     if (giftDialog && msg.attachments?.length && !textGift && await offerGift()) return;
     if (!msg.text && !msg.payload && !textGift) return;
     return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id, msg.from_id, unpay(msg.payload || ""), msg.reply_message || null);
