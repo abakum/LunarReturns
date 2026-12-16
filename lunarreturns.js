@@ -2573,7 +2573,7 @@ function todayMessages(peerId) {
         }
     }
     const digest = religiousDigest(settings, [y, mo, d]);
-    return { anniversaries, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
+    return { day: now.toISOString().slice(0, 10), anniversaries, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
 }
 
 async function dailyCheck() {
@@ -2623,7 +2623,7 @@ async function dailyCheck() {
         }
         if (Number.isSafeInteger(sent) && sent > 0) {
             anniversaryPeers.add(j.chat);
-            await voiceLibrary.sendGift(j.chat, j.key);
+            await voiceLibrary.sendGift(j.chat, j.key, today);
         }
     });
     const summary = nowText(now);
@@ -2648,7 +2648,7 @@ async function dailyCheck() {
             return;
         }
         if (settings.bell && anniversaryPeers.has(peer) && Number.isSafeInteger(sent) && sent > 0) {
-            await voiceLibrary.sendGift(peer, '');
+            await voiceLibrary.sendGift(peer, '', today);
         }
     });
     qr("INSERT OR REPLACE INTO meta(k,v) VALUES('checkedDate',?)", today);

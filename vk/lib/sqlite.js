@@ -34,6 +34,16 @@ function createStore(DB_FILE) {
         source_key TEXT PRIMARY KEY, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL,
         stereo_cmid INTEGER, stereo_url TEXT, media_kind TEXT NOT NULL DEFAULT '',
         person_key TEXT NOT NULL DEFAULT '', sent_count INTEGER NOT NULL DEFAULT 0, anchor_cmid INTEGER);
+    CREATE TABLE IF NOT EXISTS voice_gift_copies(
+        peer INTEGER NOT NULL, cmid INTEGER NOT NULL, source_key TEXT NOT NULL, PRIMARY KEY(peer, cmid));
+    CREATE INDEX IF NOT EXISTS voice_gift_copy_source ON voice_gift_copies(source_key);
+    CREATE TABLE IF NOT EXISTS voice_gift_days(
+        day TEXT NOT NULL, scope INTEGER NOT NULL, person_key TEXT NOT NULL, PRIMARY KEY(day, scope, person_key));
+    CREATE TABLE IF NOT EXISTS voice_gift_choices(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, scope INTEGER NOT NULL, person_key TEXT NOT NULL,
+        source_key TEXT NOT NULL, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS voice_gift_choice_day ON voice_gift_choices(day, scope, person_key);
+    CREATE INDEX IF NOT EXISTS voice_gift_choice_source ON voice_gift_choices(source_key);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         // WAL: запись в разы быстрее и чтения не блокируются записью; цена —
         // при обрыве питания может откатиться последний коммит (для бота ок).
@@ -54,6 +64,19 @@ function createStore(DB_FILE) {
             const cols = qa("PRAGMA table_info(" + t + ")");
             if (!cols.some(x => x.name === c)) { try { qr("ALTER TABLE " + t + " ADD COLUMN " + c + " " + ty); } catch (e) { /* уже есть */ } }
         }
+        sdb.exec(`CREATE TRIGGER IF NOT EXISTS voice_gift_source_deleted AFTER DELETE ON voice_greetings BEGIN
+            DELETE FROM voice_gift_copies WHERE source_key=OLD.source_key;
+            DELETE FROM voice_gift_choices WHERE source_key=OLD.source_key;
+        END;
+        CREATE TRIGGER IF NOT EXISTS voice_gift_source_changed AFTER UPDATE OF person_key, source_cmid ON voice_greetings
+        WHEN OLD.person_key<>NEW.person_key OR OLD.source_cmid<>NEW.source_cmid BEGIN
+            DELETE FROM voice_gift_choices WHERE source_key=OLD.source_key;
+            DELETE FROM voice_gift_copies WHERE source_key=OLD.source_key AND OLD.source_cmid<>NEW.source_cmid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS voice_gift_choice_counted AFTER UPDATE OF counted ON voice_gift_choices
+        WHEN OLD.counted=0 AND NEW.counted=1 BEGIN
+            UPDATE voice_greetings SET sent_count=sent_count+1 WHERE source_key=NEW.source_key;
+        END;`);
         const legacy = ["orth", "islam", "bud", "cath", "jud", "fynny", "trim", "bell"];
         const settingsColumns = () => new Set(sdb.prepare("PRAGMA table_info(settings)").all().map(col => col.name));
         let cols = settingsColumns();

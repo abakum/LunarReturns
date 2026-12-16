@@ -48,7 +48,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, msg.reply_message || null);
         return;
     }
-    if (voiceLibrary && msg.attachments?.length && peerId === msg.from_id) {
+    async function offerGift(textOnly = false) {
         const reply = msg.reply_message;
         const event = groupId > 0 && reply?.from_id === -groupId
             && /\n#\d{4}г\s/.test(reply.text || '') && !/^[1-9] /.test(reply.text || '') && resolveReply(peerId, reply, true);
@@ -57,11 +57,29 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             : personRows(peerId).some(row => pkey(row) === pkey(event))) ? pkey(event) : '';
         if (wedding && !personKey) {
             await messagesSend(peerId, 'Для подарка к свадьбе нужны оба имени и точная дата свадьбы.', msg.id, msg.conversation_message_id);
-            return;
+            return true;
         }
-        if (await voiceLibrary.offer(msg, peerId, ownerId, personKey)) return;
+        return voiceLibrary.offer(msg, peerId, ownerId, personKey, textOnly);
     }
-    if (!msg.text && !msg.payload) return;
+    const giftDialog = voiceLibrary && !msg.out && peerId === msg.from_id && peerId > 0 && peerId < 2000000000;
+    if (giftDialog && msg.reply_message && !msg.payload) {
+        const command = String(msg.text || '').trim();
+        const match = /^\/([^\s/#!?=+\r\n][^/#!?=\r\n]*?) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(command);
+        if (command === '/' || match) {
+            const result = await voiceLibrary.rebind(peerId, msg.from_id, groupId, ownerId, msg.reply_message, () => {
+                if (!match) return '';
+                const [, name, date] = match;
+                const rows = name.includes('+') ? weddingRows(peerId, true) : personRows(peerId);
+                const targets = rows.filter(row => row.n === name && !row.partialWedding && isExactEvent(row)
+                    && (date.includes('_') ? eventDate(row.d, row.mabt) === date : row.d === date));
+                return targets.length === 1 ? pkey(targets[0]) : null;
+            });
+            if (result !== undefined) return messagesSend(peerId, result, msg.id, msg.conversation_message_id);
+        }
+    }
+    const textGift = giftDialog && !msg.payload && voiceLibrary.isTextGift(msg);
+    if (giftDialog && msg.attachments?.length && !textGift && await offerGift()) return;
+    if (!msg.text && !msg.payload && !textGift) return;
     return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id, msg.from_id, unpay(msg.payload || ""), msg.reply_message || null);
 
     async function handleMessage(peerId, text, date, msgId, convMsgId, fromId = 0, payload = "", replyMsg = null) {
@@ -74,7 +92,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
         if (date) markSeen(date);
         if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
-            const { anniversaries, summary } = todayMessages(peerId);
+            const { day, anniversaries, summary } = todayMessages(peerId);
             const gifts = source !== 'catch_up' && (peerId > 2000000000 || (peerId > 0 && fromId === peerId));
             const sendText = async text => {
                 let confirmed = true;
@@ -88,11 +106,11 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             for (const { text, giftKey } of anniversaries) {
                 if (await sendText(text)) {
                     anniversarySent = true;
-                    if (gifts && giftKey) await voiceLibrary?.sendGift(peerId, giftKey);
+                    if (gifts && giftKey) await voiceLibrary?.sendGift(peerId, giftKey, day);
                 }
             }
             const confirmed = await sendText(summary);
-            if (gifts && anniversarySent && confirmed) await voiceLibrary?.sendGift(peerId, '');
+            if (gifts && anniversarySent && confirmed) await voiceLibrary?.sendGift(peerId, '', day);
             return;
         }
         const ls = /^\/ls(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
@@ -508,6 +526,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         // поштучного ввода детей больше нет: ребёнок/ветвь добавляется родословной
         // росписью -+= в ответе на героя (cutAndGraft выше)
         const lines = String(text).split(/\s*\n+\s*/).filter(Boolean);
+        if (source !== 'catch_up' && textGift && !lines.some(line => parseTrigger(line)) && await offerGift(true)) return;
         // точечная правка: одна строка без маркера в ответе на триггер (сообщение
         // пользователя) — ПОЛНАЯ замена записи цитируемого (пол не трогается,
         // ветвь и связи целы); якорь не персона — правки нет, обычный ввод

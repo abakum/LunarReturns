@@ -262,19 +262,51 @@ async function* filesFromTar(path, signal) {
 }
 
 const MEDIA_TAGS = { audio_message: 'Звукозапись', video_message: 'Видеозапись', audio_file: 'Аудиофайл',
-    video_file: 'Видеофайл', photo_file: 'Фотофайл', audio: 'Трек', files: 'Файлы' };
+    video_file: 'Видеофайл', photo_file: 'Фотофайл', audio: 'Трек', files: 'Файлы', link: 'Ссылка', text: 'Текст' };
 const mediaAnchor = (kind, cmid) => `#${MEDIA_TAGS[kind]}${cmid}`;
 function greetingAnchor({ source_key, source_cmid, media_kind }) {
     const kind = media_kind || (source_key.startsWith('doc:') ? 'audio_file' : source_key.split(':', 1)[0]);
     return mediaAnchor(Object.hasOwn(MEDIA_TAGS, kind) ? kind : 'audio_message', source_cmid);
 }
 
+function httpsUrl(value) {
+    if (typeof value !== 'string' || !/^https:\/\//i.test(value) || /\s/u.test(value)) return null;
+    try { return new URL(value).href; } catch { return null; }
+}
+
+function giftText(message) {
+    const text = typeof message.text === 'string' ? message.text : '';
+    let format = message.format_data;
+    if (typeof format === 'string') {
+        try { format = JSON.parse(format); } catch { format = null; }
+    }
+    const items = text.trim() && Array.isArray(format?.items)
+        ? format.items.filter(item => typeof item?.type === 'string' && Number.isSafeInteger(item.offset)
+            && Number.isSafeInteger(item.length) && item.offset >= 0 && item.length > 0 && item.offset + item.length <= text.length) : [];
+    const shown = new Set([...Array.from(text.matchAll(/https:\/\/[^\s<>"“”«»]+/gi), ([url]) => httpsUrl(url.replace(/[.,;!?)\]}]+$/u, ''))),
+        ...items.filter(item => item.type === 'url').map(item => httpsUrl(item.url))].filter(Boolean));
+    const added = [];
+    for (const entry of message.attachments || []) {
+        if (entry?.type !== 'link') continue;
+        const url = entry.link?.url, normalized = httpsUrl(url);
+        if (normalized && !shown.has(normalized)) {
+            shown.add(normalized);
+            added.push(url);
+        }
+    }
+    return { kind: shown.size ? 'link' : items.length ? 'text' : null,
+        message: added.length ? [text, ...added].filter(Boolean).join('\n') : text,
+        format: items.length ? message.format_data : undefined };
+}
+
 function giftAttachments(message) {
     const attachments = message?.attachments;
-    if (!Array.isArray(attachments) || !attachments.length) return null;
+    if (attachments == null) return '';
+    if (!Array.isArray(attachments)) return null;
     const refs = [];
     for (const entry of attachments) {
         const type = entry?.type;
+        if (type === 'link') continue;
         if (!['audio', 'audio_message', 'video_message', 'photo', 'video', 'doc'].includes(type)) return null;
         const media = entry[type];
         if (!Number.isSafeInteger(media?.owner_id) || !media.owner_id || !Number.isSafeInteger(media.id) || media.id <= 0
@@ -295,6 +327,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     const pending = new Map();
     const active = new Map();
     const giftQueue = new Map();
+    let prunedGiftDay;
     const lists = new Map();
     const isPrivateUser = (peer, user) => Number.isSafeInteger(peer) && peer > 0 && peer < 2000000000 && peer === user;
     const button = (label, id, accept, voice = false) => ({ color: accept && !voice ? 'positive' : 'secondary',
@@ -376,13 +409,13 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         return { cmid, anchorCmid, duration: Number.isFinite(media.duration) ? media.duration : null };
     }
 
-    async function offer(msg, peer, owner, personKey = '') {
+    async function offer(msg, peer, owner, personKey = '', textOnly = false) {
         if (!isPrivateUser(peer, msg.from_id) || (!personKey && peer !== owner) || msg.out) return false;
         const now = Date.now();
         for (const [id, item] of pending) if (item.expires <= now) pending.delete(id);
         let found = false;
         const files = [];
-        for (const [index, attachment] of (msg.attachments || []).entries()) {
+        for (const [index, attachment] of (textOnly ? [] : msg.attachments || []).entries()) {
             const type = attachment?.type;
             const media = attachment?.[type];
             if (!media) continue;
@@ -408,6 +441,13 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 ? { owner_id: media.owner_id, id: media.id } : undefined;
             files.push({ kind, media, archive, attachmentKey, probe, doc });
         }
+        if (textOnly && (!msg.reply_message || personKey) && giftAttachments(msg) === '') {
+            const { kind } = giftText(msg);
+            if (kind) {
+                found = true;
+                files.push({ kind, media: {}, attachmentKey: `text:${peer}:${msg.conversation_message_id}` });
+            }
+        }
         if (files.length > 1) files.splice(0, files.length, { kind: 'files', media: {}, archive: false,
             attachmentKey: `files:${peer}:${msg.conversation_message_id}` });
         for (const { kind, media, archive, attachmentKey, probe, doc } of files) {
@@ -429,7 +469,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const question = personKey ? `Добавить в медиатеку как персональное поздравление для «${personKey}»?`
                 : 'Добавить в медиатеку для общих поздравлений?';
             const buttons = [button('Да', id, true)];
-            if (kind !== 'audio') buttons.push(button('Как звукозапись', id, true, true));
+            if (!['audio', 'link', 'text'].includes(kind)) buttons.push(button('Как звукозапись', id, true, true));
             buttons.push(button('Нет', id, false));
             await reply(`${label}\n${question}`,
                 JSON.stringify({ inline: true, buttons: [buttons] }));
@@ -680,64 +720,112 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             .map(row => ({ ...row, original: status.get(row.source_cmid) }));
     }
 
-    function giftParams(peer, original) {
-        const attachment = giftAttachments(original);
-        if (!attachment) return null;
-        const params = { peer_id: peer, random_id: randomInt(1, 2 ** 31), attachment };
-        if (typeof original.text === 'string' && original.text) {
-            params.message = original.text;
-            if (original.format_data) params.format_data = original.format_data;
+    function giftParams(peer, original, row) {
+        const params = { peer_id: peer, random_id: randomInt(1, 2 ** 31) };
+        if (row.media_kind === 'link') {
+            params.forward = { peer_id: row.source_peer, conversation_message_ids: [row.source_cmid] };
+            return params;
         }
+        const attachment = giftAttachments(original);
+        if (attachment === null) return null;
+        const { message, format } = giftText(original);
+        if (!attachment && !message.trim()) return null;
+        if (attachment) params.attachment = attachment;
+        if (message) params.message = message;
+        if (format) params.format_data = format;
         return params;
     }
 
-    async function sendGift(peer, personKey) {
-        if (!Number.isSafeInteger(peer) || peer <= 0 || peer === 2000000000 || typeof personKey !== 'string') return;
-        const job = (giftQueue.get(personKey) || Promise.resolve()).then(async () => {
-            const rows = qa(`SELECT source_key, source_peer, source_cmid, sent_count FROM voice_greetings
-                WHERE person_key=? AND source_cmid>0 AND source_peer>0 AND source_peer<2000000000
-                AND (? > 2000000000 OR source_peer=?) ORDER BY sent_count, source_key`, personKey, peer, peer);
+    async function withGiftPools(keys, run) {
+        const job = Promise.all(keys.map(key => giftQueue.get(key))).then(run);
+        const tail = job.catch(() => {});
+        for (const key of keys) giftQueue.set(key, tail);
+        try { return await job; }
+        finally { for (const key of keys) if (giftQueue.get(key) === tail) giftQueue.delete(key); }
+    }
 
-            async function deliver(row, original) {
-                const { source_key: key, source_peer: source, source_cmid: cmid } = row;
-                if (!original || stored(key, source)?.source_cmid !== cmid) return false;
-                const params = giftParams(peer, original);
-                if (!params) {
-                    console.error('VK voice library: gift attachments unavailable:', source, cmid);
-                    return false;
-                }
-                try {
-                    const sent = await queueSend(params);
-                    if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
-                } catch (err) {
-                    console.error('VK voice library: gift send:', source, cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
-                    return true; // An unconfirmed send may still have reached VK.
-                }
-                qr(`UPDATE voice_greetings SET sent_count=sent_count+1
-                    WHERE source_key=? AND source_peer=? AND source_cmid=?`, key, source, cmid);
-                return true;
+    async function sendGiftMessage(params, row, choiceId = null) {
+        const peer = params.peer_id;
+        if (!isPrivateUser(peer, peer)) {
+            const sent = await queueSend(params);
+            if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
+            return;
+        }
+        const { peer_id, ...rest } = params;
+        const sent = await queueSend({ ...rest, peer_ids: peer_id });
+        const item = Array.isArray(sent) && sent.find(entry => entry.peer_id === peer && !entry.error);
+        const cmid = item?.conversation_message_id;
+        if (!Number.isSafeInteger(cmid) || cmid <= 0) throw new Error('Gift not confirmed');
+        // INSERT ... SELECT also handles deletion while the send was in flight.
+        qr(`INSERT OR IGNORE INTO voice_gift_copies(peer,cmid,source_key)
+            SELECT ?,?,source_key FROM voice_greetings WHERE source_key=? AND source_peer=? AND source_cmid=?
+            AND (? IS NULL OR EXISTS (SELECT 1 FROM voice_gift_choices WHERE id=?))`,
+        peer, cmid, row.source_key, peer, row.source_cmid, choiceId, choiceId);
+    }
+
+    async function sendGift(peer, personKey, day) {
+        if (!Number.isSafeInteger(peer) || peer <= 0 || peer === 2000000000 || typeof personKey !== 'string' || !day) return;
+        const scope = peer > 2000000000 ? 0 : peer;
+        try { await withGiftPools([personKey], async () => {
+            if (!prunedGiftDay || day > prunedGiftDay) {
+                qr("DELETE FROM voice_gift_choices WHERE day < date(?, '-7 days')", day);
+                qr("DELETE FROM voice_gift_days WHERE day < date(?, '-7 days')", day);
+                prunedGiftDay = day;
             }
-
-            const fresh = personKey ? rows.filter(row => row.sent_count === 0) : [];
-            if (fresh.length) {
-                const availability = new Map();
+            const selected = new Map();
+            if (!q1('SELECT 1 FROM voice_gift_days WHERE day=? AND scope=? AND person_key=?', day, scope, personKey)) {
+                const rows = qa(`SELECT source_key, source_peer, source_cmid, sent_count, media_kind FROM voice_greetings
+                    WHERE person_key=? AND source_cmid>0 AND source_peer>0 AND source_peer<2000000000
+                    AND (?=0 OR source_peer=?) ORDER BY sent_count, source_key`, personKey, scope, scope);
+                const choices = [];
+                let uncertain = false;
+                const fresh = personKey ? rows.filter(row => row.sent_count === 0) : [];
+                const eligible = (row, original) => {
+                    if (original === undefined) uncertain = true;
+                    return original && giftParams(peer, original, row) && stored(row.source_key, row.source_peer)?.source_cmid === row.source_cmid;
+                };
+                const originals = new Map();
                 for (const [source, batch] of Map.groupBy(fresh, row => row.source_peer))
-                    availability.set(source, await greetingAvailability(source, batch));
-                let attempted = false;
+                    originals.set(source, await greetingAvailability(source, batch));
                 for (const row of fresh) {
-                    if (await deliver(row, availability.get(row.source_peer).get(row.source_cmid))) attempted = true;
+                    const original = originals.get(row.source_peer).get(row.source_cmid);
+                    if (eligible(row, original)) { choices.push(row); selected.set(row.source_key, original); }
                 }
-                if (attempted) return;
+                if (!choices.length) for (const row of rows.slice(fresh.length)) {
+                    const status = await greetingAvailability(row.source_peer, [row]);
+                    const original = status.get(row.source_cmid);
+                    if (eligible(row, original)) { choices.push(row); selected.set(row.source_key, original); break; }
+                }
+                if (!choices.length && uncertain) return;
+                // No await between the live-row check and persistence of the snapshot.
+                qr('BEGIN IMMEDIATE');
+                try {
+                    qr('INSERT INTO voice_gift_days(day,scope,person_key) VALUES(?,?,?)', day, scope, personKey);
+                    for (const row of choices) qr(`INSERT INTO voice_gift_choices(day,scope,person_key,source_key,source_peer,source_cmid)
+                        SELECT ?,?,?,source_key,source_peer,source_cmid FROM voice_greetings
+                        WHERE source_key=? AND source_peer=? AND source_cmid=? AND person_key=?`,
+                    day, scope, personKey, row.source_key, row.source_peer, row.source_cmid, personKey);
+                    qr('COMMIT');
+                } catch (err) { qr('ROLLBACK'); throw err; }
             }
-            for (const row of rows) {
-                if (personKey && row.sent_count === 0) continue;
-                const status = await greetingAvailability(row.source_peer, [row]);
-                if (await deliver(row, status.get(row.source_cmid))) return;
+            const choices = qa(`SELECT c.*, g.media_kind FROM voice_gift_choices c JOIN voice_greetings g USING(source_key)
+                WHERE c.day=? AND c.scope=? AND c.person_key=? ORDER BY c.id`, day, scope, personKey);
+            const originals = new Map();
+            for (const [source, batch] of Map.groupBy(choices.filter(row => !selected.has(row.source_key)), row => row.source_peer))
+                originals.set(source, await greetingAvailability(source, batch));
+            for (const row of choices) {
+                const original = selected.get(row.source_key) ?? originals.get(row.source_peer)?.get(row.source_cmid);
+                if (!original || !q1('SELECT 1 FROM voice_gift_choices WHERE id=?', row.id)) continue;
+                const params = giftParams(peer, original, row);
+                if (!params) continue;
+                try { await sendGiftMessage(params, row, row.id); }
+                catch (err) {
+                    console.error('VK voice library: gift send:', row.source_peer, row.source_cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
+                    continue;
+                }
+                qr('UPDATE voice_gift_choices SET counted=1 WHERE id=? AND counted=0', row.id);
             }
-        }).catch(() => console.error('VK voice library: gift processing failed:', peer));
-        giftQueue.set(personKey, job);
-        await job;
-        if (giftQueue.get(personKey) === job) giftQueue.delete(personKey);
+        }); } catch { console.error('VK voice library: gift processing failed:', peer); }
     }
 
     async function list(peer, user, msgId, convMsgId, splitText) {
@@ -769,21 +857,21 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         }
     }
 
-    async function listAction(o, peer, p) {
+    async function listAction(o, peer, p, splitText) {
         if (!isPrivateUser(peer, o.user_id) || typeof p.clear !== 'boolean') return;
-        const answer = text => answerEvent(o.event_id || o.id, o.user_id, peer, text);
+        const cmid = o.conversation_message_id;
+        if (!Number.isSafeInteger(cmid) || cmid <= 0) return;
         const panel = lists.get(p.id);
-        if (!panel || panel.peer !== peer || panel.cmid !== o.conversation_message_id)
-            return answer('Список устарел. Вызовите /ls заново.');
+        if (panel && (panel.peer !== peer || panel.cmid !== cmid)) return;
         lists.delete(p.id);
-        await answer(p.clear ? 'Очищаю медиатеку' : 'Закрываю список');
-        const result = p.clear ? await remove(peer, o.user_id, '*') : undefined;
+        await answerEvent(o.event_id || o.id, o.user_id, peer, '');
         let failed = false;
-        for (const id of panel.ids) {
+        for (const id of panel?.ids ?? [cmid]) {
             try { await deleteMessage(peer, id); }
             catch { failed = true; }
         }
-        if (result || failed) await messagesSend(peer, [result, failed ? 'Не удалось удалить весь список.' : ''].filter(Boolean).join(' '));
+        if (failed) await messagesSend(peer, 'Не удалось удалить весь список.');
+        if (p.clear) await list(peer, o.user_id, undefined, undefined, splitText);
     }
 
     async function show(peer, user, anchor) {
@@ -792,18 +880,44 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const cmid = anchorCmid(tag);
         if (cmid === null)
             return 'Укажи якорь из списка, например /ls #Аудиофайл4248.';
-        const row = (await availableGreetings(peer, cmid)).find(row => greetingAnchor(row).toLowerCase() === tag);
+        const matches = (await availableGreetings(peer, cmid)).filter(row => greetingAnchor(row).toLowerCase() === tag);
+        if (matches.length > 1) return 'Этому якорю соответствует несколько подарков.';
+        const [row] = matches;
         if (!row) return 'Запись не найдена в медиатеке этой лички.';
         if (!row.original) return 'Не удалось проверить исходное сообщение в ВК.';
-        const params = giftParams(peer, row.original);
+        const params = giftParams(peer, row.original, { ...row, source_peer: peer });
         if (!params) return 'Не удалось получить все вложения подарка.';
         try {
-            const sent = await queueSend(params);
-            if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
+            await sendGiftMessage(params, row);
         } catch (err) {
             console.error('VK voice library: show:', cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
             return 'Не удалось показать подарок.';
         }
+    }
+
+    async function rebind(peer, user, group, owner, reply, target) {
+        const cmid = reply?.conversation_message_id;
+        if (!isPrivateUser(peer, user) || !Number.isSafeInteger(cmid) || cmid <= 0
+            || (reply.peer_id != null && reply.peer_id !== peer)) return;
+        const fromBot = group > 0 && reply.from_id === -group;
+        if (!fromBot && reply.from_id !== user) return;
+        const rows = qa(`SELECT source_key, source_cmid, person_key FROM voice_greetings WHERE source_peer=? AND (
+            source_cmid=? OR (? AND (anchor_cmid=? OR source_key=(SELECT source_key FROM voice_gift_copies WHERE peer=? AND cmid=?))))`,
+        peer, cmid, Number(fromBot), cmid, peer, cmid);
+        if (!rows.length) return;
+        if (rows.length !== 1) return 'Ответ относится к нескольким подаркам. Ответьте на однозначный якорь или копию подарка.';
+        const personKey = target();
+        if (personKey == null) return 'Не найдена единственная запись с указанным именем и точной датой в этой личке.';
+        if (!personKey && peer !== owner) return 'Сделать подарок общим может только создатель сообщества.';
+        const row = rows[0];
+        return withGiftPools([...new Set([row.person_key, personKey])], () => {
+            const current = q1('SELECT person_key,source_cmid FROM voice_greetings WHERE source_key=? AND source_peer=?', row.source_key, peer);
+            if (!current || current.source_cmid !== row.source_cmid) return 'Запись больше не найдена в медиатеке.';
+            if (current.person_key === personKey) return 'Такая привязка уже действует.';
+            if (current.person_key !== row.person_key) return 'Привязка уже изменилась. Повторите команду.';
+            qr('UPDATE voice_greetings SET person_key=?, sent_count=0 WHERE source_key=? AND source_peer=?', personKey, row.source_key, peer);
+            return personKey ? `Получатель подарка «${personKey}».` : 'Подарок теперь общий.';
+        });
     }
 
     async function remove(peer, user, anchor) {
@@ -894,7 +1008,8 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         return { deleted, anchorFailed };
     }
 
-    return { offer, confirm, cancel, list, listAction, show, remove, deleteAudio, sendGift };
+    return { offer, isTextGift: msg => giftAttachments(msg) === '' && Boolean(giftText(msg).kind),
+        confirm, cancel, list, listAction, show, rebind, remove, deleteAudio, sendGift };
 }
 
 module.exports = { createVoiceLibrary, encodeOgg, publicLookup };

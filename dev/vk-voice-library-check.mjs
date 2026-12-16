@@ -14,10 +14,11 @@ import { createUpdateRouter } from '../vk/updates.js';
 const owner = 42;
 const fileUrl = 'https://cs1.userapi.com/greeting.mp3';
 const uploadUrl = 'https://pu.vk.com/upload';
+const day = '2026-01-07';
 const document = (url = fileUrl, ext = 'mp3') => ({ type: 'doc', doc: { id: 100, owner_id: owner, url, ext } });
 
 function setup(t, opts = {}) {
-    const store = createStore(':memory:');
+    const store = createStore(opts.db ?? ':memory:');
     t.after(() => store.close());
     const { q1, qr } = store;
     const sent = [], calls = [];
@@ -70,8 +71,10 @@ function setup(t, opts = {}) {
     });
     let tail = Promise.resolve();
     const router = createUpdateRouter({ ownerId: owner, groupId: 99, voiceLibrary, unpay: value => value && JSON.parse(value),
-        resolveReply: (_peer, reply) => reply ? opts.wedding ?? opts.person : null, personRows: () => opts.person ? [opts.person] : [],
-        pkey: row => `${row.n} ${row.d}`, todayMessages: () => ({ anniversaries: opts.anniversaries ?? [], summary: 'Сейчас' }),
+        resolveReply: (_peer, reply) => reply ? opts.wedding ?? opts.person : null,
+        personRows: () => opts.people ?? (opts.person ? [opts.person] : []), weddingRows: () => opts.wedding ? [opts.wedding] : [],
+        parseImport: async () => null,
+        pkey: row => `${row.n} ${row.d}`, todayMessages: () => ({ day, anniversaries: opts.anniversaries ?? [], summary: 'Сейчас' }),
         splitText: opts.splitText ?? (text => [text]), messagesSend,
     }, (_, fn, _trace, urgent) => {
         if (urgent) return fn();
@@ -85,7 +88,9 @@ function setup(t, opts = {}) {
         metadata: () => store.qa('SELECT person_key, media_kind, sent_count FROM voice_greetings ORDER BY rowid').map(row => ({ ...row })),
         seed: (key, peer, cmid, anchor = null, personKey = '', count = 0) => qr(`INSERT INTO voice_greetings
             (source_key, source_peer, source_cmid, anchor_cmid, person_key, sent_count) VALUES(?,?,?,?,?,?)`, key, peer, cmid, anchor, personKey, count),
-        sendGift: voiceLibrary.sendGift,
+        sendGift: (peer, key, date = day) => voiceLibrary.sendGift(peer, key, date),
+        rebind: (reply, key, peer = owner) => voiceLibrary.rebind(peer, peer, 99, owner, reply, () => key),
+        close: () => store.close(),
         unseed: key => qr('DELETE FROM voice_greetings WHERE source_key=?', key),
         catchUp: () => router.catchUp({ text: '/today' }, owner),
         offer: (attachments, peer = owner, from = owner, extra = {}) => router.direct('message_new', {
@@ -109,8 +114,121 @@ function setup(t, opts = {}) {
 const present = ({ peer_id, conversation_message_ids }) => ({ items: conversation_message_ids.split(',')
     .map(id => ({ peer_id, conversation_message_id: Number(id), text: 'Private caption', reply_message: { text: 'Private quote' },
         attachments: [{ type: 'photo', photo: { owner_id: peer_id, id: Number(id) } }] })) });
-const forwarded = ({ peer_id, forward, attachment }) => forward ? [peer_id, forward.peer_id, ...forward.conversation_message_ids]
-    : [peer_id, attachment];
+const forwarded = ({ peer_id, peer_ids, attachment }) => [peer_id ?? peer_ids, attachment];
+
+test('HTTPS gifts forward originals and formatted text gifts remain quote-free', async t => {
+    const person = { n: 'Анна', d: '2000-01-07' };
+    const reply = { from_id: -99, text: 'Анна 2000-01-07\n#2026г Юбилей' };
+    const format_data = { version: 1, items: [{ type: 'bold', offset: 0, length: 6 }] };
+    const link = { type: 'link', link: { url: 'https://example.org/' } };
+    const originals = new Map([[2, { text: 'https://example.org/', attachments: [link] }],
+        [3, { text: 'Привет', format_data: JSON.stringify(format_data), reply_message: reply }],
+        [4, { attachments: [link] }],
+        [5, { text: 'Привет', format_data: { items: [{ type: 'url', offset: 0, length: 6, url: link.link.url }] } }]]);
+    const s = setup(t, { person, lookup: ({ peer_id, conversation_message_ids }) => ({ items: conversation_message_ids.split(',')
+        .map(Number).filter(id => originals.has(id)).map(id => ({ peer_id, conversation_message_id: id, ...originals.get(id) })) }) });
+    for (const text of ['http://example.org/', 'Привет']) await s.offer([], owner, owner, { text });
+    await s.offer([], owner, owner, { text: '/today', format_data });
+    assert.equal(s.sent.length, 1);
+    for (const [id, original] of originals) {
+        const peer = id === 3 ? 43 : owner;
+        await s.offer(original.attachments || [], peer, peer, { ...original, conversation_message_id: id });
+        assert.deepEqual(JSON.parse(s.sent.at(-1)[4]).buttons[0].map(b => b.action.label), ['Да', 'Нет']);
+        await s.tap(s.sent.at(-1), 'Да', peer, peer);
+    }
+    await s.offer([link], owner, owner, { ...originals.get(2), conversation_message_id: 2 });
+    assert.equal(s.sent.at(-1)[1], '#Ссылка2');
+    assert.deepEqual(s.metadata().map(r => r.media_kind), ['link', 'text', 'link', 'link']);
+    await s.offer([], 43, 43, { text: '/ls #Текст3' });
+    await s.offer([], owner, owner, { text: '/ls #Ссылка4' });
+    await s.sendGift(2000000001, '');
+    const sends = s.calls.filter(([name]) => name === 'messages.send').map(([, { random_id, ...params }]) => params);
+    assert.deepEqual(sends, [{ peer_ids: 43, message: 'Привет', format_data: JSON.stringify(format_data) },
+        { peer_ids: owner, forward: { peer_id: owner, conversation_message_ids: [4] } },
+        { peer_id: 2000000001, forward: { peer_id: owner, conversation_message_ids: [2] } }]);
+    await s.offer([], owner, owner, { text: '/rm #Ссылка4' });
+    await s.offer([], 43, 43, { text: '/rm #Текст3' });
+    assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 5]);
+});
+
+test('rebinds original, anchor and persistent private copies without reviving the day choice', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-gift-snapshots-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const db = join(dir, 'bot.db'), person = { n: 'Анна', d: '1900-01-01' };
+    const wedding = { n: 'Иван+Анна', d: '2000-01-07', fx: 'F1' };
+    const s = setup(t, { db, lookup: present, person, wedding });
+    s.seed('a', owner, 7, 16, '', 1);
+    s.seed('b', owner, 8, 17, '', 3);
+    const group = 2000000001;
+    await s.sendGift(group, '');
+    await s.offer([], owner, owner, { text: '/ls #Звукозапись7' }); // copy CMID 51
+    s.close();
+    const r = setup(t, { db, lookup: present, person, wedding });
+    await r.sendGift(group, '');
+    assert.equal(r.metadata()[0].sent_count, 2);
+    const command = (text, from_id, cmid) => r.offer([], owner, owner, { text, reply_message: { from_id, conversation_message_id: cmid } });
+    await command('/Анна 1900_01_13', -99, 51);
+    assert.equal(r.sent.at(-1)[1], 'Получатель подарка «Анна 1900-01-01».');
+    assert.deepEqual(r.metadata()[0], { person_key: 'Анна 1900-01-01', media_kind: '', sent_count: 0 });
+    await r.sendGift(group, 'Анна 1900-01-01');
+    await command('/Анна 1900-01-01', owner, 7);
+    assert.match(r.sent.at(-1)[1], /уже действует/);
+    assert.equal(r.metadata()[0].sent_count, 1);
+    await command('/Иван+Анна 2000-01-07', -99, 16);
+    assert.equal(r.metadata()[0].person_key, 'Иван+Анна 2000-01-07');
+    await command('/', -99, 51);
+    assert.equal(r.metadata()[0].person_key, '');
+    const before = r.calls.length;
+    await r.sendGift(group, '');
+    assert.equal(r.calls.length, before);
+    await r.sendGift(group, '', '2026-01-08');
+    assert.equal(r.metadata()[0].sent_count, 1);
+    r.unseed('a');
+    r.seed('a', owner, 7, 16);
+    assert.equal(await r.rebind({ from_id: -99, conversation_message_id: 51 }, 'Анна 1900-01-01'), undefined);
+});
+
+test('a frozen empty pool stays empty; a failed send only retries the selected gift', async t => {
+    let fail = true;
+    const s = setup(t, { lookup: present, giftSend: () => fail ? 0 : 40 });
+    const group = 2000000001, key = 'Анна 2000-01-07';
+    await s.sendGift(group, key);
+    s.seed('new', owner, 7, null, key);
+    s.seed('a', owner, 8);
+    s.seed('b', owner, 9);
+    await s.sendGift(group, key);
+    await s.sendGift(group, '');
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 0, 0]);
+    fail = false;
+    await s.sendGift(group, '');
+    await s.sendGift(group, key, '2026-01-08');
+    assert.deepEqual(s.calls.filter(([name]) => name === 'messages.send').map(([, p]) => p.attachment), ['photo42_8', 'photo42_8', 'photo42_7']);
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [1, 1, 0]);
+});
+
+test('rebind checks owner and reply identity, and waits for an in-flight delivery', async t => {
+    const sendStarted = Promise.withResolvers(), sendFinished = Promise.withResolvers();
+    const s = setup(t, { lookup: present, giftSend: () => { sendStarted.resolve(); return sendFinished.promise; } });
+    const key = 'Анна 2000-01-07', reply = { from_id: owner, conversation_message_id: 7 };
+    s.seed('a', owner, 7);
+    s.seed('b', 43, 7, null, key, 5);
+    assert.equal(await s.rebind({ ...reply, peer_id: 43 }, key), undefined);
+    assert.match(await s.rebind({ ...reply, from_id: 43 }, '', 43), /только создатель/);
+    s.seed('duplicate', owner, 7);
+    assert.match(await s.rebind(reply, key), /нескольким подаркам/);
+    s.unseed('duplicate');
+    assert.match(await s.rebind(reply, null), /Не найдена единственная запись/);
+    const delivery = s.sendGift(2000000001, '');
+    await sendStarted.promise;
+    const rebind = s.rebind(reply, key);
+    const repeat = s.sendGift(2000000002, '');
+    sendFinished.resolve(40);
+    await delivery;
+    assert.equal(await rebind, `Получатель подарка «${key}».`);
+    await repeat;
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 5]);
+    assert.equal(s.calls.filter(([name]) => name === 'messages.send').length, 1);
+});
 
 test('today delivers exact-key gifts after each anniversary and one common gift after the summary', async t => {
     const person = 'Анна 1900-01-01', wedding = 'Иван+Анна 2000-01-07';
@@ -142,7 +260,7 @@ test('today delivers exact-key gifts after each anniversary and one common gift 
     assert.deepEqual(s.metadata().map(row => row.sent_count), [2, 1, 2, 1, 0, 2, 1, 0]);
 });
 
-test('gift rotation serializes concurrent deliveries and skips unavailable originals', async t => {
+test('concurrent group deliveries pick the same gift, advancing rotation on the next day', async t => {
     let s;
     s = setup(t, { lookup: params => {
         if (params.peer_id === 40) return { items: [] };
@@ -152,10 +270,11 @@ test('gift rotation serializes concurrent deliveries and skips unavailable origi
     } });
     for (const [i, key] of [...'abcde'].entries()) s.seed(key, 40 + i, 7);
     await Promise.all([s.sendGift(2000000051, ''), s.sendGift(2000000052, ''), s.sendGift(2000000053, '')]);
+    await s.sendGift(2000000051, '', '2026-01-08');
     assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, args]) => forwarded(args)),
-        [[2000000051, 'photo42_7'], [2000000052, 'photo43_7'], [2000000053, 'photo42_7']]);
-    assert.deepEqual(s.rows().map(r => r.source_key), ['b', 'c', 'd']);
-    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 2, 1]);
+        [[2000000051, 'photo42_7'], [2000000052, 'photo42_7'], [2000000053, 'photo42_7'], [2000000051, 'photo43_7']]);
+    assert.deepEqual(s.rows().map(r => r.source_key), ['b', 'c', 'd', 'e']);
+    assert.deepEqual(s.metadata().map(r => r.sent_count), [0, 1, 1, 0]);
 });
 
 test('VK REPL sends group gifts from all sources and private gifts only from their own library', async t => {
@@ -176,7 +295,7 @@ test('VK REPL sends group gifts from all sources and private gifts only from the
         '/' + wedding, '/Пётр+Мария 1900_01_13', '/Анна+Иван 2000-01-07', '/Иван+Анна 2000-01-08', '/Лев',
         '!chat 45', '/' + wedding, wedding,
         '!chat 2000000001', wedding,
-        '!date 2026-01-07 9', '!daily', '!daily', '/today',
+        '!date 2026-01-07 8', '/today', '!date 2026-01-07 9', '!daily', '!daily', '/today',
         '!chat 44', '/today', '/bell0', '/today',
         '!date 2026-01-08 9', '!daily', '/bell1', '!date 2026-01-13 9', '!daily', '!daily',
     ].join('\n') + '\n';
@@ -193,7 +312,7 @@ test('VK REPL sends group gifts from all sources and private gifts only from the
         const f = params.forward && JSON.parse(params.forward);
         return params.attachment ?? (f && !f.is_reply ? `${f.peer_id}:${f.conversation_message_ids.join(',')}` : params.message?.split('\n')[0]);
     };
-    const inPeer = peer => sent.filter(p => Number(p.peer_id) === peer).map(kind);
+    const inPeer = peer => sent.filter(p => Number(p.peer_id ?? p.peer_ids) === peer).map(kind);
     const main = inPeer(44), other = inPeer(45), group = inPeer(2000000001);
     assert.match(main[3], /^Иван\+Анна 2000-01-07/);
     assert.match(main[4], /^Пётр\+Мария 1900_01_13/);
@@ -202,8 +321,9 @@ test('VK REPL sends group gifts from all sources and private gifts only from the
     assert.equal(other[0], 'Ничего не найдено');
     const giftsAndSummary = rows => rows.filter(s => /^(?:photo\d+_\d+|Сейчас )/.test(s));
     assert.deepEqual(giftsAndSummary(other), ['Сейчас 2026-01-07 09:00', 'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);
-    assert.deepEqual(giftsAndSummary(group), ['photo42_1', 'photo43_2', 'Сейчас 2026-01-07 09:00', 'photo43_2',
-        'photo42_1', 'Сейчас 2026-01-07 09:00', 'photo43_2', 'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);
+    assert.deepEqual(giftsAndSummary(group), [
+        ...['08:00', '09:00', '09:00'].flatMap(time => ['photo42_1', 'photo43_2', `Сейчас 2026-01-07 ${time}`, 'photo43_2']),
+        'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);
     assert.deepEqual(main.filter(s => s.startsWith('Сейчас ')), [...Array(3).fill('Сейчас 2026-01-07 09:00'), 'Сейчас 2026-01-13 09:00']);
     assert.match(main.at(-4), /^Лев 1900_01_13/);
     assert.equal(main.at(-3), 'photo44_3');
@@ -213,7 +333,9 @@ test('VK REPL sends group gifts from all sources and private gifts only from the
     const live = new DatabaseSync(db);
     try {
         assert.deepEqual(live.prepare('SELECT sent_count FROM voice_greetings ORDER BY source_key').all()
-            .map(r => r.sent_count), [2, 1, 2, 0, 1]);
+            .map(r => r.sent_count), [1, 1, 1, 0, 1]);
+        assert.deepEqual(live.prepare('SELECT peer, source_key FROM voice_gift_copies').all()
+            .map(row => [row.peer, row.source_key]), [[44, 'e']]);
     } finally { live.close(); }
 });
 
@@ -247,7 +369,7 @@ test('common and personal gifts copy formatted text and attachments without the 
     s.seed('common', 43, 7);
     await s.sendGift(43, key);
     await s.sendGift(43, '');
-    const expected = { peer_id: 43, message: 'С юбилеем!\nВсего доброго.', format_data, attachment: 'audio_message-99_3_voice-key,video43_4,doc43_5' };
+    const expected = { peer_ids: 43, message: 'С юбилеем!\nВсего доброго.', format_data, attachment: 'audio_message-99_3_voice-key,video43_4,doc43_5' };
     assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...args }]) => args),
         [expected, expected]);
     assert.deepEqual(s.metadata().map(r => r.sent_count), [1, 0, 1]);
@@ -316,7 +438,7 @@ test('ls with an anchor shows only the matching gift without a quote in the curr
     assert.equal(s.sent.length, before);
     const [method, params] = s.calls.at(-1);
     assert.equal(method, 'messages.send');
-    assert.equal(params.peer_id, owner);
+    assert.equal(params.peer_ids, owner);
     assert.equal(params.attachment, 'audio_message-99_4');
     assert.equal(params.forward, undefined);
     assert.equal(params.reply_to, undefined);
@@ -358,7 +480,7 @@ test('rm star deletes each saved original once and reports VK refusals without t
     assert.match(s.sent.at(-1)[1], /Удалено записей из медиатеки: 4.*исходных сообщений: 1.*реплик с хештегом: 1/);
 });
 
-test('ls cross closes only the list and dislike performs rm star in the same private chat', async t => {
+test('ls cross closes the list and dislike refreshes it even after the panel is forgotten', async t => {
     let cmid = 60;
     const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
     s.seed('doc:42:100', owner, 7, 20);
@@ -378,14 +500,18 @@ test('ls cross closes only the list and dislike performs rm star in the same pri
     await s.tapAudioDelete(dislike, cmid - 1);
     assert.deepEqual(deletions(), []);
     await s.tapAudioDelete(close, cmid);
-    await s.tapAudioDelete(dislike, cmid);
     assert.equal(s.rows().length, 3);
     assert.deepEqual(deletions(), [61, 62, 63].map(id => [owner, id]));
-    const [clear] = await open();
-    await s.tapAudioDelete(clear, cmid);
-    assert.deepEqual(s.rows().map(row => row.source_peer), [43]);
-    assert.deepEqual(deletions().slice(3), [7, 20, 21, 64, 65, 66].map(id => [owner, id]));
-    assert.equal(s.sent.at(-1)[1], 'Удалено записей из медиатеки: 2.');
+    const stale = button => ({ action: { payload: JSON.stringify({ ...JSON.parse(button.action.payload), id: 'stale' }) } });
+    const replies = s.sent.length;
+    await s.tapAudioDelete(stale(close), 70);
+    assert.equal(s.sent.length, replies);
+    await s.tapAudioDelete(stale(dislike), 71);
+    assert.deepEqual(deletions().slice(3), [[owner, 70], [owner, 71]]);
+    assert.equal(s.sent[replies][1], 'Поздравления в медиатеке:');
+    await s.tapAudioDelete(JSON.parse(s.sent.at(-1)[4]).buttons[0][0], cmid);
+    assert.deepEqual(deletions().slice(5), [64, 65, 66].map(id => [owner, id]));
+    assert.equal(s.rows().length, 3);
 });
 
 test('reply dislike attempts both deletions and clears SQLite even when VK refuses', async t => {
@@ -573,7 +699,7 @@ test('VK Music is saved and delivered as a native track without downloading it',
     assert.equal(s.metadata()[0].sent_count, 0);
     await s.sendGift(2000000001, '');
     const sends = s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...args }]) => args);
-    assert.deepEqual(sends, [owner, 2000000001].map(peer_id => ({ peer_id, attachment: 'audio42_101_track-key', message: 'Песня', format_data })));
+    assert.deepEqual(sends, [{ peer_ids: owner }, { peer_id: 2000000001 }].map(peer => ({ ...peer, attachment: 'audio42_101_track-key', message: 'Песня', format_data })));
     assert.ok(!s.calls.some(([method]) => method === 'fetch' || method === 'encode'));
 });
 
