@@ -34,12 +34,13 @@ function setup(t, opts = {}) {
     };
     const messagesSend = async (...params) => {
         sent.push(params);
+        opts.onSend?.(params);
         calls.push(...(opts.trace ? [['text', params]] : []));
         if (params[6]) return [{ peer_id: params[0], conversation_message_id: opts.cmid?.() ?? 60 }];
         return 40;
     };
     const voiceLibrary = createVoiceLibrary({ qa: store.qa, q1, qr, vkApi, messagesSend,
-        answerEvent: async () => {},
+        answerEvent: async (...args) => opts.onAnswer?.(...args),
         fetchMedia: async (url, options) => {
             calls.push(['fetch', String(url)]);
             assert.equal(options.redirect, 'manual');
@@ -71,7 +72,7 @@ function setup(t, opts = {}) {
     });
     let tail = Promise.resolve();
     const router = createUpdateRouter({ ownerId: owner, groupId: 99, voiceLibrary, unpay: value => value && JSON.parse(value),
-        resolveReply: (_peer, reply) => reply ? opts.wedding ?? opts.person : null,
+        resolveReply: (_peer, reply) => reply?.from_id === -99 ? opts.wedding ?? opts.person : null,
         personRows: () => opts.people ?? (opts.person ? [opts.person] : []), weddingRows: () => opts.wedding ? [opts.wedding] : [],
         parseImport: async () => null,
         upsertPerson: (...args) => calls.push(['upsertPerson', args]), sendJubileeMsg: async () => {},
@@ -131,6 +132,20 @@ test('formatted text and link previews with years do not enter the tree', async 
     assert.ok(!s.calls.some(([method]) => method === 'upsertPerson' || method === 'editTrigger'));
     await s.offer([], owner, owner, { text: 'Анна 2000-01-07' });
     assert.ok(s.calls.some(([method]) => method === 'upsertPerson'));
+});
+
+test('catch-up never runs slash commands that were sent as replies', async t => {
+    const s = setup(t);
+    const reply_message = { from_id: owner, conversation_message_id: 7 };
+    s.seed('a', owner, 7);
+    for (const text of ['/', '/Анна 2000-01-07', '/today', '# заметка\n /bell0']) {
+        await s.catchUp({ text, reply_message });
+    }
+    assert.deepEqual(s.sent, []);
+    assert.deepEqual(s.calls, []);
+    assert.equal(s.metadata()[0].person_key, '');
+    await s.catchUp({ text: '/today' });
+    assert.deepEqual(s.sent, [[owner, 'Сейчас']]);
 });
 
 test('formatted commands are ignored before dispatch, including gift replies and catch-up', async t => {
@@ -203,6 +218,81 @@ test('only a bare HTTPS URL becomes a clickable preview label, without a photo',
     assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 5, 6, 7, 8, 9]);
 });
 
+test('plain reply commands can offer a previously declined formatted original and save it only once', async t => {
+    const person = { n: 'Анна', d: '1900-01-01' };
+    const wedding = { n: 'Иван+Анна', d: '2000-01-07', fx: 'F1' };
+    const post = { from_id: owner, peer_id: owner, id: 100, conversation_message_id: 7, text: 'Поздравляю!',
+        format_data: { items: [{ type: 'bold', offset: 0, length: 11 }] } };
+    const s = setup(t, { person, wedding, lookup: () => ({ items: [post] }) });
+    await s.offer([], owner, owner, post);
+    await s.tap(s.sent.at(-1), 'Нет');
+    assert.deepEqual(s.rows(), []);
+    const command = (text, reply_message = post) => s.offer([], owner, owner, { text, reply_message });
+    await command('/', { ...post, format_data: undefined });
+    assert.deepEqual(s.calls.at(-1), ['messages.getByConversationMessageId', { peer_id: owner, conversation_message_ids: '7' }]);
+    const common = s.sent.at(-1);
+    assert.match(common[1], /для общих поздравлений/);
+    assert.deepEqual(common.slice(2, 4), [100, 7]);
+    assert.deepEqual(JSON.parse(common[4]).buttons[0].map(btn => btn.action.label), ['Да', 'Нет']);
+    await command('/Несуществующий 2000-01-07');
+    assert.match(s.sent.at(-1)[1], /Не найдена единственная запись/);
+    await command('/Анна 1900_01_13');
+    assert.match(s.sent.at(-1)[1], /«Анна 1900-01-01»/);
+    const personal = s.sent.at(-1);
+    assert.deepEqual(s.rows(), []);
+    await s.tap(personal);
+    await s.tap(common);
+    assert.deepEqual(s.rows().map(row => row.source_cmid), [7]);
+    assert.equal(s.metadata()[0].person_key, 'Анна 1900-01-01');
+    await command('/Иван+Анна 2000-01-07', { ...post, conversation_message_id: 8 });
+    assert.match(s.sent.at(-1)[1], /Добавить.*«Иван\+Анна 2000-01-07»/);
+    await command('/Иван+Анна 2000-01-07');
+    assert.equal(s.sent.at(-1)[1], 'Получатель подарка «Иван+Анна 2000-01-07».');
+    assert.equal(s.rows().length, 1);
+    const foreign = { ...post, peer_id: 43, from_id: 43 };
+    await s.offer([], 43, 43, { text: '/', reply_message: foreign });
+    assert.match(s.sent.at(-1)[1], /только создатель/);
+    assert.equal(s.sent.at(-1)[4], undefined);
+    assert.equal(s.rows().length, 1);
+});
+
+test('reply commands offer native video without format_data, including a shortened quote', async t => {
+    const person = { n: 'Анна', d: '2000-01-07' };
+    const post = { from_id: owner, peer_id: owner, id: 100, conversation_message_id: 7, text: '#Classical #y2020',
+        attachments: [{ type: 'video', video: { id: 101, owner_id: owner } }] };
+    const s = setup(t, { person, lookup: ({ conversation_message_ids }) => ({ items: conversation_message_ids === '7' ? [post] : [] }) });
+    await s.offer([], owner, owner, { text: '/', reply_message: post });
+    assert.match(s.sent.at(-1)[1], /для общих поздравлений/);
+    assert.deepEqual(JSON.parse(s.sent.at(-1)[4]).buttons[0].map(btn => btn.action.label), ['Да', 'Как звукозапись', 'Нет']);
+    await s.tap(s.sent.at(-1), 'Нет');
+    await s.offer([], owner, owner, { text: '/Анна 2000-01-07', reply_message: { ...post, attachments: [] } });
+    assert.match(s.sent.at(-1)[1], /«Анна 2000-01-07»/);
+    assert.deepEqual(s.rows(), []);
+    await s.tap(s.sent.at(-1));
+    assert.deepEqual(s.rows().map(row => row.source_cmid), [7]);
+    assert.equal(s.metadata()[0].media_kind, 'video_file');
+    await s.offer([], owner, owner, { text: '/', reply_message: { ...post, conversation_message_id: 8, attachments: [] } });
+    assert.match(s.sent.at(-1)[1], /Не удалось найти цитируемую запись/);
+    assert.equal(s.rows().length, 1);
+});
+
+test('reply commands accept photos, native tracks and HTTPS previews without format_data', async t => {
+    const s = setup(t);
+    const attachments = [
+        { type: 'photo', photo: { id: 101, owner_id: owner } },
+        { type: 'audio', audio: { id: 102, owner_id: owner } },
+        { type: 'link', link: { url: 'https://example.org/' } },
+    ];
+    for (const [index, attachment] of attachments.entries()) {
+        await s.offer([], owner, owner, { text: '/', reply_message: {
+            from_id: owner, peer_id: owner, id: 100 + index, conversation_message_id: 7 + index, attachments: [attachment],
+        } });
+        assert.match(s.sent.at(-1)[1], /для общих поздравлений/);
+        await s.tap(s.sent.at(-1));
+    }
+    assert.deepEqual(s.metadata().map(row => row.media_kind), ['photo_file', 'audio', 'link']);
+});
+
 test('rebinds original, anchor and persistent private copies without reviving the day choice', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-gift-snapshots-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -224,7 +314,7 @@ test('rebinds original, anchor and persistent private copies without reviving th
     assert.deepEqual(r.metadata()[0], { person_key: 'Анна 1900-01-01', media_kind: '', sent_count: 0 });
     await r.sendGift(group, 'Анна 1900-01-01');
     await command('/Анна 1900-01-01', owner, 7);
-    assert.match(r.sent.at(-1)[1], /уже действует/);
+    assert.deepEqual(r.sent.at(-1).slice(0, 4), [owner, '#Звукозапись7 · Анна 1900-01-01', 0, 7]);
     assert.equal(r.metadata()[0].sent_count, 1);
     await command('/Иван+Анна 2000-01-07', -99, 16);
     assert.equal(r.metadata()[0].person_key, 'Иван+Анна 2000-01-07');
@@ -461,6 +551,8 @@ test('today without anniversaries does not look up circles; owner ls checks save
     await s.offer([], owner, owner, { text: '/ls@LunarReturnsBot' });
     assert.deepEqual(s.sent[1], [owner, 'Сейчас']);
     assert.deepEqual(s.sent[2].slice(0, 4), [owner, 'Поздравления в медиатеке:\n1. #Видеозапись7', 1, 2]);
+    assert.deepEqual(s.sent[2][7], { version: 1, items: [{ type: 'url', offset: s.sent[2][1].indexOf('1.'),
+        length: 1, url: 'https://vk.ru/im?sel=-99&cmid=7' }] });
     assert.deepEqual(s.calls, [['messages.getByConversationMessageId', { peer_id: owner, conversation_message_ids: '7,9,10' }]]);
     assert.deepEqual(s.rows().map(r => r.source_cmid), [7, 11]);
     await s.offer([], owner, owner, { text: '/ls' });
@@ -532,6 +624,69 @@ test('rm star deletes each saved original once and reports VK refusals without t
     assert.match(s.sent.at(-1)[1], /Удалено записей из медиатеки: 4.*исходных сообщений: 1.*реплик с хештегом: 1/);
 });
 
+test('ls splits link metadata at the VK limit even when the text fits in one message', async t => {
+    t.mock.method(console, 'log', () => {});
+    const s = setup(t, { lookup: present });
+    for (let i = 1; i <= 125; i++) s.seed(`gift:${i}`, owner, 4900 + i);
+    await s.offer([], owner, owner, { text: '/ls' });
+    assert.ok(s.sent.map(args => args[1]).join('\n').length < 4000);
+    assert.ok(s.sent.length > 1);
+    assert.ok(s.sent[0][7].items.length > 58);
+    let index = 0;
+    for (const [i, args] of s.sent.entries()) {
+        const [, message, , , keyboard, , , format] = args;
+        assert.ok(JSON.stringify(format).length <= 9000);
+        assert.ok(new URLSearchParams({ format_data: JSON.stringify(format) }).toString().length <= 8700);
+        assert.equal(Boolean(keyboard), i === s.sent.length - 1);
+        for (const { offset, length, url } of format.items) {
+            index++;
+            assert.equal(message.slice(offset, offset + length), String(index));
+            assert.equal(url, `https://vk.ru/im?sel=-99&cmid=${4900 + index}`);
+        }
+    }
+    assert.equal(index, 125);
+});
+
+test('ls retries rejected chunks with fewer links before dropping any formatting', async t => {
+    t.mock.method(console, 'log', () => {});
+    t.mock.method(console, 'warn', () => {});
+    const delivered = [];
+    const s = setup(t, { lookup: present, onSend: args => {
+        if (args[7]?.items.length > 30) throw new Error('messages.send 100: format_data should be not more 9000 letters length');
+        delivered.push(args);
+    } });
+    for (let i = 1; i <= 61; i++) s.seed(`gift:${i}`, owner, 4900 + i);
+    await s.offer([], owner, owner, { text: '/ls' });
+    assert.ok(delivered.length > 2);
+    let index = 0;
+    for (const [i, args] of delivered.entries()) {
+        assert.equal(Boolean(args[4]), i === delivered.length - 1);
+        for (const { offset, length, url } of args[7].items) {
+            index++;
+            assert.equal(args[1].slice(offset, offset + length), String(index));
+            assert.equal(url, `https://vk.ru/im?sel=-99&cmid=${4900 + index}`);
+        }
+    }
+    assert.equal(index, 61);
+});
+
+test('ls retries without formatting on a rejected single link without logging the list', async t => {
+    const log = t.mock.method(console, 'log', () => {});
+    const warn = t.mock.method(console, 'warn', () => {});
+    const s = setup(t, { lookup: present, onSend: args => {
+        if (args[7]) throw new Error('messages.send 100: format_data should be not more 9000 letters length');
+    } });
+    s.seed('gift', owner, 4909);
+    await s.offer([], owner, owner, { text: '/ls' });
+    assert.equal(s.sent.length, 2);
+    assert.equal(s.sent[0][1], 'Поздравления в медиатеке:\n1. #Звукозапись4909');
+    assert.equal(s.sent[0][7].items[0].url, 'https://vk.ru/im?sel=-99&cmid=4909');
+    assert.equal(s.sent[1][1], s.sent[0][1]);
+    assert.equal(s.sent[1][7], undefined);
+    assert.ok(!log.mock.calls.some(call => call.arguments[0] === 'VK voice library: ls output'));
+    assert.equal(warn.mock.calls[0].arguments[0], 'VK voice library: list format rejected:');
+});
+
 test('ls cross closes the list and dislike refreshes it even after the panel is forgotten', async t => {
     let cmid = 60;
     const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
@@ -561,9 +716,58 @@ test('ls cross closes the list and dislike refreshes it even after the panel is 
     await s.tapAudioDelete(stale(dislike), 71);
     assert.deepEqual(deletions().slice(3), [[owner, 70], [owner, 71]]);
     assert.equal(s.sent[replies][1], 'Поздравления в медиатеке:');
+    assert.deepEqual(s.sent.slice(replies, replies + 3).map(args => args[7]), [undefined,
+        ...[7, 11].map(cmid => ({ version: 1, items: [{ type: 'url', offset: 0, length: 1,
+            url: `https://vk.ru/im?sel=-99&cmid=${cmid}` }] }))]);
     await s.tapAudioDelete(JSON.parse(s.sent.at(-1)[4]).buttons[0][0], cmid);
     assert.deepEqual(deletions().slice(5), [64, 65, 66].map(id => [owner, id]));
     assert.equal(s.rows().length, 3);
+});
+
+test('existing binding shows a quoted gift row with play and dislike controls', async t => {
+    let panelCmid = 60;
+    const toasts = [];
+    const s = setup(t, { lookup: present, cmid: () => panelCmid++, onAnswer: (_, __, ___, text) => toasts.push(text) });
+    s.seed('a', owner, 7, 20, '', 3);
+    const repeat = () => s.offer([], owner, owner, { text: '/', reply_message: { from_id: owner, conversation_message_id: 7 } });
+    await repeat();
+    assert.deepEqual(s.sent.at(-1).slice(0, 4), [owner, '#Звукозапись7', 0, 7]);
+    const buttons = JSON.parse(s.sent.at(-1)[4]).buttons[0];
+    assert.deepEqual(buttons.map(btn => btn.action.label), ['▶️', '👎']);
+    const [play, dislike] = buttons;
+    await s.tapAudioDelete(dislike, 60, 43, owner);
+    assert.equal(s.rows().length, 1);
+    await s.tapAudioDelete(play, 60);
+    assert.deepEqual(toasts, ['Показываю подарок']);
+    assert.ok(s.calls.some(([method, params]) => method === 'messages.send' && params.attachment === 'photo42_7'));
+    assert.equal(s.metadata()[0].sent_count, 3);
+    const deleted = () => s.calls.filter(([method]) => method === 'messages.delete').map(([, params]) => params.conversation_message_ids);
+    assert.deepEqual(deleted(), []);
+    await s.tapAudioDelete(dislike, 60);
+    assert.deepEqual(s.rows(), []);
+    assert.deepEqual(deleted(), [20, 60]);
+});
+
+test('anchor play shows the same gift as ls without advancing rotation', async t => {
+    const toasts = [];
+    const s = setup(t, { lookup: present, onAnswer: (_, __, ___, text) => toasts.push(text) });
+    await s.offer([{ type: 'photo', photo: { id: 101, owner_id: owner } }]);
+    await s.tap(s.sent[0]);
+    const edit = s.calls.find(([method, params]) => method === 'messages.edit' && params.message === '#Фотофайл2')[1];
+    const [dislike, play] = JSON.parse(edit.keyboard).buttons[0];
+    assert.deepEqual([dislike.action.label, play.action.label], ['👎', '▶️']);
+    const sends = () => s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...params }]) => params);
+    await s.tapAudioDelete(play, 4, 43, owner);
+    await s.tapAudioDelete(play, 4, owner, 2000000001);
+    await s.tapAudioDelete(play, 5);
+    assert.deepEqual(sends(), []);
+    await s.tapAudioDelete(play, 4);
+    assert.equal(toasts.at(-1), 'Показываю подарок');
+    await s.offer([], owner, owner, { text: '/ls #Фотофайл2' });
+    const expected = { peer_ids: owner, attachment: 'photo42_2', message: 'Private caption' };
+    assert.deepEqual(sends(), [expected, expected]);
+    assert.equal(s.metadata()[0].sent_count, 0);
+    assert.ok(!s.calls.some(([method]) => method === 'messages.delete'));
 });
 
 test('reply dislike attempts both deletions and clears SQLite even when VK refuses', async t => {

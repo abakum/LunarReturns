@@ -24,7 +24,13 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
     const richText = voiceLibrary?.isRichText(msg);
     if (source === "catch_up") {
         if (richText) return;
-        return handleMessage(peerId, String(msg.text || ""), msg.date, msg.id, msg.conversation_message_id);
+        const text = String(msg.text || "");
+        // Replay does not pass reply context to the command handler.
+        if (msg.reply_message && /^\s*\//m.test(text)) {
+            if (msg.date) markSeen(msg.date);
+            return;
+        }
+        return handleMessage(peerId, text, msg.date, msg.id, msg.conversation_message_id);
     }
     if (msg.action) { // сервисное: вход/выход участника и т.п.
         console.log("action:", msg.action.type, "peer", peerId, "member", msg.action.member_id ?? "");
@@ -77,15 +83,20 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         const command = String(msg.text || '').trim();
         const match = /^\/([^\s/#!?=+\r\n][^/#!?=\r\n]*?) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(command);
         if (command === '/' || match) {
-            const result = await voiceLibrary.rebind(peerId, msg.from_id, groupId, ownerId, msg.reply_message, () => {
+            const target = () => {
                 if (!match) return '';
                 const [, name, date] = match;
                 const rows = name.includes('+') ? weddingRows(peerId, true) : personRows(peerId);
                 const targets = rows.filter(row => row.n === name && !row.partialWedding && isExactEvent(row)
                     && (date.includes('_') ? eventDate(row.d, row.mabt) === date : row.d === date));
                 return targets.length === 1 ? pkey(targets[0]) : null;
-            });
-            if (result !== undefined) return messagesSend(peerId, result, msg.id, msg.conversation_message_id);
+            };
+            const result = await voiceLibrary.rebind(peerId, msg.from_id, groupId, ownerId, msg.reply_message, target);
+            if (result !== undefined) {
+                if (typeof result === 'string') return messagesSend(peerId, result, msg.id, msg.conversation_message_id);
+                return voiceLibrary.showBinding(peerId, result);
+            }
+            if (await voiceLibrary.offerReply(peerId, msg.from_id, ownerId, msg.reply_message, target)) return;
         }
     }
     if (giftDialog && msg.attachments?.length && !textGift && await offerGift()) return;
@@ -127,7 +138,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         const rm = /^\/rm(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
         if (ls || rm) {
             if (source === 'catch_up') return;
-            if (ls && !ls[1]) return voiceLibrary?.list(peerId, fromId, msgId, convMsgId, splitText);
+            if (ls && !ls[1]) return voiceLibrary?.list(peerId, fromId, msgId, convMsgId, splitText, groupId);
             const result = rm ? await voiceLibrary?.remove(peerId, fromId, rm[1])
                 : await voiceLibrary?.show(peerId, fromId, ls[1]);
             if (result !== undefined) for (const part of splitText(result)) await messagesSend(peerId, part);

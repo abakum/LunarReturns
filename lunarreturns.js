@@ -1875,7 +1875,7 @@ const vkApi = reqVk("lib/api").createVkApi(token, LOG_RAW);
 
 // ответ на сообщение: reply_to по глобальному id (личка) либо forward по
 // conversation_message_id (в чатах id приходит 0 — как в pinguin vk.go)
-async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment, withCmid = false) {
+async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment, withCmid = false, formatData) {
     const params = {
         [withCmid ? 'peer_ids' : 'peer_id']: peerId,
         message: text,
@@ -1887,6 +1887,7 @@ async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment
     });
     if (keyboard) params.keyboard = keyboard;
     if (attachment) params.attachment = attachment;
+    if (formatData) params.format_data = JSON.stringify(formatData);
     console.log(params.attachment ? "файл отправлен" : "ответ отправлен", "peer", peerId);
     return queueSend(params, params.forward ? convMsgId : undefined);
 }
