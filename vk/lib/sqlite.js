@@ -32,7 +32,7 @@ function createStore(DB_FILE) {
         chat INTEGER PRIMARY KEY, config TEXT NOT NULL DEFAULT '{}');
     CREATE TABLE IF NOT EXISTS voice_greetings(
         source_key TEXT PRIMARY KEY, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL,
-        stereo_cmid INTEGER, stereo_url TEXT, media_kind TEXT NOT NULL DEFAULT '',
+        stereo_cmid INTEGER, media_kind TEXT NOT NULL DEFAULT '',
         person_key TEXT NOT NULL DEFAULT '', sent_count INTEGER NOT NULL DEFAULT 0, anchor_cmid INTEGER);
     CREATE TABLE IF NOT EXISTS voice_gift_copies(
         peer INTEGER NOT NULL, cmid INTEGER NOT NULL, source_key TEXT NOT NULL, PRIMARY KEY(peer, cmid));
@@ -44,8 +44,6 @@ function createStore(DB_FILE) {
         source_key TEXT NOT NULL, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_day ON voice_gift_choices(day, scope, person_key);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_source ON voice_gift_choices(source_key);
-    CREATE TABLE IF NOT EXISTS voice_list_panels(
-        id TEXT NOT NULL UNIQUE, peer INTEGER NOT NULL, cmid INTEGER NOT NULL, parts TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         // WAL: запись в разы быстрее и чтения не блокируются записью; цена —
         // при обрыве питания может откатиться последний коммит (для бота ок).
@@ -54,12 +52,15 @@ function createStore(DB_FILE) {
         sdb.exec("PRAGMA journal_mode=WAL");
         sdb.exec("PRAGMA synchronous=NORMAL");
         sdb.exec("PRAGMA busy_timeout=3000");
+        sdb.exec('DROP TABLE IF EXISTS voice_list_panels');
+        if (qa('PRAGMA table_info(voice_greetings)').some(col => col.name === 'stereo_url'))
+            sdb.exec('ALTER TABLE voice_greetings DROP COLUMN stereo_url');
         for (const [t, c, ty] of [["indi", "note", "TEXT"], ["fam", "note", "TEXT"],
             ["indi", "deat_plac", "TEXT"],
             // признаки примерных дат (юбилеи по ним не оповещаются)
             ["indi", "birt_abt", "INTEGER"], ["indi", "deat_abt", "INTEGER"],
             ["fam", "marr_abt", "INTEGER"], ["fam", "div_abt", "INTEGER"],
-            ["voice_greetings", "stereo_cmid", "INTEGER"], ["voice_greetings", "stereo_url", "TEXT"],
+            ["voice_greetings", "stereo_cmid", "INTEGER"],
             ["voice_greetings", "media_kind", "TEXT NOT NULL DEFAULT ''"],
             ["voice_greetings", "person_key", "TEXT NOT NULL DEFAULT ''"],
             ["voice_greetings", "sent_count", "INTEGER NOT NULL DEFAULT 0"], ["voice_greetings", "anchor_cmid", "INTEGER"]]) {

@@ -31,6 +31,7 @@ const DOWNLOAD_ERRORS = {
     timeout: 'Истекло время скачивания вложения из ВК.',
     network: 'Сетевой сбой при скачивании вложения из ВК.',
     disk: 'Не удалось записать вложение во временный каталог.',
+    size: 'Вложение превышает допустимый размер.',
 };
 
 const blocked = new BlockList();
@@ -85,7 +86,7 @@ function audioError(stage, err) {
     return Object.assign(new Error(detail), { stage });
 }
 
-async function download(url, fetchMedia, destination, signal) {
+async function download(url, fetchMedia, destination, signal, maxBytes = Infinity) {
     const parseUrl = (value, base, details) => {
         try { return new URL(value, base); }
         catch { throw new DownloadError('url', details); }
@@ -114,8 +115,10 @@ async function download(url, fetchMedia, destination, signal) {
             if (!res.body) throw new DownloadError('empty', details);
             const prefix = Buffer.alloc(256);
             let prefixBytes = 0;
+            let total = 0;
             await pipeline(res.body, async function* (source) {
                 for await (const chunk of source) {
+                    if ((total += chunk.length) > maxBytes) throw new DownloadError('size', details);
                     if (prefixBytes < prefix.length) {
                         const length = Math.min(chunk.length, prefix.length - prefixBytes);
                         prefix.set(chunk.subarray(0, length), prefixBytes);
@@ -350,7 +353,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         return id;
     }
 
-    async function sendAudio(peer, output, signal, name, deferAnchor) {
+    async function sendAudio(peer, output, signal, name, deferAnchor, stereoCmid) {
         signal.throwIfAborted();
         const type = 'audio_message';
         const filename = 'greeting.ogg';
@@ -386,7 +389,8 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const mediaUrl = media.link_ogg || null;
         signal.throwIfAborted();
         // Cancellation stops queued sends, but keeps the result of an already issued send.
-        const params = { peer_ids: peer, random_id: randomInt(1, 2 ** 31), attachment };
+        const params = { peer_ids: peer, random_id: randomInt(1, 2 ** 31), attachment,
+            forward: JSON.stringify({ peer_id: peer, conversation_message_ids: [stereoCmid], is_reply: true }) };
         let caption = name?.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
         const dot = caption?.lastIndexOf('.');
         if (dot > 0 && AUDIO_EXT.test(caption.slice(dot + 1))) caption = caption.slice(0, dot).trimEnd();
@@ -399,7 +403,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     items: [{ type: 'url', offset: 0, length: caption.length, url: url.href }] });
             }
         }
-        const result = await at('send', () => queueSend(params, undefined, signal));
+        const result = await at('send', () => queueSend(params, stereoCmid, signal));
         const message = Array.isArray(result) && result.find(m => m.peer_id === peer);
         const cmid = message?.conversation_message_id;
         if (message?.error || !Number.isSafeInteger(cmid) || cmid <= 0) {
@@ -452,7 +456,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 : `${type}:${peer}:${msg.conversation_message_id || msg.id}:${index}`;
             const doc = type === 'doc' && Number.isSafeInteger(media.owner_id) && Number.isSafeInteger(media.id)
                 ? { owner_id: media.owner_id, id: media.id } : undefined;
-            files.push({ kind, media, archive, attachmentKey, probe, doc });
+            files.push({ type, kind, media, archive, attachmentKey, probe, doc });
         }
         if (!files.length && (textOnly || byReply) && (byReply || !msg.reply_message || personKey) && giftAttachments(msg) === '') {
             const { kind, format } = giftText(msg);
@@ -471,7 +475,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 return true;
             }
         }
-        for (const { kind, media, archive, attachmentKey, probe, doc } of files) {
+        for (const { type, kind, media, archive, attachmentKey, probe, doc } of files) {
             const cmid = msg.conversation_message_id;
             const attachmentRecordKey = personKey ? `personal:${JSON.stringify([peer, personKey, attachmentKey])}` : attachmentKey;
             const key = uniqueSource ? `formatted:${peer}:${cmid}` : attachmentRecordKey;
@@ -491,9 +495,12 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const question = personKey ? `Добавить в медиатеку как персональное поздравление для «${personKey}»?`
                 : 'Добавить в медиатеку для общих поздравлений?';
             const buttons = [button('Да', id, true)];
-            if (!['audio', 'link', 'text'].includes(kind)) buttons.push(button('Как звукозапись', id, true, true));
+            if (type !== 'video' && type !== 'video_message' && !['audio', 'link', 'text'].includes(kind)) {
+                buttons.push(button('Как звукозапись', id, true, true));
+            }
             buttons.push(button('Нет', id, false));
-            await reply(`${label}\n${question}`,
+            await reply(`${label}\n${question}${(kind === 'audio_file' || kind === 'video_file') && media.url
+                ? '\nПри выборе «Как звукозапись» исходный файл можно будет получить по 🎧 в чате с подарком.' : ''}`,
                 JSON.stringify({ inline: true, buttons: [buttons] }));
         }
         return found;
@@ -538,17 +545,18 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (processing) active.set(p.id, { peer, cmid: o.conversation_message_id, controller });
         let errorText = 'Не удалось сохранить запись в медиатеке. Пришлите её заново.';
         let dir, added = 0, viaPreview = false;
-        const save = (key, cmid, anchorCmid = null) => {
-            qr(`INSERT INTO voice_greetings(source_key, source_peer, source_cmid, media_kind, person_key, anchor_cmid) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(source_key) DO UPDATE SET source_cmid=excluded.source_cmid, media_kind=excluded.media_kind, anchor_cmid=excluded.anchor_cmid
-                WHERE source_peer=excluded.source_peer AND source_cmid<=0`, key, peer, cmid, item.kind, item.personKey, anchorCmid);
+        const save = (key, cmid, anchorCmid = null, stereoCmid = null) => {
+            qr(`INSERT INTO voice_greetings(source_key, source_peer, source_cmid, media_kind, person_key, anchor_cmid, stereo_cmid) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(source_key) DO UPDATE SET source_cmid=excluded.source_cmid, media_kind=excluded.media_kind,
+                    anchor_cmid=excluded.anchor_cmid, stereo_cmid=excluded.stereo_cmid
+                WHERE source_peer=excluded.source_peer AND source_cmid<=0`, key, peer, cmid, item.kind, item.personKey, anchorCmid, stereoCmid);
             added++;
         };
         const saveAudio = async (key, input, name, deferAnchor = false) => {
             const mono = join(dir, 'mono.ogg');
             await encode(input, mono, signal);
-            const { cmid, anchorCmid, duration } = await sendAudio(peer, mono, signal, name, deferAnchor);
-            save(key, cmid, anchorCmid);
+            const { cmid, anchorCmid, duration } = await sendAudio(peer, mono, signal, name, deferAnchor, item.cmid);
+            save(key, cmid, anchorCmid, item.cmid);
             trace('saved-voice', { sourceCmid: item.cmid, voiceCmid: cmid, viaPreview, duration });
             return { cmid, anchorCmid };
         };
@@ -694,14 +702,15 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     }
 
     async function cancel(o, p, peer) {
-        if (!isPrivateUser(peer, o.user_id)) return;
         const work = active.get(p.id);
+        if (!isPrivateUser(peer, o.user_id) && !(peer > 2000000000 && work?.user === o.user_id)) return;
+        if (work?.user && work.user !== o.user_id) return;
         const running = work?.peer === peer && work.cmid === o.conversation_message_id && !work.controller.signal.aborted;
         if (running) work.controller.abort();
         await answerEvent(o.event_id || o.id, o.user_id, peer, running ? 'Останавливаю обработку' : 'Обработка уже завершена');
     }
 
-    const greetingRows = (peer, cmid = null) => qa(`SELECT source_key, source_cmid, media_kind, person_key, anchor_cmid, sent_count FROM voice_greetings
+    const greetingRows = (peer, cmid = null) => qa(`SELECT source_key, source_peer, source_cmid, media_kind, person_key, anchor_cmid, sent_count, stereo_cmid FROM voice_greetings
         WHERE source_peer=? AND source_cmid>0 AND (? IS NULL OR source_cmid=?) ORDER BY source_cmid, source_key`, peer, cmid, cmid);
 
     const apiErrorCode = (err, method) => err?.message?.startsWith(method + ' ')
@@ -773,8 +782,222 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         finally { for (const key of keys) if (giftQueue.get(key) === tail) giftQueue.delete(key); }
     }
 
-    async function sendGiftMessage(params, row, choiceId = null) {
+    const validCmid = id => Number.isSafeInteger(id) && id > 0;
+
+    async function originalAttachment(peer, cmid) {
+        try {
+            const result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid });
+            const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid && !row.deleted);
+            const docs = message?.attachments?.filter(item => item?.type === 'doc');
+            if (docs?.length === 1) {
+                const attachment = giftAttachments({ attachments: docs });
+                if (attachment) return { attachment, doc: docs[0].doc };
+            }
+        } catch (err) {
+            console.error('VK voice library: original lookup:', apiErrorCode(err, 'messages.getByConversationMessageId') ?? 'unconfirmed');
+        }
+    }
+
+    const originalLogName = value => value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, ' ').slice(0, 255);
+
+    async function originalTrackArchive(peer, group, doc, title, trace, cancelSignal) {
+        let signal = AbortSignal.any([cancelSignal, AbortSignal.timeout(120000)]);
+        const maxBytes = 512 * 1024 * 1024;
+        let stage = 'download';
+        const dir = await mkdtemp(join(tmpdir(), 'lr-original-'));
+        try {
+            const input = join(dir, 'source.tgz');
+            let media = await download(doc.url, fetchMedia, input, signal, maxBytes);
+            if (media.html) {
+                const preview = await resolveVkDocPreview(input, media, doc, signal);
+                if (!preview.url) return trace('failed', { stage, reason: preview.reason });
+                media = await download(preview.url.href, fetchMedia, input, signal, maxBytes);
+                if (media.bytes !== preview.bytes) return trace('failed', { stage, reason: 'document-size-mismatch' });
+            }
+            if (media.html || media.status === 206) return trace('failed', { stage, reason: media.html ? 'html-response' : 'partial-response' });
+            trace('downloaded', { bytes: media.bytes });
+            stage = 'unpack';
+            const tar = join(dir, 'source.tar');
+            await pipeline(createReadStream(input), createGunzip(), async function* (chunks) {
+                let total = 0;
+                for await (const chunk of chunks) {
+                    if ((total += chunk.length) > maxBytes) throw new Error('Archive too large');
+                    yield chunk;
+                }
+            }, createWriteStream(tar), { signal });
+            stage = 'match';
+            let selected, matches = 0, audioTracks = 0;
+            const candidates = [];
+            for await (const track of filesFromTar(tar, signal)) {
+                if (!track.audio) continue;
+                audioTracks++;
+                if (candidates.length < 12) candidates.push(originalLogName(track.name));
+                if (!track.name.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().startsWith(title)) continue;
+                matches++;
+                selected ??= track;
+            }
+            trace('match', { audioTracks, matches, candidates, ...(matches === 1 && { selected: originalLogName(selected.name) }) });
+            if (matches !== 1) return trace('failed', { stage, reason: matches ? 'ambiguous-track' : 'track-not-found' });
+            stage = 'pack';
+            const name = selected.name.replace(/[\x00-\x1f\x7f/\\]/g, '_');
+            // Archive members cannot collide with working files or become tar options.
+            const files = await mkdtemp(join(dir, 'track-'));
+            await pipeline(createReadStream(tar, { start: selected.start, end: selected.end }), createWriteStream(join(files, name)), { signal });
+            const packed = join(dir, 'track.tgz');
+            await exec('tar', ['-czf', packed, '-C', files, '--', name], { signal });
+            const filename = name.replace(/\.[^.]+$/, '') + '.tgz';
+            trace('packed', { filename: originalLogName(filename), bytes: (await stat(packed)).size });
+            signal = cancelSignal;
+            let upload;
+            for (let attempt = 1; ; attempt++) {
+                signal.throwIfAborted();
+                stage = 'upload-server';
+                const server = await vkApi('docs.getMessagesUploadServer', { peer_id: peer, group_id: group, type: 'doc' }, signal);
+                if (!server?.upload_url) {
+                    trace('failed', { stage, reason: 'missing-upload-url' });
+                    return { uploadFailed: true };
+                }
+                stage = 'upload';
+                const form = new FormData();
+                form.append('file', await openAsBlob(packed, { type: 'application/gzip' }), filename);
+                const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(60000)]);
+                let response;
+                try {
+                    response = await fetchUpload(server.upload_url, { method: 'POST', body: form, signal: attemptSignal });
+                    if (response.ok) upload = await response.json();
+                }
+                catch (err) {
+                    signal.throwIfAborted();
+                    if (!attemptSignal.aborted && !(err instanceof TypeError || err instanceof SyntaxError)) throw err;
+                    trace('retry', { stage, status: response?.status,
+                        reason: attemptSignal.aborted ? 'timeout' : err instanceof SyntaxError ? 'invalid-upload-json' : 'network', attempt });
+                    await delay(Math.min(attempt, 10) * 1000, undefined, { signal });
+                    continue;
+                }
+                if (response.ok) {
+                    if (typeof upload?.file === 'string' && upload.file && !upload.error) break;
+                    const reason = !upload?.error ? 'missing-file-token'
+                        : ['no_file', 'no_file_no_tmp_dir', 'not saved'].includes(upload.error) ? upload.error : null;
+                    if (!reason) {
+                        trace('failed', { stage, status: response.status, reason: 'upload-rejected', attempt });
+                        return { uploadFailed: true };
+                    }
+                    trace('retry', { stage, status: response.status, reason, attempt });
+                    await delay(Math.min(attempt, 10) * 1000, undefined, { signal });
+                    continue;
+                }
+                await response.body?.cancel();
+                if ([404, 408, 429].includes(response.status) || response.status >= 500) {
+                    trace('retry', { stage, status: response.status, attempt });
+                    await delay(Math.min(attempt, 10) * 1000, undefined, { signal });
+                } else {
+                    trace('failed', { stage, status: response.status, attempt });
+                    return { uploadFailed: true };
+                }
+            }
+            stage = 'save';
+            const saved = await vkApi('docs.save', { file: upload.file, title: filename }, signal);
+            const attachment = giftAttachments({ attachments: [{ type: 'doc', doc: saved?.doc ?? saved?.[0]?.doc }] });
+            if (attachment) return attachment;
+            trace('failed', { stage, reason: 'save-not-confirmed' });
+            return { uploadFailed: true };
+        } catch (err) {
+            cancelSignal.throwIfAborted();
+            trace('failed', { stage, reason: signal.aborted ? 'timeout' : err instanceof DownloadError ? err.reason
+                : apiErrorCode(err, stage === 'save' ? 'docs.save' : 'docs.getMessagesUploadServer') ?? audioError(stage, err).message });
+            if (['upload-server', 'upload', 'save'].includes(stage)) return { uploadFailed: true };
+        } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+
+    async function sendOriginal(o, peer, group, unpay) {
+        const cmid = o.conversation_message_id;
+        if (!validCmid(cmid) || !validCmid(group) || !validCmid(peer) || !validCmid(o.user_id)
+            || !(peer > 2000000000 || isPrivateUser(peer, o.user_id))) return;
+        let ids;
+        let fallback = false;
+        const trace = (event, details) => console.log('VK original:', JSON.stringify({ peer, cmid, ...ids, event, ...details }));
+        const unavailable = reason => {
+            if (reason) trace('failed', { reason });
+            return messagesSend(peer, 'Исходное вложение недоступно.');
+        };
+        await answerEvent(o.event_id || o.id, o.user_id, peer, 'Готовлю исходное вложение…');
+        try {
+            const result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid });
+            const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid
+                && row.from_id === -group && !row.deleted);
+            const buttons = unpay(message?.keyboard)?.buttons;
+            const originals = Array.isArray(buttons) ? buttons.flat().flatMap(button => {
+                if (button?.action?.type !== 'callback') return [];
+                const payload = unpay(button.action.payload);
+                return payload?.c === 'voice:original' ? [payload] : [];
+            }) : [];
+            if (originals.length !== 1) return unavailable(message ? 'button-not-confirmed' : 'bot-message-not-confirmed');
+            const { source_peer, source_cmid, stereo_cmid } = originals[0];
+            if (!isPrivateUser(source_peer, source_peer) || !validCmid(source_cmid) || !validCmid(stereo_cmid)
+                || source_cmid === stereo_cmid || (peer < 2000000000 && peer !== source_peer)) return unavailable('invalid-source');
+            ids = { source_peer, source_cmid, stereo_cmid };
+            const current = () => q1('SELECT 1 FROM voice_greetings WHERE source_peer=? AND source_cmid=? AND stereo_cmid=?',
+                source_peer, source_cmid, stereo_cmid);
+            if (!current()) return unavailable('gift-not-found');
+            const original = await originalAttachment(source_peer, stereo_cmid);
+            if (!original) return unavailable('original-document-not-confirmed');
+            if (!current()) return unavailable('gift-changed');
+            const title = message.text?.trim();
+            const name = original.doc.title?.trim() ?? '';
+            let { attachment } = original;
+            const archive = TGZ_EXT.test(original.doc.ext ?? '') || /\.(?:tgz|tar\.gz)$/i.test(name);
+            const repack = Boolean(archive && title && !name.startsWith(title));
+            trace('decision', { title: originalLogName(title ?? ''), filename: originalLogName(name), archive, repack });
+            if (repack) {
+                const id = randomBytes(12).toString('hex');
+                const keyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary', action: {
+                    type: 'callback', label: '❌', payload: JSON.stringify({ c: 'voice:cancel', id }),
+                } }]] });
+                const progress = await messagesSend(peer, '⏳ Готовлю и загружаю архив с дорожкой…', 0, cmid, keyboard, undefined, true);
+                const progressCmid = Array.isArray(progress) && progress.find(row => row.peer_id === peer && !row.error)?.conversation_message_id;
+                if (!validCmid(progressCmid)) return unavailable('progress-not-confirmed');
+                const controller = new AbortController();
+                active.set(id, { peer, cmid: progressCmid, user: o.user_id, controller });
+                let packed;
+                try {
+                    packed = await originalTrackArchive(peer, group, original.doc, title, trace, controller.signal);
+                    controller.signal.throwIfAborted();
+                } catch (err) {
+                    if (!controller.signal.aborted) throw err;
+                    trace('cancelled');
+                    return;
+                } finally {
+                    active.delete(id);
+                    try { await deleteMessage(peer, progressCmid); }
+                    catch { trace('progress-cleanup-failed'); }
+                }
+                if (!packed) return unavailable();
+                if (!current()) return unavailable('gift-changed');
+                if (packed.uploadFailed) {
+                    fallback = true;
+                    trace('fallback', { reason: 'track-archive-upload-failed', filename: originalLogName(name) });
+                } else attachment = packed;
+            }
+            const sent = await queueSend({ peer_id: peer, random_id: randomInt(1, 2 ** 31), attachment });
+            if (!validCmid(sent)) return unavailable('send-not-confirmed');
+            trace('sent', { repack: repack && !fallback, fallback, messageId: sent });
+        } catch (err) {
+            return unavailable(apiErrorCode(err, 'messages.send') ?? apiErrorCode(err, 'messages.getByConversationMessageId') ?? 'request-failed');
+        }
+        if (fallback) await messagesSend(peer, 'Не удалось загрузить дорожку. Отправлен весь исходный архив.');
+    }
+
+    async function sendGiftMessage(params, row, choiceId = null, originals = new Map()) {
         const peer = params.peer_id;
+        const { source_peer, source_cmid, stereo_cmid } = row;
+        if (validCmid(stereo_cmid) && stereo_cmid !== source_cmid) {
+            const key = `${source_peer}:${stereo_cmid}`;
+            if (!originals.has(key)) originals.set(key, originalAttachment(source_peer, stereo_cmid));
+            if (await originals.get(key)) params.keyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary',
+                action: { type: 'callback', label: '🎧', payload: JSON.stringify({ c: 'voice:original', source_peer, source_cmid, stereo_cmid }) },
+            }]] });
+        }
+        if (choiceId !== null && !q1('SELECT 1 FROM voice_gift_choices WHERE id=?', choiceId)) throw new Error('Gift choice expired');
         if (!isPrivateUser(peer, peer)) {
             const sent = await queueSend(params);
             if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
@@ -837,17 +1060,18 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     qr('COMMIT');
                 } catch (err) { qr('ROLLBACK'); throw err; }
             }
-            const choices = qa(`SELECT c.*, g.media_kind FROM voice_gift_choices c JOIN voice_greetings g USING(source_key)
+            const choices = qa(`SELECT c.*, g.media_kind, g.stereo_cmid FROM voice_gift_choices c JOIN voice_greetings g USING(source_key)
                 WHERE c.day=? AND c.scope=? AND c.person_key=? ORDER BY c.id`, day, scope, personKey);
             const originals = new Map();
             for (const [source, batch] of Map.groupBy(choices.filter(row => !selected.has(row.source_key)), row => row.source_peer))
                 originals.set(source, await greetingAvailability(source, batch));
+            const stereo = new Map();
             for (const row of choices) {
                 const original = selected.get(row.source_key) ?? originals.get(row.source_peer)?.get(row.source_cmid);
                 if (!original || !q1('SELECT 1 FROM voice_gift_choices WHERE id=?', row.id)) continue;
                 const params = giftParams(peer, original);
                 if (!params) continue;
-                try { await sendGiftMessage(params, row, row.id); }
+                try { await sendGiftMessage(params, row, row.id, stereo); }
                 catch (err) {
                     console.error('VK voice library: gift send:', row.source_peer, row.source_cmid, apiErrorCode(err, 'messages.send') ?? 'unconfirmed');
                     continue;
@@ -871,12 +1095,6 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             }
             text += `\n${number} · ${greetingLabel(row)}${row.sent_count > 0 ? ` · ${row.sent_count}` : ''}`;
         }
-        const id = randomBytes(12).toString('hex');
-        const keyboard = JSON.stringify({ inline: true, buttons: [
-            [['👎', true], ['❌', false]].map(([label, clear]) => ({ color: 'secondary', action: {
-                type: 'callback', label, payload: JSON.stringify({ c: 'voice:list', id, clear }),
-            } })),
-        ] });
         const parts = [];
         let start = 0;
         const wireSize = items => new URLSearchParams({ format_data: JSON.stringify({ version: 1, items }) }).toString().length;
@@ -900,13 +1118,20 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             parts.push({ part, items });
         }
         const ids = [];
+        const payload = (clear, parts) => JSON.stringify({ c: 'voice:list', clear, parts });
         let firstCmid;
         for (let i = 0; i < parts.length; i++) {
             const { part, items } = parts[i];
             const last = i === parts.length - 1;
+            const blockEnd = last || payload(false, [...ids, Number.MAX_SAFE_INTEGER]).length > 255;
+            const keyboard = blockEnd ? JSON.stringify({ inline: true, buttons: [
+                [['👎', true], ['❌', false]].map(([label, clear]) => ({ color: 'secondary', action: {
+                    type: 'callback', label, payload: payload(clear, ids),
+                } })),
+            ] }) : undefined;
             const replyCmid = last ? firstCmid : undefined;
             const send = format => messagesSend(peer, part, replyCmid ? undefined : msgId, replyCmid ?? convMsgId,
-                last ? keyboard : undefined, undefined, true, format);
+                keyboard, undefined, true, format);
             let sent;
             try { sent = await send(items.length ? { version: 1, items } : undefined); }
             catch (err) {
@@ -926,24 +1151,32 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const cmid = item?.conversation_message_id;
             if (!Number.isSafeInteger(cmid) || cmid <= 0) continue;
             if (i === 0) firstCmid = cmid;
-            ids.push(cmid);
-            if (last) {
-                qr('INSERT INTO voice_list_panels(id,peer,cmid,parts) VALUES(?,?,?,?)', id, peer, cmid, JSON.stringify(ids));
-                qr('DELETE FROM voice_list_panels WHERE rowid IN (SELECT rowid FROM voice_list_panels ORDER BY rowid DESC LIMIT -1 OFFSET 1000)');
-            }
+            if (blockEnd) ids.length = 0;
+            else ids.push(cmid);
         }
     }
 
-    async function listAction(o, peer, p, splitText, group) {
-        if (!isPrivateUser(peer, o.user_id) || typeof p.id !== 'string' || typeof p.clear !== 'boolean') return;
+    async function listAction(o, peer, p, splitText, group, unpay) {
+        if (!isPrivateUser(peer, o.user_id) || typeof p.clear !== 'boolean') return;
         const cmid = o.conversation_message_id;
         if (!Number.isSafeInteger(cmid) || cmid <= 0) return;
-        const panel = q1('SELECT peer,cmid,parts FROM voice_list_panels WHERE id=?', p.id);
-        if (panel && (panel.peer !== peer || panel.cmid !== cmid)) return;
-        if (panel) qr('DELETE FROM voice_list_panels WHERE id=?', p.id);
+        if (!Array.isArray(p.parts)) return answerEvent(o.event_id || o.id, o.user_id, peer, 'Откройте новый список командой /ls.');
+        if (!validCmid(group)) return;
         await answerEvent(o.event_id || o.id, o.user_id, peer, p.clear ? 'Обновляю список' : 'Закрываю список');
+        let result;
+        try { result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid }); }
+        catch { return messagesSend(peer, 'Не удалось проверить список.'); }
+        const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid
+            && row.from_id === -group && !row.deleted);
+        const buttons = unpay(message?.keyboard)?.buttons;
+        const parts = Array.isArray(buttons) && buttons.flat().flatMap(button => {
+            if (button?.action?.type !== 'callback') return [];
+            const data = unpay(button.action.payload);
+            return data?.c === 'voice:list' && data.clear === p.clear ? [data.parts] : [];
+        });
+        if (!parts || parts.length !== 1 || !Array.isArray(parts[0]) || !parts[0].every(id => validCmid(id) && id < cmid)) return;
         let failed = false;
-        for (const id of panel ? JSON.parse(panel.parts) : [cmid]) {
+        for (const id of [...new Set(parts[0]), cmid]) {
             try { await deleteMessage(peer, id); }
             catch { failed = true; }
         }
@@ -957,7 +1190,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const cmid = anchorCmid(tag);
         if (cmid === null)
             return 'Укажи якорь из списка, например /ls #Аудиофайл4248.';
-        const matches = (await availableGreetings(peer, cmid)).filter(row => greetingAnchor(row).toLowerCase() === tag);
+        const matches = (await availableGreetings(user, cmid)).filter(row => greetingAnchor(row).toLowerCase() === tag);
         if (matches.length > 1) return 'Этому якорю соответствует несколько подарков.';
         const [row] = matches;
         if (!row) return 'Запись не найдена в медиатеке этой лички.';
@@ -1151,7 +1384,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
 
     return { offer, isTextGift: msg => giftAttachments(msg) === '' && Boolean(giftText(msg).kind),
         isRichText: msg => Boolean(giftText(msg).format || msg.attachments?.some(entry => entry?.type === 'link' && httpsUrl(entry.link?.url))),
-        confirm, cancel, list, listAction, show, play, showBinding, bindingAction, rebind, offerReply, remove, deleteAudio, sendGift };
+        confirm, cancel, list, listAction, show, play, showBinding, bindingAction, rebind, offerReply, remove, deleteAudio, sendGift, sendOriginal };
 }
 
 module.exports = { createVoiceLibrary, encodeOgg, publicLookup };

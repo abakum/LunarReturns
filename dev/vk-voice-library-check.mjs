@@ -27,7 +27,10 @@ function setup(t, opts = {}) {
         if (method === 'messages.delete') return [{ peer_id: params.peer_id, conversation_message_id: params.conversation_message_ids,
             ...((typeof opts.deleteError === 'function' ? opts.deleteError(params.conversation_message_ids) : opts.deleteError)
                 ? { error: { code: 15 } } : { response: 1 }) }];
-        if (method === 'messages.getByConversationMessageId') return opts.lookup?.(params);
+        if (method === 'messages.getByConversationMessageId') {
+            const message = opts.listMessages?.get(Number(params.conversation_message_ids));
+            return message ? { items: [message] } : opts.lookup?.({ ...params, conversation_message_ids: String(params.conversation_message_ids) });
+        }
         if (method === 'docs.getMessagesUploadServer') return { upload_url: opts.uploadServer?.(params) ?? uploadUrl };
         if (method === 'docs.save') return opts.save ?? { audio_message: { owner_id: -99, id: 3, access_key: 'key' } };
         return 1;
@@ -36,7 +39,13 @@ function setup(t, opts = {}) {
         sent.push(params);
         opts.onSend?.(params);
         calls.push(...(opts.trace ? [['text', params]] : []));
-        if (params[6]) return [{ peer_id: params[0], conversation_message_id: opts.cmid?.() ?? 60 }];
+        if (params[6]) {
+            const cmid = opts.cmid?.() ?? 60;
+            if (params[4]?.includes('voice:list')) opts.listMessages?.set(cmid, {
+                peer_id: params[0], conversation_message_id: cmid, from_id: -99, keyboard: params[4],
+            });
+            return [{ peer_id: params[0], conversation_message_id: cmid }];
+        }
         return 40;
     };
     const voiceLibrary = createVoiceLibrary({ qa: store.qa, q1, qr, vkApi, messagesSend,
@@ -51,9 +60,12 @@ function setup(t, opts = {}) {
             assert.equal(new URL(url).origin + new URL(url).pathname, uploadUrl);
             assert.equal(options.method, 'POST');
             const file = options.body.get('file');
-            assert.equal(file.name, 'greeting.ogg');
-            assert.equal(file.type, 'audio/ogg');
-            assert.equal(await file.text(), 'OggS');
+            if (opts.inspectUpload) await opts.inspectUpload(file);
+            else {
+                assert.equal(file.name, 'greeting.ogg');
+                assert.equal(file.type, 'audio/ogg');
+                assert.equal(await file.text(), 'OggS');
+            }
             return opts.upload?.(options.signal, url) ?? Response.json({ file: 'upload-ticket' });
         },
         encode: opts.encode ?? (async (input, output, signal) => {
@@ -89,8 +101,10 @@ function setup(t, opts = {}) {
         peer_id, user_id, conversation_message_id, event_id: 'evt', payload });
     return { sent, calls, rows: () => store.qa('SELECT source_key, source_peer, source_cmid FROM voice_greetings ORDER BY rowid'),
         metadata: () => store.qa('SELECT person_key, media_kind, sent_count FROM voice_greetings ORDER BY rowid').map(row => ({ ...row })),
-        seed: (key, peer, cmid, anchor = null, personKey = '', count = 0) => qr(`INSERT INTO voice_greetings
-            (source_key, source_peer, source_cmid, anchor_cmid, person_key, sent_count) VALUES(?,?,?,?,?,?)`, key, peer, cmid, anchor, personKey, count),
+        stereoCmids: () => store.qa('SELECT stereo_cmid FROM voice_greetings ORDER BY rowid').map(row => row.stereo_cmid),
+        seed: (key, peer, cmid, anchor = null, personKey = '', count = 0, stereo = null) => qr(`INSERT INTO voice_greetings
+            (source_key, source_peer, source_cmid, anchor_cmid, person_key, sent_count, stereo_cmid) VALUES(?,?,?,?,?,?,?)`,
+        key, peer, cmid, anchor, personKey, count, stereo),
         sendGift: (peer, key, date = day) => voiceLibrary.sendGift(peer, key, date),
         rebind: (reply, key, peer = owner) => voiceLibrary.rebind(peer, peer, 99, owner, reply, () => key),
         close: () => store.close(),
@@ -201,7 +215,7 @@ test('only a bare HTTPS URL becomes a clickable preview label, without a photo',
     await s.offer([], owner, owner, { text: '/ls #Ссылка5' });
     await s.sendGift(2000000001, '');
     for (const id of [6, 7, 8, 9]) await s.offer([], owner, owner, { text: `/ls #Ссылка${id}` });
-    const sends = s.calls.filter(([name]) => name === 'messages.send').map(([, { random_id, ...params }]) => params);
+    const sends = s.calls.filter(([name]) => name === 'messages.send').map(([, { random_id, keyboard, ...params }]) => params);
     const label = 'Альбом\nexample.org';
     const clickable = JSON.stringify({ version: 1, items: [{ type: 'url', offset: 0, length: label.length, url: link.link.url }] });
     assert.deepEqual(sends, [{ peer_ids: 43, message: 'Привет', format_data: JSON.stringify(format_data) },
@@ -263,7 +277,7 @@ test('reply commands offer native video without format_data, including a shorten
     const s = setup(t, { person, lookup: ({ conversation_message_ids }) => ({ items: conversation_message_ids === '7' ? [post] : [] }) });
     await s.offer([], owner, owner, { text: '/', reply_message: post });
     assert.match(s.sent.at(-1)[1], /для общих поздравлений/);
-    assert.deepEqual(JSON.parse(s.sent.at(-1)[4]).buttons[0].map(btn => btn.action.label), ['Да', 'Как звукозапись', 'Нет']);
+    assert.deepEqual(JSON.parse(s.sent.at(-1)[4]).buttons[0].map(btn => btn.action.label), ['Да', 'Нет']);
     await s.tap(s.sent.at(-1), 'Нет');
     await s.offer([], owner, owner, { text: '/Анна 2000-01-07', reply_message: { ...post, attachments: [] } });
     assert.match(s.sent.at(-1)[1], /«Анна 2000-01-07»/);
@@ -391,6 +405,8 @@ test('today delivers exact-key gifts after each anniversary and one common gift 
     await s.offer([], group, 44, { text: '/today@LunarReturnsBot' });
     assert.deepEqual(output(), [[group, 'Анна 1900_01_13'], [group, 'photo42_7'], [group, 'photo43_7'],
         [group, wedding], [group, 'photo43_9'], [group, 'Сейчас'], [group, 'photo43_11']]);
+    const giftSends = () => s.calls.filter(([method]) => method === 'messages.send').map(([, args]) => args);
+    assert.ok(giftSends().every(({ keyboard }) => keyboard === undefined));
     s.calls.length = 0;
     await s.offer([], owner, owner, { text: '/today' });
     assert.deepEqual(output(), [[owner, 'Анна 1900_01_13'], [owner, 'photo42_7'], [owner, wedding], [owner, 'Сейчас'], [owner, 'photo42_11']]);
@@ -560,7 +576,51 @@ test('today without anniversaries does not look up circles; owner ls checks save
     assert.match(s.sent.at(-1)[1], /001 · #Видеозапись7 · 3$/);
 });
 
-test('ls with an anchor shows only the matching gift without a quote in the current private chat', async t => {
+test('headphones use the original attachment from the verified bot keyboard in either chat', async t => {
+    const group = 2000000001;
+    let keyboard, destination = owner, author = -99, sourceAvailable = true, sourceLookups = 0;
+    const s = setup(t, { lookup: ({ peer_id: peer, conversation_message_ids: ids }) => {
+        if (Number(ids) === 90) return { items: [{ peer_id: destination, from_id: author, conversation_message_id: 90, keyboard }] };
+        if (Number(ids) === 5) {
+            sourceLookups++;
+            return { items: sourceAvailable ? [{ peer_id: owner, conversation_message_id: 5,
+                text: 'private caption', attachments: [{ type: 'doc', doc: { owner_id: owner, id: 101, access_key: 'archive', ext: 'tgz' } }] }] : [] };
+        }
+        return present({ peer_id: peer, conversation_message_ids: ids });
+    } });
+    const key = 'Анна 2000-01-07';
+    s.seed('audio_message:42:7', owner, 7, null, key, 0, 5);
+    s.seed('audio_message:42:8', owner, 8, null, key, 0, 5);
+    s.seed('audio_message:42:9', owner, 9, null, key);
+    const sends = () => s.calls.filter(([method]) => method === 'messages.send').map(([, params]) => params);
+    const tap = { action: { payload: JSON.stringify({ c: 'voice:original', source_peer: 43, stereo_cmid: 666 }) } };
+    await s.offer([], owner, owner, { text: '/ls #Звукозапись7' });
+    keyboard = sends().at(-1).keyboard;
+    assert.equal(JSON.parse(keyboard).buttons[0][0].action.label, '🎧');
+    await s.tapAudioDelete(tap, 90);
+    assert.deepEqual([sends().at(-1).peer_id, sends().at(-1).attachment, sends().at(-1).message], [owner, 'doc42_101_archive', undefined]);
+    destination = group;
+    sourceLookups = 0;
+    const before = sends().length;
+    await s.sendGift(group, key);
+    const gifts = sends().slice(before);
+    assert.equal(sourceLookups, 1);
+    assert.deepEqual(gifts.map(gift => Boolean(gift.keyboard)), [true, true, false]);
+    keyboard = gifts[1].keyboard;
+    await s.tapAudioDelete(tap, 90, 43, group);
+    assert.deepEqual([sends().at(-1).peer_id, sends().at(-1).attachment], [group, 'doc42_101_archive']);
+    const delivered = sends().length;
+    await s.tapAudioDelete(tap, 90, owner, owner);
+    author = 43;
+    await s.tapAudioDelete(tap, 90, 43, group);
+    author = -99;
+    sourceAvailable = false;
+    await s.tapAudioDelete(tap, 90, 43, group);
+    assert.equal(sends().length, delivered);
+    assert.deepEqual(s.metadata().map(row => row.sent_count), [1, 1, 1]);
+});
+
+test('ls with an anchor shows only the matching gift in its private chat', async t => {
     const log = t.mock.method(console, 'log', () => {});
     const response = { count: 1, items: [{ conversation_message_id: 4248, deleted: 0, is_hidden: false,
         attachments: [{ type: 'audio_message', audio_message: { owner_id: -99, id: 4, link_ogg: 'https://cdn.example/sample.ogg' } }] }] };
@@ -568,7 +628,7 @@ test('ls with an anchor shows only the matching gift without a quote in the curr
     s.seed('doc:42:100', owner, 4248);
     s.seed('doc:42:101', owner, 4249);
     s.seed('doc:43:100', 43, 4250);
-    await s.offer([], 2000000001, owner, { text: '/ls #Аудиофайл4248' });
+    await s.offer([], 2000000001, 43, { text: '/ls #Аудиофайл4248' });
     assert.deepEqual(s.calls, []);
     await s.offer([], owner, owner, { text: '/ls #Аудиофайл4250' });
     assert.deepEqual(s.calls, []);
@@ -586,6 +646,8 @@ test('ls with an anchor shows only the matching gift without a quote in the curr
     assert.equal(params.attachment, 'audio_message-99_4');
     assert.equal(params.forward, undefined);
     assert.equal(params.reply_to, undefined);
+    await s.offer([], 2000000001, owner, { text: '/ls #Аудиофайл4248' });
+    assert.equal(s.calls.at(-1)[1], params);
     assert.doesNotMatch(JSON.stringify(log.mock.calls.map(c => c.arguments)), /ls lookup response|cdn\.example\/sample\.ogg/);
 });
 
@@ -664,9 +726,9 @@ test('ls keeps links and replies to the first part after VK rejects combined for
     assert.ok(last[4]);
 });
 
-test('ls cross closes the list and dislike refreshes it even without a saved panel', async t => {
+test('ls closes and refreshes new lists but does not act on legacy buttons', async t => {
     let cmid = 60;
-    const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
+    const s = setup(t, { lookup: present, listMessages: new Map(), cmid: () => ++cmid, splitText: text => text.split('\n') });
     s.seed('doc:42:100', owner, 7, 20);
     s.seed('audio_message:42:11', owner, 11, 21);
     s.seed('doc:43:100', 43, 7, 20);
@@ -686,27 +748,30 @@ test('ls cross closes the list and dislike refreshes it even without a saved pan
     await s.tapAudioDelete(close, cmid);
     assert.equal(s.rows().length, 3);
     assert.deepEqual(deletions(), [61, 62, 63].map(id => [owner, id]));
-    const stale = button => ({ action: { payload: JSON.stringify({ ...JSON.parse(button.action.payload), id: 'stale' }) } });
+    const stale = button => ({ action: { payload: JSON.stringify({ c: 'voice:list', clear: JSON.parse(button.action.payload).clear, id: 'stale' }) } });
     const replies = s.sent.length;
     await s.tapAudioDelete(stale(close), 70);
     assert.equal(s.sent.length, replies);
     await s.tapAudioDelete(stale(dislike), 71);
-    assert.deepEqual(deletions().slice(3), [[owner, 70], [owner, 71]]);
-    assert.equal(s.sent[replies][1], 'Поздравления в медиатеке:');
-    assert.deepEqual(s.sent.slice(replies + 1, replies + 3).map(args => args[1]), ['001 · #Аудиофайл7', '002 · #Звукозапись11']);
-    assert.deepEqual(s.sent.slice(replies, replies + 3).map(args => args[7]?.items[0]?.url),
+    assert.equal(s.sent.length, replies);
+    assert.equal(deletions().length, 3);
+    await open();
+    await s.tapAudioDelete(JSON.parse(s.sent.at(-1)[4]).buttons[0][0], cmid);
+    assert.deepEqual(deletions().slice(3), [64, 65, 66].map(id => [owner, id]));
+    const refreshed = replies + 3;
+    assert.equal(s.sent[refreshed][1], 'Поздравления в медиатеке:');
+    assert.deepEqual(s.sent.slice(refreshed + 1, refreshed + 3).map(args => args[1]), ['001 · #Аудиофайл7', '002 · #Звукозапись11']);
+    assert.deepEqual(s.sent.slice(refreshed, refreshed + 3).map(args => args[7]?.items[0]?.url),
         [undefined, 'https://vk.ru/im?sel=-99&cmid=7', 'https://vk.ru/im?sel=-99&cmid=11']);
     await s.tapAudioDelete(JSON.parse(s.sent.at(-1)[4]).buttons[0][0], cmid);
-    assert.deepEqual(deletions().slice(5), [64, 65, 66].map(id => [owner, id]));
+    assert.deepEqual(deletions().slice(6), [67, 68, 69].map(id => [owner, id]));
     assert.equal(s.rows().length, 3);
 });
 
-test('ls closes every part after reopening the bot SQLite database', async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'lr-vk-list-'));
-    const db = join(dir, 'bot.db');
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    let cmid = 60;
-    const s = setup(t, { db, lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
+test('ls closes exact parts in a fresh bot without shared SQLite state', async t => {
+    const listMessages = new Map();
+    let cmid = 59;
+    const s = setup(t, { listMessages, lookup: present, cmid: () => cmid += 2, splitText: text => text.split('\n') });
     s.seed('audio_message:42:7', owner, 7);
     s.seed('audio_message:42:11', owner, 11);
     await s.offer([], owner, owner, { text: '/ls' });
@@ -714,16 +779,37 @@ test('ls closes every part after reopening the bot SQLite database', async t => 
     assert.deepEqual(s.sent.map(args => args.slice(2, 4)), [[1, 2], [1, 2], [undefined, 61]]);
     s.close();
 
-    const restarted = setup(t, { db });
+    const restarted = setup(t, { listMessages });
     await restarted.tapAudioDelete(close, cmid, 43, 43);
     await restarted.tapAudioDelete(close, cmid - 1);
-    assert.deepEqual(restarted.calls, []);
-    await restarted.tapAudioDelete(close, cmid);
-    assert.deepEqual(restarted.calls, [61, 62, 63].map(id => ['messages.delete', {
+    assert.ok(restarted.calls.every(([method]) => method !== 'messages.delete'));
+    const tampered = { action: { payload: JSON.stringify({ c: 'voice:list', clear: false, parts: [62, 64] }) } };
+    await restarted.tapAudioDelete(tampered, cmid);
+    assert.deepEqual(restarted.calls.filter(([method]) => method === 'messages.delete'), [61, 63, 65].map(id => ['messages.delete', {
         peer_id: owner, conversation_message_ids: id, delete_for_all: 1,
     }]));
-    assert.equal(restarted.rows().length, 2);
     restarted.close();
+});
+
+test('ls splits oversized callback payloads into independent blocks', async t => {
+    let cmid = Number.MAX_SAFE_INTEGER - 100;
+    const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
+    for (let i = 1; i <= 30; i++) s.seed(`track:${i}`, owner, i);
+    await s.offer([], owner, owner, { text: '/ls' });
+    let previous = [];
+    let blocks = 0;
+    for (const [i, args] of s.sent.entries()) {
+        const partCmid = Number.MAX_SAFE_INTEGER - 99 + i;
+        if (!args[4]) { previous.push(partCmid); continue; }
+        blocks++;
+        for (const { action } of JSON.parse(args[4]).buttons[0]) {
+            assert.ok(Buffer.byteLength(action.payload) <= 255);
+            assert.deepEqual(JSON.parse(action.payload).parts, previous);
+        }
+        previous = [];
+    }
+    assert.ok(blocks > 1);
+    assert.deepEqual(previous, []);
 });
 
 test('existing binding shows a quoted gift row with play and dislike controls', async t => {
@@ -852,6 +938,7 @@ test('native video messages are saved by incoming CMID without downloading or tr
     assert.deepEqual(s.sent, []);
     await s.offer([video]);
     assert.match(s.sent[0][1], /Видеозапись/);
+    assert.deepEqual(JSON.parse(s.sent[0][4]).buttons[0].map(b => b.action.label), ['Да', 'Нет']);
     await s.tap(s.sent[0], 'Нет');
     assert.deepEqual(s.rows(), []);
     await s.offer([video]);
@@ -959,21 +1046,21 @@ test('VK Music is saved and delivered as a native track without downloading it',
     await s.offer([], owner, owner, { text: '/ls #Трек2' });
     assert.equal(s.metadata()[0].sent_count, 0);
     await s.sendGift(2000000001, '');
-    const sends = s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, ...args }]) => args);
+    const sends = s.calls.filter(([method]) => method === 'messages.send').map(([, { random_id, keyboard, ...args }]) => args);
     assert.deepEqual(sends, [{ peer_ids: owner }, { peer_id: 2000000001 }].map(peer => ({ ...peer, attachment: 'audio42_101_track-key', message: 'Песня', format_data })));
     assert.ok(!s.calls.some(([method]) => method === 'fetch' || method === 'encode'));
 });
 
-test('yes keeps a downloadable original and voice keeps a video without a download URL', async t => {
+test('only video documents offer conversion; native video can still be saved', async t => {
     const s = setup(t);
     await s.offer([document(fileUrl, 'mpg')]);
     assert.deepEqual(JSON.parse(s.sent[0][4]).buttons[0].map(b => b.action.label), ['Да', 'Как звукозапись', 'Нет']);
     await s.tap(s.sent[0]);
     await s.offer([{ type: 'video', video: { owner_id: owner, id: 101 } }], owner, owner, { conversation_message_id: 3 });
-    await s.voice(s.sent.at(-1));
+    assert.deepEqual(JSON.parse(s.sent.at(-1)[4]).buttons[0].map(b => b.action.label), ['Да', 'Нет']);
+    await s.tap(s.sent.at(-1));
     assert.deepEqual(s.rows().map(r => r.source_cmid), [2, 3]);
     assert.ok(!s.calls.some(([method]) => ['fetch', 'encode', 'messages.send'].includes(method)));
-    assert.match(s.calls.at(-1)[1].message, /Сохранён оригинал/);
 });
 
 test('consented audio file is uploaded as voice and saves the returned CMID', async t => {
@@ -996,7 +1083,9 @@ test('consented audio file is uploaded as voice and saves the returned CMID', as
     const { random_id, ...send } = s.calls[6][1];
     assert.ok(random_id > 0);
     const { format_data, ...plainSend } = send;
-    assert.deepEqual(plainSend, { peer_ids: owner, attachment: 'audio_message-99_3_key', message: '🎵 Original Track' });
+    assert.deepEqual(plainSend, { peer_ids: owner, attachment: 'audio_message-99_3_key', message: '🎵 Original Track',
+        forward: JSON.stringify({ peer_id: owner, conversation_message_ids: [2], is_reply: true }) });
+    assert.deepEqual(s.stereoCmids(), [2]);
     assert.deepEqual(JSON.parse(format_data), { version: 1, items: [{ type: 'url', offset: 0, length: 17, url: monoOgg }] });
     assert.equal(s.calls.filter(c => c[0] === 'messages.send').length, 1);
     assert.equal(s.sent.filter(([, text]) => text === '#Аудиофайл50').length, 1);
@@ -1220,6 +1309,78 @@ function tgz(...entries) {
     return gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)]));
 }
 
+test('headphones repack only the matching track without transcoding it', async t => {
+    const group = 2000000001;
+    const archive = tgz(['folder/Песня.mp3', 'original stereo'], ['Первый.flac', 'other data']);
+    const payload = { c: 'voice:original', source_peer: owner, source_cmid: 7, stereo_cmid: 5 };
+    const button = { action: { type: 'callback', payload: JSON.stringify(payload) } };
+    let title = 'Песня', name = 'Подборка.tgz';
+    const uploads = [], uploadUrls = [];
+    const toasts = [];
+    let rejectUpload = false, cancelUpload = false;
+    const s = setup(t, {
+        download: () => new Response(archive), save: { doc: { owner_id: -99, id: 51 } },
+        lookup: ({ peer_id: peer, conversation_message_ids: cmid }) => {
+            assert.equal(toasts.at(-1), 'Готовлю исходное вложение…');
+            return { items: Number(cmid) === 90
+                ? [{ peer_id: peer, conversation_message_id: 90, from_id: -99, text: title, keyboard: JSON.stringify({ buttons: [[button]] }) }]
+                : [{ peer_id: peer, conversation_message_id: 5, attachments: [{ type: 'doc', doc: { id: 100, owner_id: owner, title: name, url: fileUrl, ext: 'tgz' } }] }] };
+        },
+        inspectUpload: async file => uploads.push([file.name, Buffer.from(await file.arrayBuffer())]),
+        onAnswer: (_, __, ___, text) => toasts.push(text),
+        uploadServer: () => `${uploadUrl}?attempt=${uploadUrls.length + 1}`,
+        upload: async (signal, url) => {
+            uploadUrls.push(url);
+            if (cancelUpload) {
+                const cross = JSON.parse(s.sent.at(-1)[4]).buttons[0][0];
+                assert.equal(cross.color, 'secondary');
+                await s.tapAudioDelete(cross, 60, 44, group);
+                assert.equal(signal.aborted, false);
+                await s.tapAudioDelete(cross, 60, 43, group);
+                signal.throwIfAborted();
+            }
+            if (rejectUpload) return new Response(null, { status: 415 });
+            if (uploadUrls.length === 1) return new Response(null, { status: 404 });
+            if (uploadUrls.length === 2) return Response.json({ error: 'no_file' });
+            if (uploadUrls.length === 3) return new Response('<html>upload preview</html>');
+            if (uploadUrls.length === 4) return new Response(null, { status: 504 });
+            return Response.json({ file: 'upload-ticket' });
+        },
+    });
+    s.seed('mono', owner, 7, null, '', 0, 5);
+    await s.tapAudioDelete(button, 90, 43, group);
+    const sends = () => s.calls.filter(([method]) => method === 'messages.send').map(([, args]) => [args.peer_id, args.attachment]);
+    assert.deepEqual(sends(), [[group, 'doc-99_51']]);
+    const [[filename, input]] = uploads;
+    assert.equal(filename, 'Песня.tgz');
+    assert.equal(execFileSync('tar', ['--quoting-style=literal', '-tzf', '-'], { input, encoding: 'utf8' }).trim(), 'Песня.mp3');
+    assert.equal(execFileSync('tar', ['-xOzf', '-'], { input, encoding: 'utf8' }), 'original stereo');
+    title = 'Нет совпадения';
+    await s.tapAudioDelete(button, 90, 43, group);
+    assert.equal(sends().length, 1);
+    title = 'Пе';
+    await s.tapAudioDelete(button, 90, 43, group);
+    assert.equal(sends().length, 1);
+    title = 'Песня';
+    name = 'Песня (оригинал).tgz';
+    await s.tapAudioDelete(button, 90, 43, group);
+    assert.deepEqual(sends().at(-1), [group, 'doc42_100']);
+    assert.deepEqual(uploadUrls, [1, 2, 3, 4, 5].map(attempt => `${uploadUrl}?attempt=${attempt}`));
+    assert.deepEqual(uploads, Array(5).fill(uploads[0]));
+    name = 'Подборка.tgz';
+    rejectUpload = true;
+    await s.tapAudioDelete(button, 90, 43, group);
+    assert.deepEqual(sends().at(-1), [group, 'doc42_100']);
+    assert.equal(s.sent.at(-1)[1], 'Не удалось загрузить дорожку. Отправлен весь исходный архив.');
+    assert.ok(toasts.every(text => text === 'Готовлю исходное вложение…'));
+    const delivered = sends().length;
+    cancelUpload = true;
+    await s.tapAudioDelete(button, 90, 43, group);
+    assert.equal(sends().length, delivered);
+    assert.equal(toasts.at(-1), 'Останавливаю обработку');
+    assert.equal(s.calls.at(-1)[1].conversation_message_ids, 60);
+});
+
 test('TGZ and tar.gz extract one audio file only after confirmation', async t => {
     const archive = tgz(['folder/', '', '5'], ['folder/track.mp3', 'input audio']);
     for (const [ext, title] of [['tgz', ''], ['gz', 'Greeting.TAR.GZ']]) {
@@ -1441,8 +1602,33 @@ test('SQLite migration keeps existing mono references', async t => {
     const store = createStore(path);
     try {
         assert.deepEqual({ ...store.q1('SELECT * FROM voice_greetings') }, {
-            source_key: 'doc:42:100', source_peer: 42, source_cmid: 50, stereo_cmid: null, stereo_url: null,
+            source_key: 'doc:42:100', source_peer: 42, source_cmid: 50, stereo_cmid: null,
             media_kind: '', person_key: '', sent_count: 0, anchor_cmid: null,
         });
+    } finally { store.close(); }
+});
+
+test('SQLite drops obsolete media schema without losing gift data on reopening', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-voice-cleanup-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const path = join(dir, 'voice.db');
+    const store = createStore(path);
+    try {
+        assert.equal(store.q1("SELECT name FROM sqlite_schema WHERE name='voice_list_panels'"), undefined);
+        assert.ok(!store.qa('PRAGMA table_info(voice_greetings)').some(col => col.name === 'stereo_url'));
+        store.sq().exec(`ALTER TABLE voice_greetings ADD COLUMN stereo_url TEXT;
+            CREATE TABLE voice_list_panels(id TEXT, parts TEXT);
+            INSERT INTO voice_list_panels VALUES('legacy', '[50]');
+            INSERT INTO voice_greetings(source_key,source_peer,source_cmid,stereo_cmid,stereo_url,person_key,sent_count,anchor_cmid)
+            VALUES('doc:42:100',42,50,7,'obsolete','Анна 2000-01-07',3,51);`);
+        store.close();
+        for (let i = 0; i < 2; i++) {
+            assert.equal(store.q1("SELECT name FROM sqlite_schema WHERE name='voice_list_panels'"), undefined);
+            assert.deepEqual({ ...store.q1('SELECT * FROM voice_greetings') }, {
+                source_key: 'doc:42:100', source_peer: 42, source_cmid: 50, stereo_cmid: 7,
+                media_kind: '', person_key: 'Анна 2000-01-07', sent_count: 3, anchor_cmid: 51,
+            });
+            store.close();
+        }
     } finally { store.close(); }
 });

@@ -19,12 +19,13 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     const p = unpay(o.payload);
     console.log("кнопка:", JSON.stringify(p), "peer", peerId);
     const action = p && typeof p === "object" ? p.c : p;
+    if (action === 'voice:original') return deps.voiceLibrary?.sendOriginal(o, peerId, groupId, unpay);
     if (action === 'voice:add') return deps.voiceLibrary?.confirm(o, p, peerId, ownerId);
     if (action === 'voice:cancel') return deps.voiceLibrary?.cancel(o, p, peerId, ownerId);
     if (action === 'voice:delete') return deps.voiceLibrary?.deleteAudio(o, peerId, p.reply === true);
     if (action === 'voice:play') return deps.voiceLibrary?.play(o, peerId);
     if (action === 'voice:binding') return deps.voiceLibrary?.bindingAction(o, peerId, p.action);
-    if (action === 'voice:list') return deps.voiceLibrary?.listAction(o, peerId, p, deps.splitText, groupId);
+    if (action === 'voice:list') return deps.voiceLibrary?.listAction(o, peerId, p, deps.splitText, groupId, unpay);
     if (action === 'work:cancel') return deps.cancelWorkerIndicator(o, p.id);
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;

@@ -183,7 +183,8 @@ const srv = http.createServer((req, res) => {
             if (method === 'messages.getByConversationMessageId') {
                 const ids = String(p.conversation_message_ids || '').split(',').map(Number);
                 const items = msgs.filter(m => !m.deleted && m.peer === Number(p.peer_id) && ids.includes(m.cmid))
-                    .map(m => ({ id: m.mid ?? 1, peer_id: m.peer, conversation_message_id: m.cmid, text: m.text, attachments: m.attachments }));
+                    .map(m => ({ id: m.mid ?? 1, peer_id: m.peer, conversation_message_id: m.cmid, text: m.text,
+                        from_id: m.fromBot ? -99 : USER, keyboard: m.kb || undefined, attachments: m.attachments }));
                 return json({ response: { items } });
             }
             if (method === 'messages.delete' && p.conversation_message_ids) {
@@ -399,6 +400,9 @@ async function exec(line) {
     let m;
     if ((m = line.match(/^!photo ([1-9]\d*)$/))) {
         return handleMessageText('', null, [{ type: 'photo', photo: { owner_id: CHAT, id: Number(m[1]) } }]);
+    }
+    if ((m = line.match(/^!doc ([1-9]\d*)$/))) {
+        return handleMessageText('', null, [{ type: 'doc', doc: { owner_id: CHAT, id: Number(m[1]), ext: 'mp3' } }]);
     }
     if ((m = line.match(/^!chat\s+([1-9]\d*)$/))) {
         CHAT = Number(m[1]);
