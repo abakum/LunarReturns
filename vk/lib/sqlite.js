@@ -44,6 +44,8 @@ function createStore(DB_FILE) {
         source_key TEXT NOT NULL, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_day ON voice_gift_choices(day, scope, person_key);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_source ON voice_gift_choices(source_key);
+    CREATE TABLE IF NOT EXISTS voice_list_panels(
+        id TEXT NOT NULL UNIQUE, peer INTEGER NOT NULL, cmid INTEGER NOT NULL, parts TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         // WAL: запись в разы быстрее и чтения не блокируются записью; цена —
         // при обрыве питания может откатиться последний коммит (для бота ок).

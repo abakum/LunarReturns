@@ -182,9 +182,17 @@ const srv = http.createServer((req, res) => {
             }
             if (method === 'messages.getByConversationMessageId') {
                 const ids = String(p.conversation_message_ids || '').split(',').map(Number);
-                const items = msgs.filter(m => m.peer === Number(p.peer_id) && ids.includes(m.cmid))
+                const items = msgs.filter(m => !m.deleted && m.peer === Number(p.peer_id) && ids.includes(m.cmid))
                     .map(m => ({ id: m.mid ?? 1, peer_id: m.peer, conversation_message_id: m.cmid, text: m.text, attachments: m.attachments }));
                 return json({ response: { items } });
+            }
+            if (method === 'messages.delete' && p.conversation_message_ids) {
+                const peer_id = Number(p.peer_id);
+                return json({ response: String(p.conversation_message_ids).split(',').map(Number).map(conversation_message_id => {
+                    const m = msgs.find(m => m.peer === peer_id && m.cmid === conversation_message_id && !m.deleted);
+                    if (m) m.deleted = true;
+                    return { peer_id, conversation_message_id, response: m ? 1 : 0 };
+                }) });
             }
             if (method === 'messages.getConversationMembers') {
                 return json({ response: { items: ADMIN

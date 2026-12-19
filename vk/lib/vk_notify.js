@@ -332,7 +332,6 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     const active = new Map();
     const giftQueue = new Map();
     let prunedGiftDay;
-    const lists = new Map();
     const isPrivateUser = (peer, user) => Number.isSafeInteger(peer) && peer > 0 && peer < 2000000000 && peer === user;
     const button = (label, id, accept, voice = false) => ({ color: accept && !voice ? 'positive' : 'secondary',
         action: { type: 'callback', label, payload: JSON.stringify({ c: 'voice:add', id, accept, ...(voice ? { voice } : {}) }) } });
@@ -702,7 +701,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         await answerEvent(o.event_id || o.id, o.user_id, peer, running ? 'Останавливаю обработку' : 'Обработка уже завершена');
     }
 
-    const greetingRows = (peer, cmid = null) => qa(`SELECT source_key, source_cmid, media_kind, person_key, anchor_cmid FROM voice_greetings
+    const greetingRows = (peer, cmid = null) => qa(`SELECT source_key, source_cmid, media_kind, person_key, anchor_cmid, sent_count FROM voice_greetings
         WHERE source_peer=? AND source_cmid>0 AND (? IS NULL OR source_cmid=?) ORDER BY source_cmid, source_key`, peer, cmid, cmid);
 
     const apiErrorCode = (err, method) => err?.message?.startsWith(method + ' ')
@@ -863,12 +862,14 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const remaining = await availableGreetings(peer);
         if (!remaining.length) return messagesSend(peer, 'Медиатека пуста.', msgId, convMsgId);
         let text = 'Поздравления в медиатеке:';
-        const links = [];
+        const links = new Map();
         for (const [i, row] of remaining.entries()) {
-            const number = String(i + 1);
-            if (Number.isSafeInteger(group) && group > 0) links.push({ type: 'url', offset: text.length + 1,
-                length: number.length, url: `https://vk.ru/im?sel=-${group}&cmid=${row.source_cmid}` });
-            text += `\n${number}. ${greetingLabel(row)}${row.original ? '' : ' (не удалось проверить)'}`;
+            const number = String(i + 1).padStart(3, '0');
+            if (row.original && Number.isSafeInteger(group) && group > 0) {
+                links.set(text.length + 1, { type: 'url', length: number.length,
+                    url: `https://vk.ru/im?sel=-${group}&cmid=${row.source_cmid}` });
+            }
+            text += `\n${number} · ${greetingLabel(row)}${row.sent_count > 0 ? ` · ${row.sent_count}` : ''}`;
         }
         const id = randomBytes(12).toString('hex');
         const keyboard = JSON.stringify({ inline: true, buttons: [
@@ -878,46 +879,40 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         ] });
         const parts = [];
         let start = 0;
-        let nextLink = 0;
-        const wireSize = value => new URLSearchParams({ format_data: JSON.stringify(value) }).toString().length;
-        const emptyFormatSize = wireSize({ version: 1, items: [] });
-        for (const part of splitText(text)) {
-            let lines = [], items = [], length = 0, formatSize = emptyFormatSize;
-            for (const line of part.split('\n')) {
-                const link = links[nextLink]?.offset === start ? links[nextLink++] : null;
-                let item = link && { ...link, offset: length };
-                // A comma between items is three characters in the encoded form.
-                if (item && formatSize + (items.length ? 3 : 0) + wireSize(item) - 'format_data='.length > 8700) {
-                    parts.push({ part: lines.join('\n'), items });
-                    lines = [];
-                    items = [];
-                    length = 0;
-                    formatSize = emptyFormatSize;
-                    item = { ...link, offset: 0 };
-                }
-                if (item) {
-                    formatSize += (items.length ? 3 : 0) + wireSize(item) - 'format_data='.length;
+        const wireSize = items => new URLSearchParams({ format_data: JSON.stringify({ version: 1, items }) }).toString().length;
+        for (const chunk of splitText(text)) {
+            let part = '', items = [];
+            for (const line of chunk.split('\n')) {
+                const link = links.get(start);
+                if (link) {
+                    let item = { ...link, offset: part.length ? part.length + 1 : 0 };
+                    if (items.length && wireSize([...items, item]) > 8700) {
+                        parts.push({ part, items });
+                        part = '';
+                        items = [];
+                        item = { ...link, offset: 0 };
+                    }
                     items.push(item);
                 }
-                lines.push(line);
-                length += line.length + 1;
+                part += (part ? '\n' : '') + line;
                 start += line.length + 1;
             }
-            parts.push({ part: lines.join('\n'), items });
+            parts.push({ part, items });
         }
         const ids = [];
+        let firstCmid;
         for (let i = 0; i < parts.length; i++) {
             const { part, items } = parts[i];
             const last = i === parts.length - 1;
-            const format = items.length ? { version: 1, items } : undefined;
-            const send = data => messagesSend(peer, part, msgId, convMsgId, last ? keyboard : undefined, undefined, true, data);
+            const replyCmid = last ? firstCmid : undefined;
+            const send = format => messagesSend(peer, part, replyCmid ? undefined : msgId, replyCmid ?? convMsgId,
+                last ? keyboard : undefined, undefined, true, format);
             let sent;
-            try { sent = await send(format); }
+            try { sent = await send(items.length ? { version: 1, items } : undefined); }
             catch (err) {
-                if (!format || !/^messages\.send 100:.*\bformat_data\b/i.test(err?.message || '')) throw err;
-                console.warn('VK voice library: list format rejected:', { items: items.length,
-                    jsonLength: JSON.stringify(format).length, encodedLength: wireSize(format) });
-                if (items.length > 1) {
+                if (!items.length || !/^messages\.send 100:.*\bformat_data\b/i.test(err?.message || '')) throw err;
+                if (items.length === 1) sent = await send();
+                else {
                     const middle = Math.floor(items.length / 2);
                     const offset = items[middle].offset;
                     parts.splice(i, 1,
@@ -926,29 +921,29 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     i--;
                     continue;
                 }
-                sent = await send();
             }
             const item = Array.isArray(sent) && sent.find(row => row.peer_id === peer && !row.error);
             const cmid = item?.conversation_message_id;
             if (!Number.isSafeInteger(cmid) || cmid <= 0) continue;
+            if (i === 0) firstCmid = cmid;
             ids.push(cmid);
             if (last) {
-                if (lists.size >= 1000) lists.delete(lists.keys().next().value);
-                lists.set(id, { peer, cmid, ids });
+                qr('INSERT INTO voice_list_panels(id,peer,cmid,parts) VALUES(?,?,?,?)', id, peer, cmid, JSON.stringify(ids));
+                qr('DELETE FROM voice_list_panels WHERE rowid IN (SELECT rowid FROM voice_list_panels ORDER BY rowid DESC LIMIT -1 OFFSET 1000)');
             }
         }
     }
 
     async function listAction(o, peer, p, splitText, group) {
-        if (!isPrivateUser(peer, o.user_id) || typeof p.clear !== 'boolean') return;
+        if (!isPrivateUser(peer, o.user_id) || typeof p.id !== 'string' || typeof p.clear !== 'boolean') return;
         const cmid = o.conversation_message_id;
         if (!Number.isSafeInteger(cmid) || cmid <= 0) return;
-        const panel = lists.get(p.id);
+        const panel = q1('SELECT peer,cmid,parts FROM voice_list_panels WHERE id=?', p.id);
         if (panel && (panel.peer !== peer || panel.cmid !== cmid)) return;
-        lists.delete(p.id);
+        if (panel) qr('DELETE FROM voice_list_panels WHERE id=?', p.id);
         await answerEvent(o.event_id || o.id, o.user_id, peer, p.clear ? 'Обновляю список' : 'Закрываю список');
         let failed = false;
-        for (const id of panel?.ids ?? [cmid]) {
+        for (const id of panel ? JSON.parse(panel.parts) : [cmid]) {
             try { await deleteMessage(peer, id); }
             catch { failed = true; }
         }

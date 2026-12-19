@@ -541,7 +541,7 @@ test('today without anniversaries does not look up circles; owner ls checks save
     ].filter(msg => ids.split(',').includes(String(msg.conversation_message_id))) }) });
     await s.offer([], owner, owner, { text: '/ls' });
     assert.deepEqual(s.sent, [[owner, 'Медиатека пуста.', 1, 2]]);
-    s.seed('video_message:42:7', owner, 7);
+    s.seed('video_message:42:7', owner, 7, null, '', 3);
     s.seed('audio_message:42:9', owner, 9);
     s.seed('doc:42:100:archive:0', owner, 10);
     s.seed('video_message:43:11', 43, 11);
@@ -550,14 +550,14 @@ test('today without anniversaries does not look up circles; owner ls checks save
     assert.deepEqual(s.calls, []);
     await s.offer([], owner, owner, { text: '/ls@LunarReturnsBot' });
     assert.deepEqual(s.sent[1], [owner, 'Сейчас']);
-    assert.deepEqual(s.sent[2].slice(0, 4), [owner, 'Поздравления в медиатеке:\n1. #Видеозапись7', 1, 2]);
-    assert.deepEqual(s.sent[2][7], { version: 1, items: [{ type: 'url', offset: s.sent[2][1].indexOf('1.'),
-        length: 1, url: 'https://vk.ru/im?sel=-99&cmid=7' }] });
+    assert.deepEqual(s.sent[2].slice(0, 4), [owner, 'Поздравления в медиатеке:\n001 · #Видеозапись7 · 3', 1, 2]);
+    assert.deepEqual(s.sent[2][7], { version: 1, items: [{ type: 'url', offset: s.sent[2][1].indexOf('001 ·'),
+        length: 3, url: 'https://vk.ru/im?sel=-99&cmid=7' }] });
     assert.deepEqual(s.calls, [['messages.getByConversationMessageId', { peer_id: owner, conversation_message_ids: '7,9,10' }]]);
     assert.deepEqual(s.rows().map(r => r.source_cmid), [7, 11]);
     await s.offer([], owner, owner, { text: '/ls' });
     assert.deepEqual(s.calls.at(-1), ['messages.getByConversationMessageId', { peer_id: owner, conversation_message_ids: '7' }]);
-    assert.match(s.sent.at(-1)[1], /#Видеозапись7$/);
+    assert.match(s.sent.at(-1)[1], /001 · #Видеозапись7 · 3$/);
 });
 
 test('ls with an anchor shows only the matching gift without a quote in the current private chat', async t => {
@@ -624,70 +624,47 @@ test('rm star deletes each saved original once and reports VK refusals without t
     assert.match(s.sent.at(-1)[1], /Удалено записей из медиатеки: 4.*исходных сообщений: 1.*реплик с хештегом: 1/);
 });
 
-test('ls splits link metadata at the VK limit even when the text fits in one message', async t => {
-    t.mock.method(console, 'log', () => {});
-    const s = setup(t, { lookup: present });
-    for (let i = 1; i <= 125; i++) s.seed(`gift:${i}`, owner, 4900 + i);
+test('ls keeps number links across parts and past 999 within the VK format limit', async t => {
+    const s = setup(t, { lookup: present, splitText: text => {
+        const lines = text.split('\n');
+        return [lines.slice(0, 500).join('\n'), lines.slice(500).join('\n')];
+    } });
+    for (let i = 1; i <= 1000; i++) s.seed(`gift:${i}`, owner, 4900 + i);
     await s.offer([], owner, owner, { text: '/ls' });
-    assert.ok(s.sent.map(args => args[1]).join('\n').length < 4000);
     assert.ok(s.sent.length > 1);
-    assert.ok(s.sent[0][7].items.length > 58);
     let index = 0;
-    for (const [i, args] of s.sent.entries()) {
-        const [, message, , , keyboard, , , format] = args;
-        assert.ok(JSON.stringify(format).length <= 9000);
-        assert.ok(new URLSearchParams({ format_data: JSON.stringify(format) }).toString().length <= 8700);
+    for (const [i, [, message, , , keyboard, , , format]] of s.sent.entries()) {
         assert.equal(Boolean(keyboard), i === s.sent.length - 1);
+        assert.ok(new URLSearchParams({ format_data: JSON.stringify(format) }).toString().length <= 8700);
         for (const { offset, length, url } of format.items) {
-            index++;
-            assert.equal(message.slice(offset, offset + length), String(index));
+            assert.equal(message.slice(offset, offset + length), String(++index).padStart(3, '0'));
             assert.equal(url, `https://vk.ru/im?sel=-99&cmid=${4900 + index}`);
         }
     }
-    assert.equal(index, 125);
+    assert.equal(index, 1000);
+    const [heading, ...rows] = s.sent.flatMap(args => args[1].split('\n'));
+    assert.equal(heading, 'Поздравления в медиатеке:');
+    assert.deepEqual(rows, Array.from({ length: 1000 }, (_, i) => `${String(i + 1).padStart(3, '0')} · #Звукозапись${4901 + i}`));
 });
 
-test('ls retries rejected chunks with fewer links before dropping any formatting', async t => {
-    t.mock.method(console, 'log', () => {});
-    t.mock.method(console, 'warn', () => {});
-    const delivered = [];
-    const s = setup(t, { lookup: present, onSend: args => {
-        if (args[7]?.items.length > 30) throw new Error('messages.send 100: format_data should be not more 9000 letters length');
-        delivered.push(args);
+test('ls keeps links and replies to the first part after VK rejects combined formatting', async t => {
+    let cmid = 60;
+    const s = setup(t, { lookup: present, cmid: () => ++cmid, onSend: args => {
+        if (args[7]?.items.length > 1) throw new Error('messages.send 100: invalid format_data');
     } });
-    for (let i = 1; i <= 61; i++) s.seed(`gift:${i}`, owner, 4900 + i);
+    s.seed('audio_message:42:7', owner, 7);
+    s.seed('audio_message:42:11', owner, 11);
     await s.offer([], owner, owner, { text: '/ls' });
-    assert.ok(delivered.length > 2);
-    let index = 0;
-    for (const [i, args] of delivered.entries()) {
-        assert.equal(Boolean(args[4]), i === delivered.length - 1);
-        for (const { offset, length, url } of args[7].items) {
-            index++;
-            assert.equal(args[1].slice(offset, offset + length), String(index));
-            assert.equal(url, `https://vk.ru/im?sel=-99&cmid=${4900 + index}`);
-        }
-    }
-    assert.equal(index, 61);
+    const [, first, last] = s.sent;
+    assert.equal(first[4], undefined);
+    assert.equal(first[1].slice(first[7].items[0].offset, first[7].items[0].offset + 3), '001');
+    assert.equal(last[7].items[0].offset, 0);
+    assert.equal(last[1], '002 · #Звукозапись11');
+    assert.deepEqual(last.slice(2, 4), [undefined, 61]);
+    assert.ok(last[4]);
 });
 
-test('ls retries without formatting on a rejected single link without logging the list', async t => {
-    const log = t.mock.method(console, 'log', () => {});
-    const warn = t.mock.method(console, 'warn', () => {});
-    const s = setup(t, { lookup: present, onSend: args => {
-        if (args[7]) throw new Error('messages.send 100: format_data should be not more 9000 letters length');
-    } });
-    s.seed('gift', owner, 4909);
-    await s.offer([], owner, owner, { text: '/ls' });
-    assert.equal(s.sent.length, 2);
-    assert.equal(s.sent[0][1], 'Поздравления в медиатеке:\n1. #Звукозапись4909');
-    assert.equal(s.sent[0][7].items[0].url, 'https://vk.ru/im?sel=-99&cmid=4909');
-    assert.equal(s.sent[1][1], s.sent[0][1]);
-    assert.equal(s.sent[1][7], undefined);
-    assert.ok(!log.mock.calls.some(call => call.arguments[0] === 'VK voice library: ls output'));
-    assert.equal(warn.mock.calls[0].arguments[0], 'VK voice library: list format rejected:');
-});
-
-test('ls cross closes the list and dislike refreshes it even after the panel is forgotten', async t => {
+test('ls cross closes the list and dislike refreshes it even without a saved panel', async t => {
     let cmid = 60;
     const s = setup(t, { lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
     s.seed('doc:42:100', owner, 7, 20);
@@ -716,12 +693,37 @@ test('ls cross closes the list and dislike refreshes it even after the panel is 
     await s.tapAudioDelete(stale(dislike), 71);
     assert.deepEqual(deletions().slice(3), [[owner, 70], [owner, 71]]);
     assert.equal(s.sent[replies][1], 'Поздравления в медиатеке:');
-    assert.deepEqual(s.sent.slice(replies, replies + 3).map(args => args[7]), [undefined,
-        ...[7, 11].map(cmid => ({ version: 1, items: [{ type: 'url', offset: 0, length: 1,
-            url: `https://vk.ru/im?sel=-99&cmid=${cmid}` }] }))]);
+    assert.deepEqual(s.sent.slice(replies + 1, replies + 3).map(args => args[1]), ['001 · #Аудиофайл7', '002 · #Звукозапись11']);
+    assert.deepEqual(s.sent.slice(replies, replies + 3).map(args => args[7]?.items[0]?.url),
+        [undefined, 'https://vk.ru/im?sel=-99&cmid=7', 'https://vk.ru/im?sel=-99&cmid=11']);
     await s.tapAudioDelete(JSON.parse(s.sent.at(-1)[4]).buttons[0][0], cmid);
     assert.deepEqual(deletions().slice(5), [64, 65, 66].map(id => [owner, id]));
     assert.equal(s.rows().length, 3);
+});
+
+test('ls closes every part after reopening the bot SQLite database', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-vk-list-'));
+    const db = join(dir, 'bot.db');
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    let cmid = 60;
+    const s = setup(t, { db, lookup: present, cmid: () => ++cmid, splitText: text => text.split('\n') });
+    s.seed('audio_message:42:7', owner, 7);
+    s.seed('audio_message:42:11', owner, 11);
+    await s.offer([], owner, owner, { text: '/ls' });
+    const close = JSON.parse(s.sent.at(-1)[4]).buttons[0][1];
+    assert.deepEqual(s.sent.map(args => args.slice(2, 4)), [[1, 2], [1, 2], [undefined, 61]]);
+    s.close();
+
+    const restarted = setup(t, { db });
+    await restarted.tapAudioDelete(close, cmid, 43, 43);
+    await restarted.tapAudioDelete(close, cmid - 1);
+    assert.deepEqual(restarted.calls, []);
+    await restarted.tapAudioDelete(close, cmid);
+    assert.deepEqual(restarted.calls, [61, 62, 63].map(id => ['messages.delete', {
+        peer_id: owner, conversation_message_ids: id, delete_for_all: 1,
+    }]));
+    assert.equal(restarted.rows().length, 2);
+    restarted.close();
 });
 
 test('existing binding shows a quoted gift row with play and dislike controls', async t => {
@@ -817,7 +819,10 @@ test('ls batches checks and does not mark messages missing when the API fails', 
     for (let i = 1; i <= 51; i++) s.seed(`audio_message:42:${i}`, owner, i);
     await s.offer([], owner, owner, { text: '/ls' });
     assert.deepEqual(s.calls.map(([, params]) => params.conversation_message_ids.split(',').length), [50, 1]);
-    assert.match(s.sent[0][1], /#Звукозапись50\n51\. #Звукозапись51 \(не удалось проверить\)$/);
+    assert.match(s.sent[0][1], /050 · #Звукозапись50\n051 · #Звукозапись51$/);
+    const { items } = s.sent[0][7];
+    assert.equal(items.length, 50);
+    assert.ok(items.every(({ offset, length }, i) => s.sent[0][1].slice(offset, offset + length) === String(i + 1).padStart(3, '0')));
     assert.equal(s.rows().length, 51);
 });
 
