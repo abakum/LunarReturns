@@ -1186,7 +1186,7 @@ async function sendExportFile(peerId, head, msgId, convMsgId, op, input, toFile,
 }
 
 // Повтор загрузки использует новый upload_url; docs.save повторяется при сетевом сбое.
-async function vkUploadDoc(peerId, title, content, signal, onRetry) {
+async function vkUploadDoc(peerId, title, content, signal, onRetry, backup = false) {
     const { setTimeout: delay } = require('node:timers/promises');
     // таймаут по размеру: 10 с + ~1 с на КБ, кап 60 с (7 КБ → 17 с; upload
     // ~7 КБ наблюдался за 5 с, так что запас ~3×; большой PDF получает больше)
@@ -1201,8 +1201,8 @@ async function vkUploadDoc(peerId, title, content, signal, onRetry) {
                     || /^(fetch failed|terminated)$/i.test(e.message)
                     || /^docs\.\w+ (?:HTTP (?:408|429|5\d\d)\b|(?:1|6|9|10|29):)/.test(e.message);
                 console.error("ged " + stage + " attempt", attempt, title + ":", e.message);
-                if (!transient || (!signal && attempt >= 3)) throw e;
-                onRetry?.();
+                if ((!backup && !transient) || (!signal && attempt >= 3)) throw e;
+                await onRetry?.();
                 await delay(10000, undefined, { signal });
             }
         }
@@ -1221,9 +1221,12 @@ async function vkUploadDoc(peerId, title, content, signal, onRetry) {
         throw Object.assign(new Error("docs upload: " + text.slice(0, 120)),
             { retryable: ['no_file', 'no_file_no_tmp_dir', 'not saved'].includes(result?.error) || !result?.error });
     });
-    const saved = await retry('save', () => vkApi("docs.save", { file, title }, signal));
-    const d = saved.doc || (saved[0] || {}).doc;
-    if (!d) throw new Error("docs.save: нет документа");
+    const d = await retry('save', async () => {
+        const saved = await vkApi("docs.save", { file, title }, signal);
+        const doc = saved?.doc || saved?.[0]?.doc;
+        if (!doc) throw new Error("docs.save: нет документа");
+        return doc;
+    });
     return "doc" + d.owner_id + "_" + d.id;
 }
 
@@ -1266,6 +1269,7 @@ async function parseImport(peerId, op, text) {
 }
 
 const isWorkerCancelled = error => error?.name === 'AbortError' && error.message === 'VK command cancelled';
+const lostWorkerIndicator = e => /^messages\.edit (?:15|909)\b|^messages\.edit \d+:.*\b(?:message not found|message (?:was|has been) deleted|cannot edit this message)\b/i.test(e.message);
 
 async function withWorkerIndicator(peerId, run, indicator) {
     const ctx = workerUpdates.getStore();
@@ -1300,34 +1304,52 @@ async function withWorkerIndicator(peerId, run, indicator) {
     const keyboard = JSON.stringify({ inline: true, buttons: [[{
         action: { type: 'callback', label: '❌', payload: JSON.stringify({ c: 'work:cancel', id }) }, color: 'secondary',
     }]] });
-    const job = { peerId, control, tail: Promise.resolve() };
+    const backup = indicator?.backup;
+    const job = { peerId, control, userId: indicator?.userId, tail: Promise.resolve() };
     workerIndicators.set(id, job);
-    let messageId, dots = 0, last = -Infinity, finalized = false;
+    let messageId, dots = 0, last = -Infinity, finalized = false, previousEdit = false;
     const finish = async (message, attachment) => {
         await job.tail;
         control.signal.throwIfAborted();
         if (!messageId) return false;
         const edit = vkApi('messages.edit', { peer_id: peerId, message_id: messageId, message,
-            attachment, keyboard: JSON.stringify({ inline: true, buttons: [] }) });
+            attachment, keyboard: JSON.stringify({ inline: true, buttons: [] }) }, backup ? control.signal : undefined);
         job.tail = edit.catch(() => {});
         try {
-            await edit;
-            finalized = true;
-            return true;
+            const result = await edit;
+            if (backup && result !== 1) throw new Error('VK did not confirm the backup edit');
         } catch (e) {
-            console.error('worker result edit:', e.message);
-            return false;
+            if (backup) {
+                // A retry can get this response after VK already applied the exact same edit.
+                const unchanged = previousEdit && /^messages\.edit \d+:\s*message is not modified\.?$/i.test(e.message);
+                previousEdit = true;
+                if (!unchanged) throw e;
+            } else {
+                console.error('worker result edit:', e.message);
+                return false;
+            }
         }
+        if (backup) control.signal.throwIfAborted();
+        finalized = true;
+        if (backup) workerIndicators.delete(id);
+        return true;
     };
     try {
-        messageId = await messagesSend(peerId, '⏳', indicator?.msgId, indicator?.convMsgId, keyboard);
+        const label = backup ? '🧬 Резерв прежнего дерева ⏳' : '⏳';
+        messageId = await messagesSend(peerId, label, indicator?.msgId, indicator?.convMsgId, keyboard,
+            undefined, false, undefined, backup);
+        if (backup && !messageId) throw new Error('VK did not return a backup indicator message ID');
+        control.signal.throwIfAborted();
         const result = await run(control.signal, retry => {
             if (control.signal.aborted || (retry !== true && (dots >= 8 || performance.now() - last < 2000))) return;
             last = performance.now();
-            const message = '⏳' + '.'.repeat(Math.min(++dots, 3999));
-            job.tail = job.tail.then(() => {
-                if (!control.signal.aborted) return vkApi('messages.edit', { peer_id: peerId, message_id: messageId, message, keyboard });
-            }).catch(e => console.error('worker progress:', e.message));
+            const message = label + '.'.repeat(Math.min(++dots, 4000 - label.length));
+            const edit = job.tail.then(() => {
+                if (!control.signal.aborted) return vkApi('messages.edit', { peer_id: peerId, message_id: messageId, message, keyboard },
+                    backup ? control.signal : undefined);
+            });
+            job.tail = edit.catch(e => console.error('worker progress:', e.message));
+            if (backup) return edit.catch(e => { if (lostWorkerIndicator(e)) throw e; });
         }, finish);
         return result;
     } catch (e) {
@@ -1346,6 +1368,8 @@ async function withWorkerIndicator(peerId, run, indicator) {
 async function cancelWorkerIndicator(o, id) {
     const job = workerIndicators.get(id);
     const active = job?.peerId === o.peer_id;
+    if (active && job.userId != null && job.userId !== o.user_id)
+        return answerEvent(o.event_id || o.id, o.user_id, o.peer_id, 'только инициатор операции');
     if (active) job.control.abort(new DOMException('VK command cancelled', 'AbortError'));
     await answerEvent(o.event_id || o.id, o.user_id, o.peer_id, active ? 'работа отменена' : 'работа уже завершена');
     if (active) {
@@ -1730,7 +1754,7 @@ async function deleteByCmid(peerId, cmid) {
 const SEND_GAP = 400; // мс между сообщениями
 let sendChain = Promise.resolve();
 
-function queueSend(params, replyCmid, signal) {
+function queueSend(params, replyCmid, signal, requireKeyboard) {
     const queued = LOG_VK_TIMINGS && performance.now();
     const job = sendChain.then(LOG_VK_TIMINGS ? async () => {
         const started = performance.now();
@@ -1739,18 +1763,18 @@ function queueSend(params, replyCmid, signal) {
             queue_ms: elapsedMs(queued, started) };
         let status = 'error';
         try {
-            const result = await sendWithRetry(params, signal);
+            const result = await sendWithRetry(params, signal, requireKeyboard);
             status = 'ok';
             return result;
         } finally {
             vkTiming('send_done', { ...timing, status, api_ms: elapsedMs(started) });
         }
-    } : () => sendWithRetry(params, signal));
+    } : () => sendWithRetry(params, signal, requireKeyboard));
     sendChain = job.then(() => sleep(SEND_GAP), () => sleep(SEND_GAP));
     return job;
 }
 
-async function sendWithRetry(params, signal) {
+async function sendWithRetry(params, signal, requireKeyboard) {
     for (let attempt = 1; ; attempt++) {
         signal?.throwIfAborted();
         try {
@@ -1760,7 +1784,7 @@ async function sendWithRetry(params, signal) {
                 await sleep(3000); // flood control — подождать и повторить
                 continue;
             }
-            if (e.message.includes("911") && params.keyboard) {
+            if (!requireKeyboard && e.message.includes("911") && params.keyboard) {
                 console.error("keyboard rejected (" + e.message + "):", params.keyboard);
                 await bisectKeyboard(params);
                 delete params.keyboard; // деградация: текст без клавиатуры
@@ -1875,7 +1899,7 @@ const vkApi = reqVk("lib/api").createVkApi(token, LOG_RAW);
 
 // ответ на сообщение: reply_to по глобальному id (личка) либо forward по
 // conversation_message_id (в чатах id приходит 0 — как в pinguin vk.go)
-async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment, withCmid = false, formatData) {
+async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment, withCmid = false, formatData, requireKeyboard) {
     const params = {
         [withCmid ? 'peer_ids' : 'peer_id']: peerId,
         message: text,
@@ -1889,7 +1913,7 @@ async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment
     if (attachment) params.attachment = attachment;
     if (formatData) params.format_data = JSON.stringify(formatData);
     console.log(params.attachment ? "файл отправлен" : "ответ отправлен", "peer", peerId);
-    return queueSend(params, params.forward ? convMsgId : undefined);
+    return queueSend(params, params.forward ? convMsgId : undefined, undefined, requireKeyboard);
 }
 
 let lp = null; // { server, key, ts }
@@ -2371,37 +2395,44 @@ function resolveReply(peerId, reply, withWeddingCompleteness = false) {
 }
 
 
-// резерв прежнего дерева чата файлом <имя>-old.ged (фолбэк — текстом);
-// true — выложен (или чат пуст), false — не смогли (замена отменяется)
-async function sendTreeBackup(peerId) {
-    if (!q1("SELECT xref FROM indi WHERE chat=? LIMIT 1", peerId)) return true;
-    let g;
-    try { g = await computeExport(peerId, 'gedcom', { publicExport: false }); }
-    catch (e) { if (isWorkerCancelled(e)) throw e; console.error('backup prepare:', e.message); return false; }
-    const base = fileBaseOf("Гедком-древо чата");
+// Непустая строка результата означает, что старое дерево нельзя заменять.
+async function sendTreeBackup(peerId, origin) {
+    if (!q1("SELECT xref FROM indi WHERE chat=? LIMIT 1", peerId)) return '';
+    const { setTimeout: delay } = require('node:timers/promises');
+    const caption = "🧬 Резерв прежнего дерева";
     try {
-        await messagesSend(peerId, "🧬 Резерв прежнего дерева", 0, 0, null,
-            await vkUploadDoc(peerId, base + "-old.ged", g));
-        return true;
+        await withWorkerIndicator(peerId, async (signal, progress, finish) => {
+            const g = await runExportStep(peerId, 'gedcom', { publicExport: false }, undefined, signal);
+            const attachment = await vkUploadDoc(peerId, fileBaseOf("Гедком-древо чата") + "-old.ged", g, signal, progress, !!signal);
+            if (!signal) {
+                // При catchUp Long Poll ещё не принимает кнопки.
+                if (!(await messagesSend(peerId, caption, 0, 0, null, attachment)))
+                    throw new Error('VK did not confirm the backup message');
+                return;
+            }
+            for (;;) {
+                try { await finish(caption, attachment); return; }
+                catch (e) {
+                    signal.throwIfAborted();
+                    if (lostWorkerIndicator(e)) throw e;
+                    console.error('backup publish:', e.message);
+                    await delay(10000, undefined, { signal });
+                }
+            }
+        }, { ...origin, backup: true });
+        return '';
     } catch (e) {
-        console.error("backup upload:", e.message);
-    }
-    try {
-        const parts = splitText("🧬 Резерв прежнего дерева (текстом):\n" + g);
-        for (const p of parts) await messagesSend(peerId, p);
-        return true;
-    } catch (e) {
-        console.error("backup text:", e.message);
-        return false;
+        if (isWorkerCancelled(e)) return 'Замена отменена, прежнее дерево цело';
+        console.error('backup:', e.message);
+        return '💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело';
     }
 }
 
-// замена дерева чата гедкомом; backup=true — сначала выложить прежнее
-// дерево файлом (не смогли — замена отменяется, старые данные целы).
+// замена дерева чата гедкомом только после публикации резерва.
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
-async function replaceWithGedcom(peerId, g, backup) {
-    if (backup && !(await sendTreeBackup(peerId)))
-        return { ok: false, head: "💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело" };
+async function replaceWithGedcom(peerId, g, origin) {
+    const head = await sendTreeBackup(peerId, origin);
+    if (head) return { ok: false, head };
     // одна транзакция: без неё каждый INSERT — свой коммит на диск, большое
     // древо (тысячи персон) пишется минутами
     const started = LOG_VK_TIMINGS && performance.now();

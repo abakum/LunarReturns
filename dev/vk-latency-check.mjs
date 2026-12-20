@@ -9,12 +9,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const A = 2000000001, B = 2000000002;
 const dualOnly = process.argv.includes('--dual');
 const uploadOnly = process.argv.includes('--upload-only');
+const backupOnly = process.argv.includes('--backup-only');
     const preload = 'data:text/javascript,' + encodeURIComponent(`
     const http = globalThis.fetch;
     const origin = process.env.LR_BENCH_ORIGIN;
@@ -72,7 +74,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
     const tmp = await mkdtemp(join(tmpdir(), 'lr-vk-latency-'));
     const log = [], changed = new EventEmitter(), messages = new Map();
     let origin, child, exited, ts = 1, cmid = 100, heldSend, heldUpload, docId = 0;
-    const uploadReplies = [];
+    const uploadReplies = [], saveReplies = [], publishReplies = [], importFiles = new Map();
     const add = (kind, fields = {}) => {
         const entry = { kind, ...fields, index: log.length };
         log.push(entry);
@@ -94,12 +96,14 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
+        if (importFiles.has(url.pathname)) return res.end(importFiles.get(url.pathname));
         if (url.pathname === '/upload') {
             const bytes = Buffer.concat(chunks);
             const filename = bytes.subarray(0, bytes.indexOf('\r\n\r\n')).toString().match(/filename="([^"]+)"/)?.[1];
             const file = String(++docId);
             res.on('close', () => { if (!res.writableEnded) add('upload_aborted', { file }); });
-            add('upload', { bytes: bytes.length, filename, peer: Number(url.searchParams.get('peer')), file, at: Date.now() });
+            add('upload', { bytes: bytes.length, filename, peer: Number(url.searchParams.get('peer')), file, at: Date.now(),
+                ged: filename?.endsWith('-old.ged') ? bytes.toString() : undefined });
             if (uploadReplies.length) {
                 const reply = uploadReplies.shift();
                 if (typeof reply === 'number') { res.statusCode = reply; return res.end('Gateway Timeout'); }
@@ -126,7 +130,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         case 'messages.send': {
             const peer = Number(p.get('peer_id'));
             const sent = { cmid: ++cmid, peer, text: p.get('message'), keyboard: JSON.parse(p.get('keyboard')) };
-            messages.set(`${peer}:${cmid}`, sent);
+            messages.set(`${peer}:${cmid}`, { ...sent });
             const send = () => result(sent.cmid);
             if (peer === A && heldSend === true) heldSend = send;
             else send();
@@ -139,6 +143,22 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         case 'messages.edit': {
             const m = messages.get(p.get('peer_id') + ':' + (p.get('conversation_message_id') || p.get('message_id')));
+            const backup = p.get('message') === '🧬 Резерв прежнего дерева' && p.has('attachment');
+            const publish = backup && publishReplies.shift();
+            if (publish === 'failed' || publish === 'missing' || publish === 'hold') {
+                add('backup_publish', { publish, attachment: p.get('attachment') });
+                if (publish === 'hold') {
+                    res.on('close', () => { if (!res.writableEnded) add('backup_publish_aborted'); });
+                    return;
+                }
+                if (publish === 'failed') { res.statusCode = 503; return res.end(); }
+                return json({ error: { error_code: 909, error_msg: 'Cannot edit this message' } });
+            }
+            if (backup && m?.attachment === p.get('attachment') && m.text === p.get('message')
+                && JSON.stringify(m.keyboard) === p.get('keyboard')) {
+                add('backup_publish', { publish: 'unchanged', attachment: m.attachment });
+                return json({ error: { error_code: 100, error_msg: 'Message is not modified' } });
+            }
             if (m && p.has('message')) {
                 m.text = p.get('message');
                 if (/⏳\.+$/.test(m.text)) add('progress_dots', { peer: m.peer });
@@ -150,10 +170,19 @@ async function bench(name, run, logging = true, large = false, dual = false) {
                 add('keyboard_edit', { peer: m.peer, cmid: m.cmid, keyboard: m.keyboard });
             }
             if (m && p.get('attachment')) add('attachment_edit', { peer: m.peer, cmid: m.cmid, attachments: p.get('attachment').split(',') });
+            if (backup && m) m.attachment = p.get('attachment');
+            if (publish === 'lost') {
+                add('backup_publish', { publish, attachment: p.get('attachment') });
+                return res.destroy();
+            }
             return result(1);
         }
         case 'docs.getMessagesUploadServer': return result({ upload_url: origin + '/upload?peer=' + p.get('peer_id') });
-        case 'docs.save': return result({ doc: { owner_id: -99, id: Number(p.get('file')) } });
+        case 'docs.save': {
+            if (p.get('title')?.endsWith('-old.ged')) add('backup_save', { file: p.get('file') });
+            if (saveReplies.length) return json({ error: { error_code: 100, error_msg: saveReplies.shift() } });
+            return result({ doc: { owner_id: -99, id: Number(p.get('file')) } });
+        }
         default:
             add('unexpected', { method });
             return json({ error: { error_code: 100, error_msg: 'Unexpected method: ' + method } });
@@ -209,6 +238,20 @@ async function bench(name, run, logging = true, large = false, dual = false) {
             holdSend: () => { heldSend = true; }, releaseSend: () => heldSend(),
             holdUpload: () => { heldUpload = true; }, releaseUpload: () => heldUpload(),
             failUploads: (...replies) => uploadReplies.push(...replies),
+            failSaves: (...replies) => saveReplies.push(...replies),
+            failPublication: (...replies) => publishReplies.push(...replies),
+            importFile(cmid, title, text) {
+                const path = '/import/' + cmid;
+                importFiles.set(path, text);
+                const update = message(A, cmid, '');
+                update.object.message.attachments = [{ type: 'doc', doc: { title, url: origin + path } }];
+                return update;
+            },
+            people(peer) {
+                const db = new DatabaseSync(join(tmp, 'bench.db'), { readOnly: true });
+                try { return db.prepare('SELECT name FROM indi WHERE chat=? ORDER BY name').all(peer).map(r => r.name); }
+                finally { db.close(); }
+            },
         });
         assert.equal(log.find(e => e.kind === 'unexpected' || e.kind === 'exit' || e.kind === 'child_error'), undefined);
         console.log('OK', name);
@@ -227,7 +270,105 @@ async function bench(name, run, logging = true, large = false, dual = false) {
     }
 }
 
-if (!dualOnly) await bench('document upload retries and cancellation through /html', async s => {
+if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation and publication', async s => {
+    const ged = name => `0 HEAD\n0 @I1@ INDI\n1 NAME ${name}\n1 BIRT\n2 DATE 1 JAN 1950\n0 TRLR`;
+    const backupText = '🧬 Резерв прежнего дерева';
+    const upload = e => e.filename?.endsWith('-old.ged');
+    const panel = since => s.wait('send', e => e.index >= since && e.text === backupText + ' ⏳');
+    const tap = (m, event_id, user_id = 123) => {
+        const buttons = m.keyboard.buttons.flat();
+        assert.deepEqual(buttons.map(b => [b.action.label, b.color]), [['❌', 'secondary']]);
+        return s.push({ type: 'message_event', group_id: 99, object: { peer_id: A,
+            user_id, conversation_message_id: m.cmid, event_id, payload: buttons[0].action.payload } });
+    };
+    await s.push(message(A, 1, ged('Old Person')));
+    await s.handler('handler_done', A, 1);
+    s.failUploads(503, 'bad upload', 'still unavailable');
+    s.failSaves('save failed');
+    s.failPublication('failed', 'lost');
+    await s.push(message(A, 2, ged('New Person')));
+    const m = await panel(0);
+    await s.wait('upload', upload);
+    await tap(m, 'foreign', 456);
+    assert.equal((await s.wait('toast', e => e.event_id === 'foreign')).text, 'только инициатор операции');
+    await s.push(message(B, 1, 'Other Person 1970-01-01'));
+    await s.handler('handler_done', B, 1);
+    assert.deepEqual(s.people(A), ['Old Person']);
+    await s.wait('backup_save', undefined, 40000);
+    await s.push(); // keep the held Long Poll request from timing out
+    const published = await s.wait('backup_publish', e => e.publish === 'lost', 60000);
+    assert.deepEqual(s.people(A), ['Old Person']);
+    await s.push();
+    await s.wait('backup_publish', e => e.publish === 'unchanged', 15000);
+    await s.handler('handler_done', A, 2);
+    assert.deepEqual(s.people(A), ['New Person']);
+    const uploads = s.log.filter(e => e.kind === 'upload' && upload(e));
+    assert.equal(uploads.length, 4);
+    for (const attempt of uploads) {
+        assert.match(attempt.ged, /Old Person/);
+        assert.doesNotMatch(attempt.ged, /New Person/);
+    }
+    assert.deepEqual(s.log.filter(e => e.kind === 'backup_save').map(e => e.file), [uploads[3].file, uploads[3].file]);
+    const edits = s.log.filter(e => e.kind === 'text_edit' && e.attachment === published.attachment);
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0].cmid, m.cmid);
+    assert.deepEqual(edits[0].keyboard.buttons, []);
+    await tap(m, 'stale');
+    assert.equal((await s.wait('toast', e => e.event_id === 'stale')).text, 'работа уже завершена');
+
+    for (const [id, phase] of [[3, 'delay'], [4, 'upload'], [5, 'publish'], [6, 'missing']]) {
+        const since = s.log.length;
+        if (phase === 'delay') s.failUploads('backup unavailable');
+        if (phase === 'upload') s.holdUpload();
+        if (phase === 'publish') s.failPublication('hold');
+        if (phase === 'missing') s.failPublication('missing');
+        await s.push(message(A, id, ged('Must Not Import')));
+        const pending = await panel(since);
+        const attempt = await s.wait('upload', e => e.index >= since && upload(e));
+        if (phase === 'delay') await s.wait('progress_dots', e => e.index > attempt.index);
+        if (phase === 'publish') await s.wait('backup_publish', e => e.publish === 'hold');
+        if (phase !== 'missing') {
+            await tap(pending, 'cancel-' + phase);
+            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-' + phase)).text, 'работа отменена');
+        }
+        if (phase === 'upload') {
+            await s.wait('upload_aborted', e => e.file === attempt.file, 3000);
+            s.releaseUpload();
+        }
+        if (phase === 'publish') await s.wait('backup_publish_aborted', undefined, 3000);
+        await s.handler('handler_done', A, id);
+        assert.deepEqual(s.people(A), ['New Person']);
+        assert.ok(s.log.some(e => e.index >= since && e.kind === 'send' && /замена отменена, прежнее дерево цело/i.test(e.text)));
+        await s.wait('delete', e => e.index >= since && e.id === pending.cmid);
+        assert.equal(s.log.filter(e => e.index >= since && e.kind === 'upload').length, 1);
+    }
+    for (const [id, title, contents] of [[7, 'change.ged', ged('From File')],
+        [8, 'change.ged.txt', '-Flat Parent 1950-01-01\n--Flat Child 1980-01-01']]) {
+        const since = s.log.length;
+        const before = s.people(A);
+        await s.push(s.importFile(id, title, contents));
+        await s.handler('handler_done', A, id);
+        const prompt = await s.wait('send', e => e.index >= since && e.keyboard?.buttons.flat().some(b => b.action.label === 'Да'));
+        const confirm = prompt.keyboard.buttons.flat().find(b => b.action.label === 'Да');
+        const approve = () => s.push({ type: 'message_event', group_id: 99, object: {
+            peer_id: A, user_id: 123, conversation_message_id: prompt.cmid, event_id: 'approve-' + id,
+            payload: confirm.action.payload } });
+        if (id === 8) s.failUploads('unavailable');
+        await approve();
+        const pending = await panel(since);
+        if (id === 8) {
+            await s.wait('progress_dots', e => e.index >= since);
+            await tap(pending, 'cancel-file');
+        }
+        await s.handler('handler_done', A, prompt.cmid);
+        assert.deepEqual(s.people(A), id === 8 ? before : ['From File']);
+        assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.cmid === prompt.cmid
+            && (id === 8 ? /Замена отменена/.test(e.text) : /✅ древо/.test(e.text))));
+    }
+    assert.ok(!s.log.some(e => e.text?.includes('Резерв прежнего дерева (текстом)')));
+});
+
+if (!dualOnly && !backupOnly) await bench('document upload retries and cancellation through /html', async s => {
     const ged = '0 HEAD\n0 @I1@ INDI\n1 NAME Bench Hero\n1 BIRT\n2 DATE 1 JAN 1950\n'
         + '0 @I2@ INDI\n1 NAME Other Person\n1 BIRT\n2 DATE 1 JAN 1970\n'
         + '0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n0 TRLR';
@@ -282,7 +423,7 @@ if (!dualOnly) await bench('document upload retries and cancellation through /ht
     assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.text === 'Не удалось выгрузить HTML.'));
 });
 
-if (!dualOnly && !uploadOnly) {
+if (!dualOnly && !uploadOnly && !backupOnly) {
 await bench('independent chats, ordered within chat, shared send queue', async s => {
     s.holdSend();
     await s.push(message(A, 1, '/html1'));
@@ -450,7 +591,7 @@ await bench('large focus HTML export and two commands through Long Poll', async 
 }, true, true);
 }
 
-if (!uploadOnly) for (const cancel of [null, A, B, 'command', 'bell']) await bench(cancel ? `cancel ${cancel === A ? 'running' : cancel === B ? 'queued' : cancel} VK work` : 'two simultaneous fifth-radius VK HTML exports', async s => {
+if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'bell']) await bench(cancel ? `cancel ${cancel === A ? 'running' : cancel === B ? 'queued' : cancel} VK work` : 'two simultaneous fifth-radius VK HTML exports', async s => {
     await s.push(message(A, 1, '/html1'), message(B, 1, '/html1'));
     await Promise.all([A, B].map(peer => s.handler('handler_done', peer, 1)));
     await s.push(message(A, 2, 'Bench Hero 1850-01-01'), message(B, 2, 'Second Hero 1850-01-01'));

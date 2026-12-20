@@ -516,7 +516,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (g) {
             const st = gedStats(g);
             if (st.persons || st.links) {
-                const r = await replaceWithGedcom(peerId, g, true);
+                const r = await replaceWithGedcom(peerId, g, { userId: fromId, msgId, convMsgId });
                 for (const part of splitText(r.head)) await messagesSend(peerId, part, msgId, convMsgId);
                 return;
             }

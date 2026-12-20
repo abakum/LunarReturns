@@ -40,7 +40,9 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
         assert.doesNotMatch(log, /Да, с резервом/);
         return '/' + lines[0].match(/\[(\d+)\.1\]/)[1];
     };
-    for (const scenario of ['empty', 'reject', 'success', 'fallback', 'failure', 'dateless']) {
+    const scenarios = ['empty', 'reject', 'success', 'failure', 'dateless'];
+    if (platform === 'tg') scenarios.push('fallback');
+    for (const scenario of scenarios) {
         const seed = scenario === 'empty' ? [] : [scenario === 'dateless'
             ? '-Old Parent\\n--Old Child' : '-Old Parent 1950-01-01\\n--Old Child 1980-01-01'];
         const commands = [...seed, drop];
@@ -72,10 +74,14 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
             assert.match(backup, /Old/);
             assert.doesNotMatch(backup, /New/);
             assert.match(log, /Резерв прежнего дерева/);
-        } else {
+        } else if (platform === 'tg') {
             assert.match(log, /backup upload:/);
             if (scenario === 'fallback') assert.match(log, /Резерв прежнего дерева \(текстом\)/);
             else assert.match(log, /backup text:/);
+        } else {
+            // Direct REPL (like catch-up) cannot receive cancellation while importing.
+            assert.match(log, /ged upload attempt 1.*-old\.ged/);
+            assert.doesNotMatch(log, /Резерв прежнего дерева \(текстом\)/);
         }
         console.log(platform + ' ' + ext + ' ' + scenario + ': OK');
     }

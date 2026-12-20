@@ -276,15 +276,13 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             return;
         }
         await editOrigin(o, "Идёт замена древа: " + pend.name, emptyKeyboard);
+        const origin = { userId: pend.fromId, convMsgId: o.conversation_message_id };
         // роспись .ged.txt: ЗАМЕНА дерева чата (с резервом — прежнее дерево файлом)
         if (/\.ged\.txt$/i.test(pend.name)) {
-            if (!(await sendTreeBackup(peerId))) {
-                await editOrigin(o, "💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело",
-                    emptyKeyboard);
-                return;
-            }
             const tree = await parseImport(peerId, 'parse_flat', pend.text);
             if (getSettings(peerId).trim) trimImport(tree);
+            const backupError = await sendTreeBackup(peerId, origin);
+            if (backupError) return editOrigin(o, backupError, emptyKeyboard);
             clearChatTree(peerId);
             const rep = applyTree(peerId, tree);
             const parts = splitText(treeReport(rep));
@@ -298,7 +296,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             await editOrigin(o, "Файл не добавлен: " + pend.name + " (ждём GEDCOM в UTF-8)", emptyKeyboard);
             return;
         }
-        const r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, true);
+        const r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, origin);
         const parts = splitText(r.head);
         await editOrigin(o, parts[0], emptyKeyboard);
         for (const part of parts.slice(1)) await messagesSend(peerId, part);
