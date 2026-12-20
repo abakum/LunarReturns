@@ -704,6 +704,9 @@ try {
     await hiddenPage.locator('#chart').getByText('\u{1F512}1985', { exact: true }).waitFor();
     await deceasedCard.getByText('1963', { exact: true }).waitFor();
     assert.equal(await deceasedCard.getByText('1963-', { exact: true }).count(), 0);
+    const cardDetails = async card => (await card.locator('text.details:not(.sex)').allTextContents()).map(text => text.trim()).filter(Boolean);
+    assert.deepEqual(await cardDetails(deceasedCard), ['*', '1963', '+']);
+    assert.equal(await livingCard.getByText('+', { exact: true }).count(), 0);
     await hiddenPage.getByRole('combobox').fill('живой 1963-');
     assert.deepEqual(await hiddenPage.getByRole('option').allTextContents(), ['Живой ~L 1963-']);
     await hiddenPage.getByRole('combobox').fill('без года');
@@ -716,6 +719,12 @@ try {
         const details = (await card.locator('text.details').allTextContents()).map(text => text.trim());
         assert.ok(details.some(text => date.test(text)), JSON.stringify(details));
     }
+    assert.equal(await deceasedCard.getByText('+', { exact: true }).count(), 1);
+    const bareDeath = protectedSource.replace('1 NAME Без года\n', '1 NAME Без года\n1 DEAT\n');
+    await hiddenPage.setContent(viewerHtml(bareDeath, 'Смерть без даты', 'N'));
+    const bareCard = hiddenPage.locator('#chart .indi').filter({ hasText: 'Без года' });
+    await bareCard.getByText('+', { exact: true }).waitFor();
+    assert.deepEqual(await cardDetails(bareCard), ['+']);
     await hiddenPage.close();
 
     const reader = await browser.newPage({ offline: true, hasTouch: true, viewport: { width: 390, height: 600 } });

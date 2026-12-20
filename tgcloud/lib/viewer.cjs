@@ -25,6 +25,7 @@ function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, not
     const { indis = [], fams = [] } = parseGedcom(gedcom) ?? {};
     const births = Object.fromEntries(indis
         .filter(p => p.birt?.date).map(p => [p.__xref, privacy?.hiddenBirth(p.__xref) ?? approxOut(p.birt.date, p.birt.abt)]));
+    const undatedDeaths = indis.filter(p => p.deat?.yes && !p.deat.date).map(p => p.__xref);
     const hiddenMarriages = privacy ? Object.fromEntries(fams.filter(f => f.marr?.date && privacy.hiddenMarriage(f.__xref))
         .map(f => [f.__xref, f.marr.date.slice(0, 4)])) : undefined;
     const ids = new Set([...indis.map(p => p.__xref), ...(svg ? barXrefs : [])]);
@@ -33,7 +34,8 @@ function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, not
         const key = chatPersonKey(p.name, p.d, p.abt);
         return key ? [[p.key, key]] : [];
     })) : null;
-    const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys, hiddenMarriages }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys, hiddenMarriages,
+        undatedDeaths: undatedDeaths.length ? undatedDeaths : undefined }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     const scrollbar = (id, orientation, controls, label) => `<div id="${id}" class="viewer-scroll" role="scrollbar" aria-label="${label}" aria-orientation="${orientation}" aria-controls="${controls}" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" tabindex="0" hidden="hidden"><div class="scroll-thumb"></div></div>`;
     return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

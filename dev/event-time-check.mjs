@@ -80,20 +80,34 @@ check('DEAT Y uses the earlier end of the birth and import limits', () => {
     assert.equal(mskGedcom(ged, 2025).indis[1].deat.date, '2026-01-01');
 });
 
-check('explicit DEAT and derived BURI dates take precedence over DEAT Y', () => {
+check('bare DEAT and DEAT Y have the same meaning even without a birth date', () => {
+    const person = marker => parseGedcom(['0 HEAD', '0 @I5006@ INDI', '1 _UID 2ADETdgtH4',
+        '1 NAME Anatoly /Mitets/', '2 GIVN Anatoly', '1 SEX M', marker, '1 FAMS @F900@', '0 TRLR'].join('\n'));
+    const yes = person('1 DEAT Y');
+    for (const marker of ['1 DEAT', '1 DEAT \t  ']) {
+        assert.deepEqual(person(marker), yes);
+        assert.equal(mskGedcom(person(marker), 2026).indis[0].deat.abt, DEAT_Y_ABT);
+    }
+    for (const marker of ['', '1 DEAT N']) {
+        const death = mskGedcom(person(marker), 2026).indis[0].deat;
+        assert.ok(!death?.yes && !death?.date && death?.abt !== DEAT_Y_ABT);
+    }
+});
+
+check('explicit DEAT and derived BURI dates take precedence over undated death', () => {
     const ged = parseGedcom([
         '0 HEAD',
         '0 @EXPLICIT@ INDI', '1 NAME Explicit', '1 BIRT', '2 DATE 1900',
-        '1 DEAT Y', '2 DATE 28 FEB 1950', '3 TIME 14:32', '1 BURI', '2 DATE 3 MAR 1950',
+        '1 DEAT', '2 DATE 28 FEB 1950', '3 TIME 14:32', '1 BURI', '2 DATE 3 MAR 1950',
         '0 @BURI@ INDI', '1 NAME Buried', '1 BIRT', '2 DATE 1900',
-        '1 DEAT Y', '2 DATE unknown', '1 BURI', '2 DATE ABT MAR 1950',
+        '1 DEAT', '2 DATE unknown', '1 BURI', '2 DATE ABT MAR 1950',
         '0 @NONE@ INDI', '1 NAME Unspecified', '1 BIRT', '2 DATE 1900', '1 DEAT', '2 PLAC Town',
         '0 @BOUND@ INDI', '1 NAME Prior import', '1 BIRT', '2 DATE 1980', '1 DEAT Y', '2 DATE BEF 2027', '0 TRLR',
     ].join('\n'));
     const [explicit, buried, none, bound] = mskGedcom(ged, 2040).indis;
     assert.deepEqual([explicit.deat.date, explicit.deat.srcH, explicit.deat.srcM], ['1950-02-28', 14, 32]);
     assert.deepEqual([buried.deat.date, buried.deat.abt], ['1950-03-01', 4]);
-    assert.ok(!none.deat?.date);
+    assert.deepEqual([none.deat.date, none.deat.abt], ['2000-01-01', DEAT_Y_ABT]);
     assert.equal(none.deat.plac, 'Town');
     assert.deepEqual([bound.deat.date, bound.deat.abt], ['2027-01-01', 11]);
 });
@@ -117,9 +131,11 @@ check('flat text preserves undated death and its place without printing the boun
     for (const r of [row, { ...row, d: undefined, nameOnly: true }]) {
         const text = flatTreeText([r], []);
         assert.doesNotMatch(text, /2000/);
-        assert.match(text, /\^Смерть: Y\^Смерть: \(Town\)/);
-        const parsed = parseTreeLine(text);
-        assert.deepEqual([parsed.rec.dabt, parsed.rec.plac2, parsed.note], [DEAT_Y_ABT, 'Town', row.note]);
+        assert.match(text, /\^Смерть:\^Смерть: \(Town\)/);
+        for (const marker of ['Смерть:', 'Смерть: Y', 'Умер:', 'Умер: Y']) {
+            const parsed = parseTreeLine(text.replace('^Смерть:', '^' + marker));
+            assert.deepEqual([parsed.rec.dabt, parsed.rec.plac2, parsed.note], [DEAT_Y_ABT, 'Town', row.note]);
+        }
     }
     const text = flatTreeText([{ ...row, dabt: 11 }], []);
     assert.match(text, /2000< \(Town\)/);

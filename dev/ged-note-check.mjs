@@ -290,7 +290,7 @@ if (typeof P.gedNoteLines !== 'function') {
                 }
                 assert.match(text, /1 TITL Duke\n1 TITL Count/);
                 assert.match(text, /1 BURI\n2 PLAC Cemetery\n2 NOTE stone/);
-                assert.match(text, /1 DEAT\n2 CAUS unknown/);
+                assert.match(text, /1 DEAT Y\n2 CAUS unknown/);
                 assert.equal(text.match(/^3 MAP$/gm)?.length, 3);
                 assert.equal(text.match(/^1 MARR$/gm)?.length, 2);
                 await api.importGedcom(id, restored);

@@ -342,6 +342,8 @@ function checkHiddenExports() {
         assert.match(text, /2 DATE EST 4 MAR 1736\n1 NOTE PUBLICANCESTOR/);
         assert.match(text, /2 DATE 5 MAY 1756\n1 NOTE PUBLICOLDFAMILY/);
         assert.match(text, /2 CAUS Public cause/);
+        assert.equal(byId('CAUSE').deat.yes, true);
+        assert.equal(byId('CAUSE').deat.date, undefined);
         assert.doesNotMatch(text, /^2 DATE (?:\w+ )?\d{4}-$/m);
         assert.doesNotMatch(text, exact);
     };
@@ -445,7 +447,7 @@ function checkHiddenExports() {
         assert.deepEqual(parsedFlat.errors, []);
         const livingRow = parsedFlat.persons.find(p => p.rec.n.startsWith('Живой') && p.rec.abt === 2);
         assert.deepEqual([livingRow.rec.d, livingRow.rec.plac], ['2000-01-01', 'UTC+5']);
-        assert.match(flat, /Смерть: Y/);
+        assert.match(flat, /\^Смерть:(?=\^|\r?$)/m);
         assert.match(flat, /2018= \(Wedding Town\)/);
         assert.match(flat, /Предок без даты(?: ~OLDEST)? 1736-03-04~[^\n]*PUBLICANCESTOR/);
         assert.match(flat, /Оценочный год 1234~(?:\s|$)/);
@@ -474,9 +476,14 @@ function checkHiddenExports() {
         const backup = run(platform, 'hide-backup', [`!ged ${source}`, '/2 2'], '', resume);
         assert.equal(backup.files.find(f => f.name.endsWith('-old.ged'))?.bytes.toString(), full);
         const fallback = run(platform, 'hide-backup-fallback', [`!ged ${source}`, '/2 2'], 'backup', { ...resume, backupFailure: 'document', vkWait: 6000 });
-        assert.match(texts(fallback), /Резерв прежнего дерева \(текстом\)/);
-        assert.match(texts(fallback), /1 JAN 2000\n3 TIME 00:47/);
-        assert.match(texts(fallback), /PRIVATEPERSON/);
+        if (platform === 'tg') {
+            assert.match(texts(fallback), /Резерв прежнего дерева \(текстом\)/);
+            assert.match(texts(fallback), /1 JAN 2000\n3 TIME 00:47/);
+            assert.match(texts(fallback), /PRIVATEPERSON/);
+        } else {
+            assert.match(texts(fallback), /замена отменена, прежнее дерево цело/);
+            assert.doesNotMatch(texts(fallback), /Резерв прежнего дерева \(текстом\)|PRIVATEPERSON/);
+        }
         const restored = run(platform, 'hide-disabled', ['/start', '>2 /hIdE0@lunarreturns_bot', '/start', '/gedcom', '/links'], '', resume);
         assert.match(texts(restored), /\(hide=1\)[\s\S]*\(hide=0\)/);
         assert.equal(attachment(restored, '.ged').bytes.toString(), full);
@@ -870,7 +877,7 @@ for (const platform of ['tg', 'vk']) {
         const book = result.files.find(f => f.name.endsWith('.epub'));
         assert.ok(book, result.log);
         const data = readBook(book);
-        assert.match(data.gedcom, /1 NAME Петров[\s\S]*2 PLAC\n3 MAP\n4 LATI N48\.466825\n4 LONG E33\.821283\n2 NOTE birthnote\n1 DEAT\n2 CAUS fever/);
+        assert.match(data.gedcom, /1 NAME Петров[\s\S]*2 PLAC\n3 MAP\n4 LATI N48\.466825\n4 LONG E33\.821283\n2 NOTE birthnote\n1 DEAT Y\n2 CAUS fever/);
         const row = Object.values(data.annotations).flat().find(row => row.hero && row.text.includes('Петров'));
         assert.doesNotMatch(row.text, /https:\/\//);
         assert.deepEqual(row.links.map(l => [row.text.slice(l.start, l.end), l.href]), [
@@ -1022,7 +1029,9 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(htmlOnly.bytes.equals(mixedHtml.bytes), 'PDF and EPUB flags must not affect standalone HTML');
     const { gedcom, heroXref, annotations, births, keys, xhtml } = readBook(formats.files.find(f => f.name.endsWith('.epub')));
     assert.match(xhtml, /<svg[^>]*\bid="life-chart"/);
-    assert.deepEqual(mixedHtml.data, { gedcom, heroXref, annotations, births, keys });
+    const undatedDeaths = parseGedcom(gedcom).indis.filter(p => p.deat?.yes && !p.deat.date).map(p => p.__xref);
+    assert.deepEqual(mixedHtml.data, { gedcom, heroXref, annotations, births, keys,
+        ...(undatedDeaths.length ? { undatedDeaths } : {}) });
     assert.ok(Object.values(births).includes('1754-09-20'));
     assert.equal(gedcom, outputs[platform]);
     assert.equal(heroXref, null);

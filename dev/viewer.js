@@ -241,7 +241,9 @@ try {
         return { id, label, searchable: [normalize(label), normalize(marker)] };
     }
     // Strip display-only fields before Topola measures cards. The original GEDCOM stays embedded.
+    const undatedDeaths = new Set(input.undatedDeaths);
     for (const person of data.indis) {
+        if (undatedDeaths.has(person.id)) (person.death ??= {}).confirmed = true;
         delete person.images;
         for (const event of [person.birth, person.death, ...(person.events || [])]) if (event) delete event.place;
         const name = [person.firstName, person.lastName].filter(Boolean).join(' ');
