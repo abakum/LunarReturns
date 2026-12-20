@@ -330,7 +330,7 @@ function anchorCmid(tag) {
 }
 
 function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answerEvent,
-    fetchMedia = fetchPublicMedia, fetchUpload = fetch, encode = encodeOgg }) {
+    fetchMedia = fetchPublicMedia, fetchUpload = fetch, encode = encodeOgg, pickGiftIndex = randomInt }) {
     const pending = new Map();
     const active = new Map();
     const giftQueue = new Map();
@@ -1043,7 +1043,17 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                     const original = originals.get(row.source_peer).get(row.source_cmid);
                     if (eligible(row, original)) { choices.push(row); selected.set(row.source_key, original); }
                 }
-                if (!choices.length) for (const row of rows.slice(fresh.length)) {
+                let end = fresh.length;
+                if (!choices.length) for (let i = fresh.length; i < rows.length; i++) {
+                    // Sample without replacement within a count tier, never ahead of a lower count.
+                    if (i === end) {
+                        while (end < rows.length && rows[end].sent_count === rows[i].sent_count) end++;
+                    }
+                    if (end - i > 1) {
+                        const j = pickGiftIndex(i, end);
+                        [rows[i], rows[j]] = [rows[j], rows[i]];
+                    }
+                    const row = rows[i];
                     const status = await greetingAvailability(row.source_peer, [row]);
                     const original = status.get(row.source_cmid);
                     if (eligible(row, original)) { choices.push(row); selected.set(row.source_key, original); break; }

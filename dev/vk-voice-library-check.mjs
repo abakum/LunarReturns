@@ -49,6 +49,7 @@ function setup(t, opts = {}) {
         return 40;
     };
     const voiceLibrary = createVoiceLibrary({ qa: store.qa, q1, qr, vkApi, messagesSend,
+        pickGiftIndex: opts.pickGiftIndex ?? (start => start),
         answerEvent: async (...args) => opts.onAnswer?.(...args),
         fetchMedia: async (url, options) => {
             calls.push(['fetch', String(url)]);
@@ -416,6 +417,23 @@ test('today delivers exact-key gifts after each anniversary and one common gift 
     assert.equal(s.calls.length, 6);
     assert.ok(s.calls.every(([method]) => method === 'text'));
     assert.deepEqual(s.metadata().map(row => row.sent_count), [2, 1, 2, 1, 0, 2, 1, 0]);
+});
+
+test('rotation samples among equal counts once per day without changing list order', async t => {
+    const draws = [];
+    const s = setup(t, { lookup: present, pickGiftIndex: (start, end) => { draws.push([start, end]); return end - 1; } });
+    s.seed('a', owner, 7);
+    s.seed('b', owner, 8);
+    s.seed('c', owner, 9, null, '', 2);
+    await s.sendGift(2000000001, '');
+    await s.sendGift(2000000002, '');
+    await s.sendGift(2000000001, '', '2026-01-08');
+    assert.deepEqual(draws, [[0, 2]]);
+    assert.deepEqual(s.calls.filter(([method]) => method === 'messages.send').map(([, p]) => p.attachment),
+        ['photo42_8', 'photo42_8', 'photo42_7']);
+    await s.offer([], owner, owner, { text: '/ls' });
+    assert.deepEqual(s.sent.at(-1)[1].split('\n').slice(1),
+        ['001 · #Звукозапись7 · 1', '002 · #Звукозапись8 · 1', '003 · #Звукозапись9 · 2']);
 });
 
 test('concurrent group deliveries pick the same gift, advancing rotation on the next day', async t => {
