@@ -65,13 +65,13 @@ const {
 // Канон — tgcloud/lib/astro.cjs (план .kilo/plans/20261107-shared-modules-plan.md): его же импортирует
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 let replDate, replHour;
-const { TZ_MS, la, ageSuffix, nowText } = reqLib("astro");
+const { TZ_MS, nowText } = reqLib("astro");
 
 // ============================== TEXT (общий модуль) ==============================
 // Канон примерных дат — tgcloud/lib/text.cjs (approxOut): его же импортирует
 // ТГ-копия через ESM-шим; юбилейные тексты (jubileeText) платформенные —
 // остаются в копиях (ТГ: tg-spoiler/htmlEsc, ВК: plain).
-const { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, findShownRecord, resolveReplyRecord } = reqLib("text");
+const { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, resolveReplyRecord } = reqLib("text");
 const { normalizeSettings, settingPatch } = reqLib("settings");
 const { graftError } = reqLib("flat");
 
@@ -84,23 +84,6 @@ const {
 
 
 // ============================== ВЫВОД ==============================
-
-function jubileeText(rec, note, detail = false) {
-    const hasTime = rec.h !== undefined && rec.m !== undefined;
-    // дата — по новому стилю с суффиксом (приблизительные — через approxOut);
-    // хранение и экспорт остаются старым стилем (см. newStyleDate). Даты, где
-    // стили различаются (≤ 1918-02-13), печатаются с разделителями `_`:
-    // скопипащенная шапка-триггер разбирается как новый стиль (см.
-    // parseDateGroups) и находит ту же запись, а не плодит дубль
-    const sd = newStyleDate(rec.d), sdd = rec.dd ? newStyleDate(rec.dd) : rec.dd;
-    const [y, mo, d] = sd.split("-").map(Number);
-    const t = new Date(Date.UTC(y, mo - 1, d, rec.h !== undefined ? rec.h : 12, rec.m !== undefined ? rec.m : 0, 0));
-    const head = rec.n + " " + eventDate(rec.d, rec.abt || rec.mabt || 0) + (hasTime ? " " + String(rec.h).padStart(2, "0") + ":" + String(rec.m).padStart(2, "0") : "")
-        + (sdd ? " " + eventDate(rec.dd, rec.dabt || 0) : "")
-        + ageSuffix(rec.n, sd, sdd)
-        + (note ? "\n" + note : "");
-    return head + "\n" + la(t, detail).join("\n");
-}
 
 // ============================== STORE (SQLite, xref-дерево) ==============================
 // Источник истины — дерево чата с идентичностью по xref (как в гедкоме):
@@ -1682,7 +1665,7 @@ function bellKeyboard() {
     return JSON.stringify({ inline: true, buttons: [[mk("🔔", { c: "bell" }), mk("🧬", { c: "tree" }), mk("-+=", { c: "flat" }), mk("❌", { c: "close" })]] });
 }
 
-const snackbar = text => JSON.stringify({ type: "show_snackbar", text });
+const snackbar = text => JSON.stringify({ type: "show_snackbar", text: text?.trim() ? text : 'Готово' });
 
 async function answerEvent(eventId, userId, peerId, text) {
     // тост — косметика: ВК отвечает 100 invalid event_id на повторный/старый
@@ -1833,6 +1816,7 @@ async function catchUp(startAt) {
     const peers = qa("SELECT DISTINCT chat AS c FROM indi UNION SELECT DISTINCT chat AS c FROM links").map(r => r.c);
     const lastSeen = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
     for (const peer of peers) {
+        if (!groupAllowed(peer)) continue;
         let items;
         try {
             const res = await vkApi("messages.getHistory", { peer_id: peer, count: 200 });
@@ -1918,7 +1902,107 @@ async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment
 
 let lp = null; // { server, key, ts }
 let groupId = GROUP_ID;
+let groupScreenName;
 let ownerId = 0; // создатель сообщества (role=creator), 0 — неизвестен
+let enforceGroupApproval = false;
+const isVkGroup = peer => Number.isSafeInteger(peer) && peer > 2000000000;
+function vkProfileWarning(method, id, reason) {
+    console.warn(`VK group approval: ${method} ${id}: ${reason}`);
+}
+function vkProfileError(err) {
+    return /^\S+ ((?:HTTP )?\d+)/.exec(err?.message)?.[1] ?? err?.name ?? 'error';
+}
+async function vkApprovalTitle(id) {
+    const method = 'messages.getConversationsById';
+    try {
+        const r = await vkApi(method, { peer_ids: id });
+        const title = r?.items?.[0]?.chat_settings?.title;
+        if (typeof title === 'string' && title.trim()) return title.replace(/\s+/g, ' ').trim().slice(0, 200);
+        vkProfileWarning(method, id, Array.isArray(r?.items) && !r.items.length
+            ? 'no conversation returned' : 'response has no chat_settings.title');
+    } catch (err) { vkProfileWarning(method, id, vkProfileError(err)); }
+}
+const { createGroupApproval } = reqLib('group-approval');
+const groupApproval = createGroupApproval({
+    owner: () => ownerId,
+    bot: () => ({ id: groupId, username: groupScreenName || `club${groupId}` }),
+    get(id) {
+        const row = q1('SELECT * FROM group_access WHERE peer=?', id);
+        return row && { id, status: row.status, inviterId: row.inviter_id, messageId: row.prompt_cmid };
+    },
+    pending({ id, inviterId }, joined) {
+        qr(`INSERT INTO group_access(peer,status,inviter_id) VALUES (?,'pending',?) ON CONFLICT(peer)
+            ${joined ? "DO UPDATE SET status='pending', inviter_id=excluded.inviter_id, prompt_cmid=NULL" : 'DO NOTHING'}`,
+        id, Number.isSafeInteger(inviterId) && inviterId > 0 ? inviterId : null);
+    },
+    savePrompt: (id, cmid) => qr('UPDATE group_access SET prompt_cmid=? WHERE peer=?', cmid, id),
+    decide: (id, status, cmid) => qr(`UPDATE group_access SET status=? WHERE peer=? AND status='pending' AND prompt_cmid=?`,
+        status, id, cmid).changes > 0,
+    async describe({ id, inviterId }) {
+        const info = { inviterUsername: Number.isSafeInteger(inviterId) && inviterId > 0 ? `id${inviterId}` : undefined };
+        info.title = await vkApprovalTitle(id);
+        if (info.inviterUsername) {
+            try {
+                const users = await vkApi('users.get', { user_ids: inviterId, fields: 'screen_name' });
+                const name = Array.isArray(users) && users.find(user => user.id === inviterId)?.screen_name;
+                if (name) info.inviterUsername = name;
+                else vkProfileWarning('users.get', inviterId, 'response has no screen_name');
+            } catch (err) { vkProfileWarning('users.get', inviterId, vkProfileError(err)); }
+        }
+        return info;
+    },
+    async send(owner, id, text, buttons) {
+        const keyboard = JSON.stringify({ inline: true, buttons: [buttons.map(({ label, approved }) => ({
+            color: 'secondary', action: { type: 'callback', label, payload: JSON.stringify({ c: 'group:approve', peer: id, approved }) },
+        }))] });
+        try {
+            const sent = await messagesSend(owner, text, undefined, undefined, keyboard, undefined, true, undefined, true);
+            return Array.isArray(sent) && sent.find(item => item.peer_id === owner && !item.error)?.conversation_message_id;
+        } catch { console.warn('VK group approval: could not notify owner', id); }
+    },
+    answer: (event, toast) => answerEvent(event.id, event.userId, event.chatId, toast),
+    welcome(id, event) {
+        return byPeer(id, async () => {
+            if (!q1("SELECT 1 FROM group_access WHERE peer=? AND status='approved' AND prompt_cmid=?", id, event.messageId)) return;
+            try {
+                const sent = await messagesSend(id, helpText(getSettings(id)), undefined, undefined, bellKeyboard(), undefined, true);
+                if (Array.isArray(sent) && sent.some(item => item.peer_id === id && !item.error
+                    && Number.isSafeInteger(item.conversation_message_id) && item.conversation_message_id > 0)) return true;
+                vkProfileWarning('messages.send', id, 'welcome not confirmed');
+            } catch (err) { vkProfileWarning('messages.send', id, vkProfileError(err)); }
+        });
+    },
+    async clear(event, decision, id) {
+        try {
+            const message = await cmidText(event.chatId, event.messageId);
+            if (!message) throw new Error('Original approval message is unavailable');
+            await vkApi('messages.edit', { peer_id: event.chatId, conversation_message_id: event.messageId,
+                message: `${message}\n\n${decision}`, keyboard: JSON.stringify({ inline: true, buttons: [] }) });
+        }
+        catch { console.warn('VK group approval: could not remove keyboard', id); }
+    },
+    async leave(id) {
+        try { await vkApi('messages.removeChatUser', { chat_id: id - 2000000000, member_id: -groupId }); }
+        catch { console.warn('VK group approval: could not leave conversation', id); }
+    },
+    joinedLog: event => console.log('VK: group joined', JSON.stringify(event)),
+});
+const groupAllowed = peer => !enforceGroupApproval || !isVkGroup(peer)
+    || groupApproval.allowed(peer);
+
+async function routeGroupAccess(type, payload, peer) {
+    if (!enforceGroupApproval) return false;
+    if (type === 'message_event') {
+        const p = unpay(payload.payload);
+        return groupApproval.tap({ id: payload.event_id, chatId: peer, userId: payload.user_id, messageId: payload.conversation_message_id },
+            p?.c === 'group:approve' ? { groupId: isVkGroup(p.peer) ? p.peer : NaN, approved: p.approved } : null, !groupAllowed(peer));
+    }
+    const invited = type === 'message_new' && isVkGroup(peer) && groupId > 0
+        && payload.action?.type === 'chat_invite_user' && payload.action.member_id === -groupId;
+    if (!invited && groupAllowed(peer)) return false;
+    if (!invited && (type !== 'message_new' || payload.out || !(payload.from_id > 0))) return true;
+    return !await groupApproval.observe({ id: peer, inviterId: invited ? payload.from_id : undefined }, invited);
+}
 
 // админ беседы или создатель сообщества; кэш на 5 минут
 const adminCache = new Map();
@@ -1953,15 +2037,17 @@ async function initOwner() {
 
 async function longPollInit() {
     // как в pinguin (NewLongPollCommunity): группа из токена через groups.getById
-    if (!groupId) {
+    if (!groupId || !groupScreenName) {
         try {
-            const r = await vkApi("groups.getById", {});
-            const g = (r.groups && r.groups[0]) || (r.items && r.items[0]);
-            if (g && g.id) {
+            const r = await vkApi("groups.getById", groupId ? { group_id: groupId } : {});
+            const g = (r.groups && r.groups[0]) || (r.items && r.items[0]) || (Array.isArray(r) && r[0]);
+            if (g?.id && (!groupId || g.id === groupId)) {
+                if (!groupId) console.log("группа из токена:", g.id);
                 groupId = g.id;
-                console.log("группа из токена:", groupId);
-            }
-        } catch (e) { /* укажем VK_GROUP_ID по ошибке ниже */ }
+                if (typeof g.screen_name === 'string' && g.screen_name) groupScreenName = g.screen_name;
+                else vkProfileWarning('groups.getById', groupId, 'response has no screen_name');
+            } else vkProfileWarning('groups.getById', groupId, 'response has no matching community');
+        } catch (err) { vkProfileWarning('groups.getById', groupId, vkProfileError(err)); }
     }
     try {
         lp = await vkApi("groups.getLongPollServer", groupId ? { group_id: groupId } : {});
@@ -2637,6 +2723,7 @@ async function dailyCheck() {
     ];
     const anniversaryPeers = new Set();
     for (const j of jobs) await byPeer(j.chat, async () => {
+        if (!groupAllowed(j.chat)) return;
         if (!getSettings(j.chat).bell) return;
         const s = q1("SELECT last_year FROM sent WHERE chat=? AND key=?", j.chat, j.key);
         if (s && s.last_year >= n.y) {
@@ -2665,6 +2752,7 @@ async function dailyCheck() {
         ...anniversaryPeers,
     ])];
     for (const peer of peers) await byPeer(peer, async () => {
+        if (!groupAllowed(peer)) return;
         const settings = getSettings(peer);
         if (!settings.bell && !REL_ORDER.some(k => settings[k])) return;
         // Прежний ключ дайджеста сохраняет дедуп при обновлении в течение дня.
@@ -2796,6 +2884,7 @@ async function main() {
     sq(); // открыть/создать базу
     await longPollInit();
     await initOwner();
+    enforceGroupApproval = true;
     // догнать сообщения, накопившиеся за простой (как catchUp в pinguin)
     const startAt = Math.floor(Date.now() / 1000);
     const lastSeen = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
@@ -2834,7 +2923,7 @@ const { createUpdateRouter } = reqVk('updates');
 const { createVoiceLibrary } = reqVk('lib/vk_notify');
 const voiceLibrary = createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answerEvent });
 const updateRouter = createUpdateRouter({
-    GED_TTL, answerEvent, applyTree, bellKeyboard,
+    GED_TTL, answerEvent, applyTree, bellKeyboard, routeGroupAccess, groupAllowed,
     clearChatTree, cmidText, cutAndGraft, deleteByCmid, deleteEventCascade, editOrigin,
     editOriginDoc, editTrigger, findRecordByCmid, focusHead, focusLabel, focusKeyboard,
     focusSpousePairs, focusText, gedPending, getSettings, handleGedDrop, handleTxtDrop, hasTree,
@@ -2901,5 +2990,6 @@ module.exports.__test = {
     dispatch: updateRouter.direct, q1, qa, qr, dailyCheck, messagesSend, sendGedArtifacts,
     getSettings, resolveReply, closeExportPool, vkUploadDoc,
     setWorkerTestOptions(options) { workerTestOptions = options; },
+    enableGroupApprovalForTest(owner, group) { ownerId = owner; groupId = group; enforceGroupApproval = true; return updateRouter; },
     setReplDate(parts, hour) { replDate = parts; replHour = hour; },
 };

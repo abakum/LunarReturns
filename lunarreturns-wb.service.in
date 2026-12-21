@@ -1,0 +1,22 @@
+[Unit]
+Description=LunarReturns WB Chat bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=lunarreturns-wb
+StateDirectoryMode=0700
+EnvironmentFile=/etc/lunarreturns-wb/.env
+ExecStart=@NODE@ /usr/local/lib/lunarreturns-wb/lunarreturns-wb.js
+WorkingDirectory=/var/lib/lunarreturns-wb
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

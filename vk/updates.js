@@ -12,6 +12,8 @@ const handlers = new Map([
 
 function createUpdateRouter(deps, byPeer) {
     async function invoke(handler, payload, peerId, source, update = null, groupId = deps.groupId) {
+        if (source === 'long_poll' && await deps.routeGroupAccess?.(update.type, payload, peerId)) return;
+        if (deps.groupAllowed?.(peerId) === false) return;
         const run = () => handler(payload, { deps, peerId, source, update, groupId, ownerId: deps.ownerId });
         try {
             return await (source === 'long_poll' && deps.withWorkerUpdate ? deps.withWorkerUpdate(peerId, run) : run());
@@ -29,6 +31,11 @@ function createUpdateRouter(deps, byPeer) {
             const payload = handler === messageNew ? update.object.message || update.object : update.object;
             const peerId = payload?.peer_id;
             if (peerId == null) return;
+            if (deps.groupAllowed?.(peerId) === false) {
+                if (handler === messageNew || handler === messageEvent)
+                    return byPeer(peerId, () => invoke(handler, payload, peerId, 'long_poll', update, groupId));
+                return;
+            }
             if (handler === messageEvent && (deps.hasDnaExport || deps.cancelWorkerIndicator || deps.voiceLibrary)) {
                 const p = deps.unpay(payload.payload);
                 const close = p === 'close' || p?.c === 'close' || (p?.c === 'dateless' && p.a === 'close');

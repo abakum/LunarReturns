@@ -24,7 +24,7 @@ export default async function (cq, ctx) {
     const chatId = cq.message?.chat?.id;
     const data = cq.data || "";
     const answer = (text, alert) =>
-        api.answerCallbackQuery({ callback_query_id: cq.id, text, show_alert: !!alert }).catch(() => {});
+        api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert }).catch(() => {});
     const editMarkup = markup =>
         api.editMessageReplyMarkup({ chat_id: chatId, message_id: cq.message.message_id, reply_markup: markup }).catch(() => {});
     const removePanel = async () => {

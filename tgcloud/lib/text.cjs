@@ -5,6 +5,7 @@
 // (ТГ: tg-spoiler/htmlEsc, ВК: plain). Правки — только здесь.
 
 const { newStyleDate } = require('./religion.cjs');
+const { la, ageSuffix } = require('./astro.cjs');
 const { DEAT_Y_ABT } = require('./event-time.cjs');
 
 const REPLY_TARGET_ERROR = "Не удалось найти цитируемую запись в дереве этого чата. Ответьте на актуальное событие пользователя, расчёт, фокус или экспорт ветви самого бота с однозначным героем. Для всего чата отправьте команду без ответа.";
@@ -133,6 +134,19 @@ function exportReplyRadius(suffix, botReplyText) {
     return Number(suffix || /^([1-9]) /.exec(botReplyText ?? '')?.[1] || 1);
 }
 
-module.exports = { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, findShownRecord, replyHeader, resolveReplyRecord,
+function jubileeText(rec, note, detail = false) {
+    const hasTime = rec.h !== undefined && rec.m !== undefined;
+    // eventDate marks displayed old-style conversions with underscores for round trips.
+    const sd = newStyleDate(rec.d), sdd = rec.dd ? newStyleDate(rec.dd) : rec.dd;
+    const [y, mo, d] = sd.split('-').map(Number);
+    const t = new Date(Date.UTC(y, mo - 1, d, rec.h === undefined ? 12 : rec.h, rec.m === undefined ? 0 : rec.m, 0));
+    const head = rec.n + ' ' + eventDate(rec.d, rec.abt || rec.mabt || 0)
+        + (hasTime ? ' ' + String(rec.h).padStart(2, '0') + ':' + String(rec.m).padStart(2, '0') : '')
+        + (sdd ? ' ' + eventDate(rec.dd, rec.dabt || 0) : '')
+        + ageSuffix(rec.n, sd, sdd) + (note ? '\n' + note : '');
+    return head + '\n' + la(t, detail).join('\n');
+}
+
+module.exports = { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
     chatPersonKey, findPersonSearch };

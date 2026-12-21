@@ -26,15 +26,36 @@ if [ "$(id -u)" -ne 0 ]; then
     echo "нужен root: запустите sudo $0 $*" >&2
     exit 1
 fi
-install -d -m 700 "$CFG"
-if [ ! -s "$ENV_FILE" ] || ! grep -q '^VK_TOKEN=' "$ENV_FILE"; then
-    printf 'VK_TOKEN=' > "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-    echo "Впишите групповой токен в $ENV_FILE (VK_TOKEN=vk1.a....) и запустите скрипт снова."
-    ${VISUAL:-${EDITOR:-nano}} "$ENV_FILE" || true
-    grep -q '^VK_TOKEN=vk1' "$ENV_FILE" || { echo "токен не задан — отмена"; exit 1; }
+install -d -o root -g root -m 700 "$CFG"
+if [[ ! -e $ENV_FILE ]]; then
+    (umask 077; printf 'VK_TOKEN=\n' > "$ENV_FILE")
 fi
+chown root:root "$ENV_FILE"
 chmod 600 "$ENV_FILE"
+configured=
+while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*VK_TOKEN=(.*)$ ]]; then
+        configured=${BASH_REMATCH[1]}
+    fi
+done < "$ENV_FILE"
+if [[ $configured != *[^[:space:]\"\']* ]]; then
+    if [[ ! -t 0 ]]; then
+        echo "Укажите VK_TOKEN в $ENV_FILE: sudoedit $ENV_FILE. Затем повторите установку." >&2
+        exit 1
+    fi
+    if ! IFS= read -rs -p 'Токен сообщества ВК: ' token; then
+        printf '\nВвод токена отменён.\n' >&2
+        exit 1
+    fi
+    printf '\n' >&2
+    if [[ -z $token || $token == *[[:space:]]* || $token == *\"* || $token == *\'* || $token == *\\* ]]; then
+        echo 'Вставьте непустой токен без пробелов, кавычек и обратных косых черт.' >&2
+        exit 1
+    fi
+    printf '\nVK_TOKEN=%s\n' "$token" >> "$ENV_FILE"
+    unset token
+fi
+unset configured line BASH_REMATCH
 
 # 2. путь к node
 NODE_BIN=${1:-}

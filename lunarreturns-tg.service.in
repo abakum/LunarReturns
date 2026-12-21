@@ -1,0 +1,22 @@
+[Unit]
+Description=LunarReturns local Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=lunarreturns-tg
+StateDirectoryMode=0700
+EnvironmentFile=/etc/lunarreturns-tg/.env
+ExecStart=@NODE@ /usr/local/lib/lunarreturns-tg/dev/poll.mjs --systemd
+WorkingDirectory=/var/lib/lunarreturns-tg
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

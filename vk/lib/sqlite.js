@@ -45,6 +45,14 @@ function createStore(DB_FILE) {
     CREATE INDEX IF NOT EXISTS voice_gift_choice_day ON voice_gift_choices(day, scope, person_key);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_source ON voice_gift_choices(source_key);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
+        sdb.exec(`BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS group_access(peer INTEGER PRIMARY KEY, status TEXT NOT NULL, inviter_id INTEGER, prompt_cmid INTEGER);
+            INSERT OR IGNORE INTO group_access(peer,status)
+                SELECT chat,'approved' FROM (SELECT chat FROM indi UNION SELECT chat FROM fam UNION SELECT chat FROM chil
+                    UNION SELECT chat FROM links UNION SELECT chat FROM settings UNION SELECT chat FROM sent)
+                WHERE chat>2000000000 AND NOT EXISTS (SELECT 1 FROM meta WHERE k='groupAccessMigrated');
+            INSERT OR IGNORE INTO meta(k,v) VALUES ('groupAccessMigrated','1');
+            COMMIT;`);
         // WAL: запись в разы быстрее и чтения не блокируются записью; цена —
         // при обрыве питания может откатиться последний коммит (для бота ок).
         // busy_timeout — дождаться чужой записи вместо мгновенного «locked».

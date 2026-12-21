@@ -14,7 +14,15 @@ function createVkApi(token, logRaw) {
             clean[k] = v && typeof v === "object" && !Buffer.isBuffer(v) ? JSON.stringify(v) : v;
         }
         const qs = new URLSearchParams(Object.assign({ access_token: token, v: VK_VERSION }, clean));
-        if (logRaw) console.log(">> " + method, qs.toString().replace(/access_token=[^&]+/, "access_token=…"));
+        if (logRaw) {
+            const logged = new URLSearchParams(qs);
+            logged.set('access_token', '…');
+            for (const key of ['message', 'attachment', 'format_data']) {
+                const value = logged.get(key);
+                if (value) logged.set(key, value.replace(/https:\/\/vk\.(?:me|com|ru)\/join\/[^\s"<>]+/gi, '[invite link]'));
+            }
+            console.log('>> ' + method, logged.toString());
+        }
         // POST с form-body — как в vksdk/pinguin: клавиатуры в query string
         // (GET) ВК портит («unknown fields» на каждой кнопке)
         const timeout = AbortSignal.timeout(30000);
@@ -26,7 +34,8 @@ function createVkApi(token, logRaw) {
         });
         if (!res.ok) throw new Error(method + " HTTP " + res.status);
         const body = await res.json();
-        if (logRaw) console.log("<< " + method, JSON.stringify(body).slice(0, 800));
+        if (logRaw && method !== 'messages.getInviteLink') console.log("<< " + method,
+            JSON.stringify(body).replace(/https:\/\/vk\.(?:me|com|ru)\/join\/[^\s"<>\\]+/gi, '[invite link]').slice(0, 800));
         if (body.error) throw new Error(method + " " + body.error.error_code + ": " + body.error.error_msg);
         return body.response;
     };

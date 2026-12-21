@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+
+test('installed Telegram handlers persist chat data and cursor in SQLite', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const app = join(dir, 'app'), sdk = join(app, 'node_modules/sdk');
+    await mkdir(join(app, 'dev'), { recursive: true });
+    await cp(new URL('./poll.mjs', import.meta.url), join(app, 'dev/poll.mjs'));
+    await cp(new URL('../tgcloud/', import.meta.url), join(app, 'tgcloud'), { recursive: true });
+    await cp(new URL('./sdk-mock/', import.meta.url), sdk, { recursive: true });
+    await cp(new URL('./tg-sqlite.mjs', import.meta.url), join(sdk, 'db.js'));
+    const { poll, loadLocalHandlers } = await import(pathToFileURL(join(app, 'dev/poll.mjs')));
+    const file = join(dir, 'tg.db');
+    const token = '123:local-secret';
+    const previous = process.env.TG_TOKEN;
+    process.env.TG_TOKEN = token;
+    t.after(() => { if (previous === undefined) delete process.env.TG_TOKEN; else process.env.TG_TOKEN = previous; });
+
+    const replies = [], offsets = [], warnings = [], logs = [];
+    const ok = result => Response.json({ ok: true, result });
+    const message = (update_id, chatId, text) => ({ update_id, message: { message_id: update_id,
+        chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
+    const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
+        message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file } = {}) => {
+        const stop = new AbortController();
+        let batch = updates;
+        const mock = async (url, options) => {
+            const method = url.split('/').at(-1);
+            const body = JSON.parse(options.body);
+            if (method === 'getMe') return ok({ id: botId, username: 'test_bot' });
+            if (method === 'getWebhookInfo') return ok({ url: webhook });
+            if (method === 'getUpdates') {
+                offsets.push(body.offset);
+                if (!batch.length) stop.abort();
+                const result = batch;
+                batch = [];
+                return ok(result);
+            }
+            replies.push([method, body]);
+            return ok({ message_id: 100 + replies.length });
+        };
+        t.mock.method(globalThis, 'fetch', mock);
+        try {
+            await poll({ token, signal: stop.signal, fetchApi: mock, loadHandlers: id => loadLocalHandlers(id, database),
+                log: { log: line => logs.push(line), warn: line => warnings.push(line) } });
+        } finally { globalThis.fetch.mock.restore(); }
+    };
+
+    await run({ updates: [message(1, 11, 'Анна 2000-01-07'), message(2, 12, 'Борис 2001-09-05'), button] });
+    assert.deepEqual(offsets, [0, 4]);
+    const [, calendar] = replies.find(([method]) => method === 'editMessageText');
+    button.update_id = 4;
+    button.callback_query.message.text = calendar.text;
+    await run({ updates: [button, message(5, 11, '/Анна'), message(6, 12, '/Анна')] });
+    assert.deepEqual(offsets, [0, 4, 4, 7]);
+    assert.deepEqual(warnings, []);
+    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === 'press'));
+    const searchReplies = replies.filter(([method]) => method === 'sendMessage').slice(-2).map(([, args]) => args);
+    assert.match(searchReplies.find(args => args.chat_id === 11).text, /Анна/);
+    assert.doesNotMatch(searchReplies.find(args => args.chat_id === 12).text, /Анна 2000/);
+    const sqlite = new DatabaseSync(file, { readOnly: true });
+    try {
+        assert.deepEqual(sqlite.prepare('SELECT chat_id, name FROM indi ORDER BY chat_id').all().map(Object.values), [[11, 'Анна'], [12, 'Борис']]);
+        assert.ok(JSON.parse(sqlite.prepare('SELECT config FROM settings WHERE chat_id=11').get().config).orth);
+        assert.equal(sqlite.prepare('SELECT offset FROM lr_poll_state').get().offset, 7);
+    } finally { sqlite.close(); }
+
+    await assert.rejects(run({ webhook: 'https://example.test/' }), /webhook is active/);
+    await assert.rejects(run({ botId: 234 }), /belongs to another bot/);
+    const broken = join(dir, 'broken.db');
+    await writeFile(broken, 'not sqlite');
+    await assert.rejects(run({ database: broken }));
+    assert.equal(await readFile(broken, 'utf8'), 'not sqlite');
+    assert.deepEqual(offsets, [0, 4, 4, 7]);
+
+    // Recreate the pre-creator metadata table to exercise the in-place upgrade.
+    const legacy = new DatabaseSync(file);
+    try { legacy.exec('ALTER TABLE lr_poll_state DROP COLUMN ownerId'); }
+    finally { legacy.close(); }
+    const groupStart = message(7, 99, '/start');
+    groupStart.message.chat = { id: -99, type: 'supergroup' };
+    const botStart = message(8, 77, '/start');
+    botStart.message.from.is_bot = true;
+    await run({ updates: [groupStart, botStart, message(10, 12, '/start'), message(9, 11, '/start')] });
+    await run({ updates: [message(11, 12, '/start')] });
+    assert.match(logs[0], /^Telegram local: polling started \(bot 123\); ownerId: не задан\..*\/start в личке$/);
+    assert.equal(logs.at(-1), 'Telegram local: polling started (bot 123); ownerId: 11');
+    const migrated = new DatabaseSync(file, { readOnly: true });
+    try {
+        const state = migrated.prepare('SELECT ownerId, offset FROM lr_poll_state').get();
+        assert.equal(state.ownerId, 11);
+        assert.equal(state.offset, 12);
+        assert.equal(migrated.prepare('SELECT count(*) AS n FROM indi').get().n, 2);
+    } finally { migrated.close(); }
+    const withCreator = new DatabaseSync(file);
+    try { withCreator.exec('ALTER TABLE lr_poll_state RENAME COLUMN ownerId TO creator_id'); }
+    finally { withCreator.close(); }
+    await run({ updates: [message(12, 12, '/start')] });
+    const renamed = new DatabaseSync(file, { readOnly: true });
+    try { assert.equal(renamed.prepare('SELECT ownerId FROM lr_poll_state').get().ownerId, 11); }
+    finally { renamed.close(); }
+
+    const grouped = (id, chatId) => {
+        const event = message(id, chatId, '/');
+        event.message.chat.type = 'supergroup';
+        return event;
+    };
+    const old = new DatabaseSync(file);
+    try { old.exec('DROP TABLE lr_group_access; INSERT INTO settings(chat_id) VALUES (-50)'); }
+    finally { old.close(); }
+    const joined = { update_id: 13, my_chat_member: { chat: { id: -51, type: 'group', title: 'New group', username: 'tg_group' }, from: { id: 19, username: 'tg_inviter' },
+        old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 123 } } } };
+    const before = replies.length;
+    await run({ updates: [joined, grouped(14, -51), grouped(15, -50)] });
+    const promptIndex = replies.findIndex(([method, args], i) => i >= before && method === 'sendMessage' && args.chat_id === 11);
+    assert.equal(replies[promptIndex][1].text,
+        'Пользователь\n19 @tg_inviter\nпригласил бота\n123 @test_bot\nв группу\n-51 New group\n\nПринять приглашение?');
+    const tap = (update_id, data, message_id, user = 11) => ({ update_id, callback_query: { id: String(update_id), data,
+        from: { id: user, is_bot: false }, message: { message_id, text: replies[message_id - 101]?.[1].text,
+            chat: { id: 11, type: 'private' } } } });
+    await run({ updates: [tap(16, 'group:yes:-51', 101 + promptIndex, 12), grouped(17, -51),
+        tap(18, 'group:yes:-51', 101 + promptIndex), grouped(19, -51)] });
+    const beforeDenial = replies.length;
+    await run({ updates: [grouped(20, -52)] });
+    const deniedIndex = replies.findIndex(([method, args], i) => i >= beforeDenial && method === 'sendMessage' && args.chat_id === 11);
+    await run({ updates: [tap(21, 'group:no:-52', 101 + deniedIndex), grouped(22, -52)] });
+    assert.deepEqual(replies.slice(before).filter(([method, args]) => method !== 'getChat' && args.chat_id < 0).map(([method, args]) => [method, args.chat_id]),
+        [['getChatMember', -50], ['sendMessage', -50], ['sendMessage', -51], ['getChatMember', -51], ['sendMessage', -51], ['leaveChat', -52]]);
+    assert.deepEqual(replies.filter(([method, args]) => method === 'sendMessage' && args.chat_id === -51 && args.text === 'help'),
+        [['sendMessage', { chat_id: -51, text: 'help' }]]);
+    assert.deepEqual(replies.slice(before).filter(([method]) => method === 'editMessageText').map(([, args]) => args),
+        [promptIndex, deniedIndex].map((i, n) => ({ chat_id: 11, message_id: 101 + i,
+            text: `${replies[i][1].text}\n\n${n ? 'Нет' : 'Да'}`, reply_markup: { inline_keyboard: [] } })));
+    const rejoinIndex = replies.length;
+    await run({ updates: [{ ...joined, update_id: 23 }, tap(24, 'group:yes:-51', 101 + promptIndex), grouped(25, -51)] });
+    assert.equal(replies[rejoinIndex][1].text, replies[promptIndex][1].text);
+    assert.deepEqual(replies.slice(rejoinIndex + 1), [['answerCallbackQuery', { callback_query_id: '24',
+        text: 'Запрос недоступен или уже обработан' }]]);
+});
