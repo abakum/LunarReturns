@@ -59,6 +59,10 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     const tap = (peer, approved, user_id = owner, cmid = 8) => update('message_event', { peer_id: owner, user_id,
         event_id: 'tap', conversation_message_id: cmid, payload: { c: 'group:approve', peer, approved } });
     await message(old, '/today');
+    await message(old, '', { conversation_message_id: 12, attachments: [{ type: 'doc', doc: { ext: 'txt' } }] });
+    assert.ok(logs.mock.calls.some(({ arguments: args }) => args[0] === 'VK: attachment received' && args[1] === JSON.stringify({
+        peer: old, cmid: 12, types: ['doc'], documents: [{ ext: 'txt', hasUrl: false }], import: null,
+    })));
     await message(fresh, '', { action: { type: 'chat_invite_user', member_id: -community } });
     await message(fresh, '/today');
     assert.equal(requests.find(([, p]) => p.peer_ids === String(owner))[1].message,

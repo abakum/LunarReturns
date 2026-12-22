@@ -42,16 +42,23 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
     }
     // дроп .ged-документа → вопрос «Да/Нет» (до разбора текста:
     // сообщение может быть без текста, caption не разбираем)
-    const gedDoc = (msg.attachments || []).filter(a => a && a.type === "doc" && a.doc)
-        .map(a => a.doc).find(d => String(d.ext || "").toLowerCase() === "ged" || /\.ged$/i.test(String(d.title || "")));
+    const attachments = msg.attachments || [];
+    const docs = attachments.filter(a => a?.type === 'doc' && a.doc).map(a => a.doc);
+    const gedDoc = docs.find(d => /^\.?ged$/i.test(String(d.ext ?? '').trim()) || /\.ged$/i.test(String(d.title ?? '').trim()));
+    const txtDoc = docs.find(d => /\.ged\.txt$/i.test(String(d.title ?? '').trim()));
+    if (attachments.length && (peerId > 2000000000 || gedDoc || txtDoc)) {
+        console.log('VK: attachment received', JSON.stringify({ peer: peerId, cmid: msg.conversation_message_id,
+            types: attachments.map(a => a?.type), documents: docs.map(d => ({
+                ext: /^[\w.]{1,16}$/.test(String(d.ext ?? '').trim()) ? String(d.ext).trim() : null,
+                hasUrl: Boolean(d.url),
+            })), import: gedDoc ? 'ged' : txtDoc ? 'ged.txt' : null }));
+    }
     if (gedDoc) {
         await handleGedDrop(peerId, gedDoc, msg.id, msg.conversation_message_id, msg.from_id);
         return;
     }
     // дроп .ged.txt-документа с родословной росписью -+= (см. handleTxtDrop);
     // голый .txt — мимо (не разбираем, ждём .ged или .ged.txt)
-    const txtDoc = (msg.attachments || []).filter(a => a && a.type === "doc" && a.doc)
-        .map(a => a.doc).find(d => /\.ged\.txt$/i.test(String(d.title || "")));
     if (txtDoc) {
         await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, msg.reply_message || null);
         return;

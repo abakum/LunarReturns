@@ -1274,22 +1274,25 @@ async function withWorkerIndicator(peerId, run, indicator) {
         cancelDnaExport(peerId, original);
         activeDnaExports.set(key, control);
         const nextDot = reqLib('import-timing').workDots(() => 4000 - indicator.text.length);
-        let dots = 0;
+        let dots = 0, dotsDisabled = false;
         const edit = async () => {
             try {
                 await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: original,
                     message: indicator.text + '.'.repeat(dots), keyboard: indicator.keyboard });
-            } catch (e) { console.error('worker progress:', e.message); }
+            } catch (e) {
+                dotsDisabled = true;
+                console.error('worker progress:', e.message);
+            }
         };
         try {
             await (control.progressTail = edit());
             return await run(control.signal, () => {
-                if (control.signal.aborted) return;
+                if (control.signal.aborted || dotsDisabled) return;
                 const count = nextDot();
                 if (!count) return;
                 dots = count;
                 control.progressTail = control.progressTail.then(() => {
-                    if (!control.signal.aborted) return edit();
+                    if (!control.signal.aborted && !dotsDisabled) return edit();
                 });
             });
         } finally {
@@ -1307,7 +1310,7 @@ async function withWorkerIndicator(peerId, run, indicator) {
     workerIndicators.set(id, job);
     const label = backup ? '🧬 Резерв прежнего дерева ⏳' : '⏳';
     const nextDot = reqLib('import-timing').workDots(() => 4000 - label.length);
-    let messageId, finalized = false, previousEdit = false;
+    let messageId, finalized = false, previousEdit = false, dotsDisabled = false;
     const finish = async (message, attachment) => {
         await job.tail;
         control.signal.throwIfAborted();
@@ -1340,13 +1343,16 @@ async function withWorkerIndicator(peerId, run, indicator) {
         if (backup && !messageId) throw new Error('VK did not return a backup indicator message ID');
         control.signal.throwIfAborted();
         const result = await run(control.signal, retry => {
-            if (control.signal.aborted) return;
+            if (control.signal.aborted || dotsDisabled) return;
             const count = nextDot(retry);
             if (count <= 0) return;
             const edit = job.tail.then(() => {
-                if (control.signal.aborted) return;
+                if (control.signal.aborted || dotsDisabled) return;
                 return vkApi('messages.edit', { peer_id: peerId, message_id: messageId,
-                    message: label + '.'.repeat(count), keyboard }, backup ? control.signal : undefined);
+                    message: label + '.'.repeat(count), keyboard }, backup ? control.signal : undefined).catch(e => {
+                    dotsDisabled = true;
+                    throw e;
+                });
             });
             job.tail = edit.catch(e => console.error('worker progress:', e.message));
             if (backup) return edit.catch(e => { if (lostWorkerIndicator(e)) throw e; });
@@ -1423,25 +1429,28 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
     activeDnaExports.set(id, control);
     let progressLabel = head + '\n⏳';
     const nextDot = reqLib('import-timing').workDots(() => 4000 - progressLabel.length);
-    let dots = 0;
+    let dots = 0, dotsDisabled = false;
     const isCurrent = () => activeDnaExports.get(id) === control && (!dateless || dateless.current());
-    const editProgress = (text, attachment = '') => {
+    const editProgress = (text, attachment = '', dotOnly = false) => {
         const previous = control.progressTail;
         return control.progressTail = Promise.resolve(previous).then(() => {
-            if (isCurrent()) return vkApi('messages.edit', { peer_id: peerId, conversation_message_id: o.conversation_message_id,
+            if (isCurrent() && !(dotOnly && dotsDisabled)) return vkApi('messages.edit', { peer_id: peerId, conversation_message_id: o.conversation_message_id,
                 message: text, attachment, keyboard: kb ?? undefined });
-        }).catch(e => console.error('DNA progress:', e.message));
+        }).catch(e => {
+            if (dotOnly) dotsDisabled = true;
+            console.error('DNA progress:', e.message);
+        });
     };
-    let showProgress = () => editProgress(progressLabel + '.'.repeat(dots));
+    let showProgress = dotOnly => editProgress(progressLabel + '.'.repeat(dots), '', dotOnly);
     const onProgress = progress => {
         const retry = progress === true;
         if (LOG_VK_TIMINGS && !retry) vkTiming('export_progress', { peer: peerId, cmid: o.conversation_message_id,
             event_id: o.event_id || o.id, ...progress });
-        if (!isCurrent()) return;
+        if (!isCurrent() || dotsDisabled) return;
         const count = nextDot(retry);
         if (!count) return;
         dots = count;
-        void showProgress();
+        void showProgress(true);
     };
     let lease;
     try {
@@ -1477,9 +1486,9 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, exportTiming: timing, onRetry: () => onProgress(true),
             progress: (text, attachments) => {
                 progressLabel = text;
-                showProgress = () => {
+                showProgress = dotOnly => {
                     const suffix = '.'.repeat(Math.min(dots, Math.max(0, 4000 - progressLabel.length)));
-                    return editProgress(progressLabel + suffix, attachments());
+                    return editProgress(progressLabel + suffix, attachments(), dotOnly);
                 };
                 return showProgress();
             } });

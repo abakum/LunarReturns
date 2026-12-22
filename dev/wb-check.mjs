@@ -503,7 +503,7 @@ test('WB updates progress and cancels /html while its worker is computing', { ti
     assert.equal((await s.cursor()).offset, 4);
 });
 
-test('WB retries standalone GEDCOM against the same message until publication is confirmed', async t => {
+for (const progressError of [null, 429, 502]) test(`WB retries standalone GEDCOM${progressError ? ` without dots after a progress ${progressError}` : ' against the same message'}`, async t => {
     const s = await setup(t);
     let exported;
     const seen = [];
@@ -520,6 +520,7 @@ test('WB retries standalone GEDCOM against the same message until publication is
             return ok([]);
         }
         seen.push([method, params]);
+        if (progressError && method === 'editMessageText' && /^⏳\.+$/.test(params.text)) return error(progressError);
         if (method === 'editMessageMedia') {
             assert.ok(params instanceof FormData);
             assert.equal(params.get('chat_id'), '55');
@@ -539,9 +540,10 @@ test('WB retries standalone GEDCOM against the same message until publication is
     assert.deepEqual(targets, Array(5).fill('88'));
     assert.deepEqual(waits, Array(4).fill(10000));
     const dots = seen.filter(([method, params]) => method === 'editMessageText' && /^⏳\.+$/.test(params.text));
-    assert.equal(dots.length, 5);
+    const counts = progressError ? [1] : [1, 2, 3, 4, 5];
+    assert.equal(dots.length, counts.length);
     assert.deepEqual(dots.map(([, params]) => [params.message_id, params.text, params.reply_markup.inline_keyboard[0][0].text]),
-        [1, 2, 3, 4, 5].map(count => [88, '⏳' + '.'.repeat(count), '❌']));
+        counts.map(count => [88, '⏳' + '.'.repeat(count), '❌']));
 });
 
 test('WB DNA times building and publishing both overflow GED text and HTML', async t => {

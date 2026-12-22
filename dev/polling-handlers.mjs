@@ -71,16 +71,23 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
     async function progress(target, label, markup, signal, dots) {
         const count = Math.min(dots, 4096 - label.length);
         if (count <= 0) return;
-        await call('editMessageText', { ...target, text: label + '.'.repeat(count), reply_markup: markup }, signal, true).catch(() => {});
+        await call('editMessageText', { ...target, text: label + '.'.repeat(count), reply_markup: markup }, signal, true);
     }
     function indicator(target, label, markup, signal) {
         const next = workDots(() => 4096 - label.length);
-        let tail = Promise.resolve();
+        let tail = Promise.resolve(), disabled = false;
         return {
             show(retry = false) {
-                if (signal.aborted) return tail;
+                if (signal.aborted || disabled) return tail;
                 const count = next(retry);
-                if (count) tail = tail.then(() => { if (!signal.aborted) return progress(target, label, markup, signal, count); });
+                if (count) tail = tail.then(async () => {
+                    if (signal.aborted || disabled) return;
+                    try { await progress(target, label, markup, signal, count); }
+                    catch (err) {
+                        disabled = true;
+                        if (!signal.aborted) console.warn('worker progress: dots disabled for this operation:', err.message);
+                    }
+                });
                 return tail;
             },
             flush: () => tail,
