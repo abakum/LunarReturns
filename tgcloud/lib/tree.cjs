@@ -217,6 +217,10 @@ function isExactEvent(row) {
     return !!row.d && !row.abt && !row.mabt;
 }
 
+function isAnniversary(row, mmdd) {
+    return isExactEvent(row) && newStyleDate(row.d).slice(5, 10) === mmdd;
+}
+
 function eventRows(rows, byFullDate) {
     return byFullDate ? rows : rows.filter(isExactEvent);
 }
@@ -453,4 +457,4 @@ function familyXref(rows, mx, fx, alias, date, used) {
 }
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations };

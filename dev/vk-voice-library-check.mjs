@@ -490,10 +490,10 @@ test('VK REPL sends group gifts from all sources and private gifts only from the
     };
     const inPeer = peer => sent.filter(p => Number(p.peer_id ?? p.peer_ids) === peer).map(kind);
     const main = inPeer(44), other = inPeer(45), group = inPeer(2000000001);
-    assert.match(main[3], /^Иван\+Анна 2000-01-07/);
-    assert.match(main[4], /^Пётр\+Мария 1900_01_13/);
+    assert.match(main[3], /^1 Иван\+Анна 2000-01-07/);
+    assert.match(main[4], /^1 Пётр\+Мария 1900-01-01/);
     assert.deepEqual(main.slice(5, 7), ['Ничего не найдено', 'Ничего не найдено']);
-    assert.match(main[7], /^Лев 1900_01_13/);
+    assert.match(main[7], /^1 Лев 1900-01-01/);
     assert.equal(other[0], 'Ничего не найдено');
     const giftsAndSummary = rows => rows.filter(s => /^(?:photo\d+_\d+|Сейчас )/.test(s));
     assert.deepEqual(giftsAndSummary(other), ['Сейчас 2026-01-07 09:00', 'Сейчас 2026-01-08 09:00', 'Сейчас 2026-01-13 09:00']);

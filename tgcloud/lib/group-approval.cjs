@@ -53,14 +53,15 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
 }
 
 // Telegram and WB expose the same shape for these updates and UI calls.
-function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, claimOwner, pendingGroups, ...storage }) {
+function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, claimOwner, pendingGroups,
+    welcome = chat_id => call('sendMessage', { chat_id, text: 'help' }), ...storage }) {
     const approval = createGroupApproval({ owner, bot: () => bot, ...storage,
         send: async (chat_id, groupId, text, buttons) => (await call('sendMessage', { chat_id, text,
             reply_markup: { inline_keyboard: [buttons.map(({ label, approved }) => ({
                 text: label, callback_data: `group:${approved ? 'yes' : 'no'}:${groupId}`,
             }))] } }))?.message_id,
         answer: (event, text) => call('answerCallbackQuery', { callback_query_id: event.id, text }),
-        welcome: chat_id => call('sendMessage', { chat_id, text: 'help' }),
+        welcome,
         async describe(group) {
             const chat = !group.title ? await lookup('getChat', { chat_id: group.id }) : undefined;
             const member = positiveId(group.inviterId) && group.inviterId !== bot.id && !group.inviterUsername

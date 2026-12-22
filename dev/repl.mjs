@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // dev/repl.mjs — консольная отладка tgcloud/handlers/* без облака:
-//   node dev/repl.mjs [--chat 1] [--fresh] [--private] [--admin]
+//   node dev/repl.mjs [--wb] [--chat 1] [--fresh] [--private] [--admin]
 // Ввод: текст сообщения (в т.ч. /start, /today), `/N M [uID]` — нажать
 // кнопку M ответа N (можно от участника uID), `>N текст` — ответ (reply)
 // на сообщение N (бота или своё), `!ged путь` — дроп .ged-файла,
@@ -21,6 +21,7 @@ const ROOT = path.resolve(__dirname, '..');
 // ---- аргументы ----
 const argv = process.argv.slice(2);
 const fresh = argv.includes('--fresh');
+const WB = argv.includes('--wb');
 const PRIVATE = argv.includes('--private');
 const ADMIN = argv.includes('--admin');
 let CHAT = 1;
@@ -34,10 +35,13 @@ const CHAT_TYPE = PRIVATE ? 'private' : 'group';
 const MOCK_SRC = path.join(__dirname, 'sdk-mock');
 const MOCK_DST = path.join(ROOT, 'node_modules', 'sdk');
 fs.cpSync(MOCK_SRC, MOCK_DST, { recursive: true });
+if (WB) fs.copyFileSync(path.join(__dirname, 'tg-sqlite.mjs'), path.join(MOCK_DST, 'db.js'));
+delete process.env.TG_TOKEN;
 const { BotApiError } = await import('sdk');
 
 // ---- сброс БД по --fresh ----
-const DB_FILE = process.env.LR_DEV_DB || path.join('dev', 'tg-db.json'); // как в моке sdk
+const DB_FILE = WB ? process.env.LR_WB_DEV_DB || path.join(os.tmpdir(), 'lunarreturns-wb-repl.db')
+    : process.env.LR_DEV_DB || path.join('dev', 'tg-db.json');
 const dbAbs = path.isAbsolute(DB_FILE) ? DB_FILE : path.join(ROOT, DB_FILE);
 if (fresh && fs.existsSync(dbAbs)) fs.unlinkSync(dbAbs);
 
@@ -89,13 +93,17 @@ globalThis.__tgdev = {
             throw new Error('injected backup failure');
         }
         if (method === 'sendMessage') {
+            const reply = params.reply_parameters;
+            const target = reply && messages.find(x => x.n === reply.message_id);
+            if (reply?.allow_sending_without_reply === false && !target)
+                throw new BotApiError('message to be replied not found', 400);
             const { text, entities } = tgRender(params.text);
             const n = ++counter;
             const m = { n, text, entities, markup: params.reply_markup,
                 updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } };
             m.flat = flatButtons(m.markup);
             messages.push(m);
-            console.log(`[${m.n}] sendMessage:`);
+            console.log(`[${m.n}] sendMessage:${target ? ` (в ответ №${target.n})` : ''}`);
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             showButtons(m);
             if (process.env.LR_DEV_TRACE_SPOILERS && params.parse_mode === 'HTML' && entities.length) {
@@ -118,13 +126,15 @@ globalThis.__tgdev = {
             if (!m) throw new BotApiError('message to edit not found', 400);
             if (m.document) throw new BotApiError('there is no text in the message to edit', 400);
             const r = tgRender(params.text);
+            const hadButtons = m.flat.length > 0;
             m.text = r.text;
             m.entities = r.entities;
-            m.markup = params.reply_markup;
+            if (!WB || params.reply_markup !== undefined) m.markup = params.reply_markup;
             m.flat = flatButtons(m.markup);
             console.log(`[${m.n}] текст →`);
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             if (m.flat.length) { console.log('    клавиатура →'); showButtons(m); }
+            else if (hadButtons) console.log('    клавиатура убрана');
         } else if (method === 'deleteMessage') {
             const i = messages.findIndex(x => x.n === params.message_id);
             if (i < 0) throw new BotApiError('message to delete not found', 400);
@@ -148,7 +158,8 @@ globalThis.__tgdev = {
                 flat: flatButtons(params.reply_markup), document: doc };
             if (m) Object.assign(m, content);
             else messages.push({ n, ...content, updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } });
-            console.log(`[${n}] ${method}: ${doc.filename || '?'} (${doc.type || '—'}, ${size} байт)`);
+            const target = reply && messages.find(x => x.n === reply.message_id);
+            console.log(`[${n}] ${method}: ${doc.filename || '?'} (${doc.type || '—'}, ${size} байт)${target ? ` (в ответ №${target.n})` : ''}`);
             if (doc.bytes && doc.filename) {
                 if (!docDir) docDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-tg-repl-'));
                 const filename = doc.filename.replace(/[\/\\:*?"<>|#]/g, '_');
@@ -183,11 +194,43 @@ globalThis.__tgdev = {
 // ---- импорт хендлеров (после установки мока!) ----
 const messageHandler = (await import(path.join(ROOT, 'tgcloud/handlers/message.js'))).default;
 const callbackHandler = (await import(path.join(ROOT, 'tgcloud/handlers/callback_query.js'))).default;
+const wb = WB ? await (await import('./wb-handlers.mjs')).openWbHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs,
+    async call(method, body) {
+        let params = body;
+        if (body instanceof FormData) {
+            params = Object.fromEntries(body);
+            for (const key of ['chat_id', 'message_id', 'message_thread_id']) if (key in params) params[key] = Number(params[key]);
+            for (const key of ['reply_parameters', 'reply_markup', 'media']) if (key in params) params[key] = JSON.parse(params[key]);
+            const file = params.document ?? params.file;
+            const doc = { bytes: new Uint8Array(await file.arrayBuffer()), filename: file.name, type: file.type };
+            if (params.media) params.media.media = doc;
+            else params.document = doc;
+        }
+        if (method === 'getFile') return { file_path: params.file_id };
+        return globalThis.__tgdev.onApi(method, params ?? {});
+    },
+    download: async id => {
+        const bytes = globalThis.__tgdev.files?.[id];
+        if (!bytes) throw new BotApiError('file not found', 400);
+        return bytes;
+    },
+}) : null;
+
+function dispatch(update) {
+    if (wb) return wb.dispatch(update);
+    return update.message ? messageHandler(update.message, { update }) : callbackHandler(update.callback_query, { update });
+}
 
 const dump = () => {
     let tables;
-    try { tables = JSON.parse(fs.readFileSync(dbAbs, 'utf8')); }
-    catch { tables = {}; }
+    if (wb) {
+        const db = wb.state.connection;
+        const names = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'").all();
+        tables = Object.fromEntries(names.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all()]));
+    } else {
+        try { tables = JSON.parse(fs.readFileSync(dbAbs, 'utf8')); }
+        catch { tables = {}; }
+    }
     const names = Object.keys(tables).filter(k => tables[k] && tables[k].length);
     if (!names.length) { console.log('(база пуста)'); return; }
     for (const name of names) {
@@ -207,17 +250,17 @@ const press = async (n, m, uid) => {
         message: { chat: { id: CHAT, type: CHAT_TYPE }, message_id: n, text: msg.text, entities: msg.entities || [], reply_markup: msg.markup },
     };
     try {
-        await callbackHandler(cq, { update: { update_id: counter } });
+        await dispatch({ update_id: updSeq, callback_query: cq });
     } catch (e) {
         console.log('ERROR:', e.message);
     }
 };
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: 'tg> ' });
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: WB ? 'wb> ' : 'tg> ' });
 rl.on('SIGINT', () => { console.log(); rl.close(); });
 
 const role = PRIVATE ? 'личка' : (ADMIN ? 'админ группы' : 'участник группы');
-console.log(`tgdev: chat=${CHAT} (${role}), db=${path.relative(ROOT, dbAbs)}${fresh ? ' (fresh)' : ''}`);
+console.log(`${WB ? 'wbdev' : 'tgdev'}: chat=${CHAT} (${role}), db=${path.relative(ROOT, dbAbs)}${fresh ? ' (fresh)' : ''}`);
 console.log('Ввод: текст | /N M [uID] — кнопка (можно от другого участника) | >N текст — ответ на сообщение N (бота или твой) | !ged путь — дроп .ged-файла | !txt путь [>N] — дроп пачки (можно ответом на N) | !dump — база | Ctrl-C — выход\n');
 
 const handle = async raw => {
@@ -244,7 +287,7 @@ const handle = async raw => {
         messages.push(m);
         console.log(`[${m.n}] ты:`);
         console.log('    📎 ' + fileName);
-        try { await messageHandler(msg, { update: { update_id: ++updSeq } }); }
+        try { await dispatch({ update_id: ++updSeq, message: { ...msg, message_id: m.n } }); }
         catch (e) { console.log('ERROR:', e.message); }
         return;
     }
@@ -275,7 +318,7 @@ const handle = async raw => {
         messages.push(m);
         console.log(`[${m.n}] ты:`);
         console.log('    📎 ' + docName + (src ? ` (ответ на [${src.n}])` : ''));
-        try { await messageHandler(msg, { update: { update_id: ++updSeq } }); }
+        try { await dispatch({ update_id: ++updSeq, message: { ...msg, message_id: m.n } }); }
         catch (e) { console.log('ERROR:', e.message); }
         return;
     }
@@ -318,7 +361,7 @@ const handle = async raw => {
         messages.push(m);
         console.log(`[${m.n}] ты:`);
         String(m.text).split('\n').forEach(l => console.log('    ' + l));
-        await messageHandler(msg, { update: { update_id: ++updSeq } });
+        await dispatch({ update_id: ++updSeq, message: msg });
     } catch (e) {
         console.log('ERROR:', e.message);
     }

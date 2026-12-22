@@ -36,7 +36,7 @@ const { kinLabel } = reqLib("kinship");
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys,
-    focusListText, eventListText, isExactEvent, normalizeFocusRadius } = reqLib("tree");
+    focusListText, eventListText, isAnniversary, normalizeFocusRadius } = reqLib("tree");
 
 
 // ============================== ГЕДКОМ → PDF (общий модуль) ==============================
@@ -1923,21 +1923,15 @@ async function vkApprovalTitle(id) {
     } catch (err) { vkProfileWarning(method, id, vkProfileError(err)); }
 }
 const { createGroupApproval } = reqLib('group-approval');
+const { groupStore, initState } = reqLib('local-state');
+const approvalStore = () => groupStore(sq());
 const groupApproval = createGroupApproval({
     owner: () => ownerId,
     bot: () => ({ id: groupId, username: groupScreenName || `club${groupId}` }),
-    get(id) {
-        const row = q1('SELECT * FROM group_access WHERE peer=?', id);
-        return row && { id, status: row.status, inviterId: row.inviter_id, messageId: row.prompt_cmid };
-    },
-    pending({ id, inviterId }, joined) {
-        qr(`INSERT INTO group_access(peer,status,inviter_id) VALUES (?,'pending',?) ON CONFLICT(peer)
-            ${joined ? "DO UPDATE SET status='pending', inviter_id=excluded.inviter_id, prompt_cmid=NULL" : 'DO NOTHING'}`,
-        id, Number.isSafeInteger(inviterId) && inviterId > 0 ? inviterId : null);
-    },
-    savePrompt: (id, cmid) => qr('UPDATE group_access SET prompt_cmid=? WHERE peer=?', cmid, id),
-    decide: (id, status, cmid) => qr(`UPDATE group_access SET status=? WHERE peer=? AND status='pending' AND prompt_cmid=?`,
-        status, id, cmid).changes > 0,
+    get: id => approvalStore().get(id),
+    pending: (group, joined) => approvalStore().pending(group, joined),
+    savePrompt: (id, cmid) => approvalStore().savePrompt(id, cmid),
+    decide: (id, status, cmid) => approvalStore().decide(id, status, cmid),
     async describe({ id, inviterId }) {
         const info = { inviterUsername: Number.isSafeInteger(inviterId) && inviterId > 0 ? `id${inviterId}` : undefined };
         info.title = await vkApprovalTitle(id);
@@ -1963,7 +1957,8 @@ const groupApproval = createGroupApproval({
     answer: (event, toast) => answerEvent(event.id, event.userId, event.chatId, toast),
     welcome(id, event) {
         return byPeer(id, async () => {
-            if (!q1("SELECT 1 FROM group_access WHERE peer=? AND status='approved' AND prompt_cmid=?", id, event.messageId)) return;
+            const group = approvalStore().get(id);
+            if (group?.status !== 'approved' || group.messageId !== event.messageId) return;
             try {
                 const sent = await messagesSend(id, helpText(getSettings(id)), undefined, undefined, bellKeyboard(), undefined, true);
                 if (Array.isArray(sent) && sent.some(item => item.peer_id === id && !item.error
@@ -2024,6 +2019,7 @@ async function isChatAdmin(peerId, userId) {
 }
 
 async function initOwner() {
+    const state = initState(sq(), groupId);
     try {
         const r = await vkApi("groups.getMembers", { group_id: groupId, filter: "managers" });
         const c = (r.items || []).find(x => x.role === "creator");
@@ -2033,6 +2029,7 @@ async function initOwner() {
         ownerId = 0;
         console.log("owner unknown:", e.message);
     }
+    state.setOwner(ownerId || null);
 }
 
 async function longPollInit() {
@@ -2325,7 +2322,8 @@ async function sendExactSearchResult(peerId, hit, line, msgId, convMsgId, fromId
     if (!rec || rec.name !== hit.name || (rec.birt_d ?? null) !== (hit.d ?? null)
         || (rec.birt_abt || 0) !== (hit.abt || 0)) return false;
     if (rec.birt_d != null) {
-        await sendJubileeMsg(peerId, personFromRow(rec), '', msgId, convMsgId, fromId);
+        const person = personFromRow(rec);
+        await sendFocus(peerId, pkey(person), msgId, convMsgId, fromId, person.dd, person.dabt);
         return true;
     }
     if (!line) return false;
@@ -2670,12 +2668,7 @@ function mskNowParts(t = mskNow()) {
     };
 }
 
-function msUntilNext9() {
-    const n = mskNowParts();
-    let wait = 9 * 3600000 - (n.h * 3600000 + n.min * 60000);
-    if (wait <= 0) wait += 24 * 3600000;
-    return wait;
-}
+const { sendDaily, untilNextDaily } = reqLib('local-daily');
 
 function todayMessages(peerId) {
     const now = mskNow();
@@ -2685,7 +2678,7 @@ function todayMessages(peerId) {
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
         for (const r of [...personRows(peerId), ...weddingRows(peerId, true)]) {
-            if (isExactEvent(r) && newStyleDate(r.d).slice(5, 10) === mmdd) {
+            if (isAnniversary(r, mmdd)) {
                 anniversaries.push({ text: jubileeText(r, ""), giftKey: r.partialWedding ? null : pkey(r) });
             }
         }
@@ -2694,91 +2687,25 @@ function todayMessages(peerId) {
     return { day: now.toISOString().slice(0, 10), anniversaries, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
 }
 
-async function dailyCheck() {
-    const now = mskNow();
-    const n = mskNowParts(now);
-    const today = now.toISOString().slice(0, 10);
-    const mmdd = today.slice(5);
-    if ((q1("SELECT v FROM meta WHERE k='checkedDate'") || {}).v === today) return;
-    // годовщины персон и свадеб с сегодняшней датой (МСК); sent — раз в год.
-    // Даты до 1918 хранятся по старому стилю — оповещаем по новому (новый
-    // ММ-ДД сдвинутой даты; декабрьский хвост ложится на январь сам собой)
-    const jobs = [
-        ...qa(`SELECT chat, name, birt_d, birt_h, birt_m, deat_d, deat_abt FROM indi
-            WHERE birt_d IS NOT NULL AND (birt_abt IS NULL OR birt_abt=0)`)
-            .filter(r => newStyleDate(r.birt_d).slice(5, 10) === mmdd)
-            .map(r => ({
-                chat: r.chat, key: r.name + " " + r.birt_d,
-                rec: { n: r.name, d: r.birt_d, ...(r.birt_h !== null ? { h: r.birt_h, m: r.birt_m } : {}), ...(r.deat_d ? { dd: r.deat_d, dabt: r.deat_abt || 0 } : {}) },
-            })),
-        ...qa(`SELECT f.chat, (SELECT name FROM indi i WHERE i.chat=f.chat AND i.xref=f.husb) AS hn,
-            (SELECT name FROM indi i WHERE i.chat=f.chat AND i.xref=f.wife) AS wn,
-            f.marr_d, f.div_d, f.div_abt FROM fam f WHERE f.marr_d IS NOT NULL AND (f.marr_abt IS NULL OR f.marr_abt=0)`)
-            .filter(r => newStyleDate(r.marr_d).slice(5, 10) === mmdd)
-            .filter(r => r.hn && r.wn)
-            .map(r => ({
-                chat: r.chat, key: r.hn + "+" + r.wn + " " + r.marr_d,
-                rec: { n: r.hn + "+" + r.wn, d: r.marr_d, ...(r.div_d ? { dd: r.div_d, dabt: r.div_abt || 0 } : {}) },
-            })),
-    ];
-    const anniversaryPeers = new Set();
-    for (const j of jobs) await byPeer(j.chat, async () => {
-        if (!groupAllowed(j.chat)) return;
-        if (!getSettings(j.chat).bell) return;
-        const s = q1("SELECT last_year FROM sent WHERE chat=? AND key=?", j.chat, j.key);
-        if (s && s.last_year >= n.y) {
-            anniversaryPeers.add(j.chat);
-            return;
-        }
-        qr("INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)", j.chat, j.key, n.y); // до отправки — не задвоить
-        let sent;
-        try {
-            sent = await messagesSend(j.chat, jubileeText(j.rec, ""));
-            console.log("annual:", j.rec.n, j.rec.d, "peer", j.chat);
-        } catch (e) {
-            qr("INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)", j.chat, j.key, s ? s.last_year : 0); // откат
-            console.error("annual send failed:", e.message);
-            return;
-        }
-        if (Number.isSafeInteger(sent) && sent > 0) {
-            anniversaryPeers.add(j.chat);
-            await voiceLibrary.sendGift(j.chat, j.key, today);
-        }
+function dailyCheck() {
+    return sendDaily({ db: sq(), now: mskNow(), allowed: groupAllowed, serial: byPeer,
+        async send(peer, text) {
+            const result = await messagesSend(peer, text, undefined, undefined, undefined, undefined, isVkGroup(peer));
+            if (!isVkGroup(peer)) return Number.isSafeInteger(result) && result > 0;
+            const sent = Array.isArray(result) && result.some(row => row.peer_id === peer && !row.error
+                && Number.isSafeInteger(row.conversation_message_id) && row.conversation_message_id > 0);
+            if (!sent) throw new Error('VK did not confirm delivery');
+            return sent;
+        },
+        gift: (peer, key, today) => voiceLibrary.sendGift(peer, key, today),
     });
-    const summary = nowText(now);
-    const peers = [...new Set([
-        ...qa("SELECT chat AS c FROM settings").map(r => r.c),
-        ...qa("SELECT DISTINCT chat AS c FROM indi").map(r => r.c),
-        ...anniversaryPeers,
-    ])];
-    for (const peer of peers) await byPeer(peer, async () => {
-        if (!groupAllowed(peer)) return;
-        const settings = getSettings(peer);
-        if (!settings.bell && !REL_ORDER.some(k => settings[k])) return;
-        // Прежний ключ дайджеста сохраняет дедуп при обновлении в течение дня.
-        if ((q1("SELECT v FROM meta WHERE k=?", "digest:" + peer) || {}).v === today) return;
-        const digest = religiousDigest(settings, [n.y, n.mo, n.d]);
-        let sent;
-        try {
-            sent = await messagesSend(peer, digest ? summary + "\n\n" + digest : summary);
-            qr("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", "digest:" + peer, today);
-            console.log("digest:", peer);
-        } catch (e) {
-            console.error("digest send failed:", e.message);
-            return;
-        }
-        if (settings.bell && anniversaryPeers.has(peer) && Number.isSafeInteger(sent) && sent > 0) {
-            await voiceLibrary.sendGift(peer, '', today);
-        }
-    });
-    qr("INSERT OR REPLACE INTO meta(k,v) VALUES('checkedDate',?)", today);
 }
 
 function scheduleDaily() {
     setTimeout(async () => {
         try { await dailyCheck(); } catch (e) { console.error("daily:", e.message); }
         scheduleDaily();
-    }, msUntilNext9());
+    }, untilNextDaily(mskNow()));
 }
 
 // ============================== TEST / MAIN ==============================

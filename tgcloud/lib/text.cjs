@@ -106,6 +106,17 @@ function chatPersonKey(name, date, abt) {
     return query;
 }
 
+function weddingSearchKey(text, parsed) {
+    const condition = parsed.conditions[0];
+    return condition && !condition.sub && !condition.mark && condition.comment === null
+        && /^\/([^+\r\n\u2028\u2029]+\+[^+\r\n\u2028\u2029]+) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(text);
+}
+
+function findWeddingSearch(rows, [, name, date]) {
+    const matches = rows.filter(r => r.n === name && (date.includes('_') ? eventDate(r.d, r.mabt) === date : r.d === date));
+    return matches.length === 1 ? matches[0] : null;
+}
+
 function findPersonSearch(rows, parsed, ambiguousRows) {
     const { lines, conditions } = parsed;
     if (lines.length !== 1 || conditions.length !== 1) return null;
@@ -149,4 +160,4 @@ function jubileeText(rec, note, detail = false) {
 
 module.exports = { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
-    chatPersonKey, findPersonSearch };
+    chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch };

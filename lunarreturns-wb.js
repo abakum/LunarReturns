@@ -1,17 +1,17 @@
 'use strict';
 
-const { readFile, writeFile, rename } = require('node:fs/promises');
+const { existsSync, readFileSync } = require('node:fs');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { parseTrigger } = require('./tgcloud/lib/parse.cjs');
-const { jubileeText } = require('./tgcloud/lib/text.cjs');
+const { dirname, join } = require('node:path');
 const { createPollingGroupApproval } = require('./tgcloud/lib/group-approval.cjs');
+const { startPollingDaily } = require('./tgcloud/lib/local-daily.cjs');
 
 const pollTimeout = 30;
 const validId = id => Number.isSafeInteger(id) && id !== 0;
 const validOffset = value => Number.isSafeInteger(value) && value >= 0;
 const isGroup = chat => ['group', 'supergroup'].includes(chat?.type) && validId(chat.id);
 
-async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = fetch, wait = sleep, log = console }) {
+async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = fetch, wait = sleep, log = console, daily = true }) {
     token = token?.trim();
     if (!token) throw new Error('WBCHAT_BOT_TOKEN is not set');
     const encodedToken = encodeURIComponent(token);
@@ -19,15 +19,17 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
     const preview = value => typeof value === 'string'
         ? value.replaceAll(token, '[redacted]').replaceAll(encodedToken, '[redacted]').slice(0, 512) : undefined;
 
-    async function call(method, params) {
+    const stopSignal = signal;
+    async function call(method, params, signal = stopSignal) {
         const polling = method === 'getUpdates';
         for (let delay = 1000;; delay = Math.min(delay * 2, 30000)) {
             signal.throwIfAborted();
             let res, body, failure;
             try {
                 res = await fetchApi(base + method, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(params), redirect: 'error',
+                    method: 'POST', ...(params instanceof FormData ? { body: params } : {
+                        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
+                    }), redirect: 'error',
                     signal: AbortSignal.any([signal, AbortSignal.timeout(polling ? (pollTimeout + 10) * 1000 : 15000)]),
                 });
                 body = await res.json();
@@ -43,13 +45,8 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
             const code = Number.isSafeInteger(body?.error_code) ? body.error_code : res?.status;
             const rateLimited = code === 429 || res?.status === 429;
             if (!rateLimited && code >= 400 && code < 500) {
-                if (['sendMessage', 'answerCallbackQuery', 'editMessageReplyMarkup', 'editMessageText', 'getChat', 'getChatMember'].includes(method)
-                    && (code === 400 || code === 403)) {
-                    log.warn(`WB Chat: ${method} rejected (${code}); skipping update`);
-                    return;
-                }
                 const hint = polling && code === 409 ? ': check for another poller or an active webhook' : '';
-                throw new Error(`WB Chat: ${method} failed (${code})${hint}`);
+                throw Object.assign(new Error(`WB Chat: ${method} failed (${code})${hint}`), { code });
             }
             const retryAfter = body?.parameters?.retry_after;
             const retryMs = rateLimited && Number.isSafeInteger(retryAfter) && retryAfter > 0
@@ -62,41 +59,59 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
         }
     }
 
+    let handlers, stopDaily;
     try {
         const bot = await call('getMe', {});
         if (!validId(bot?.id)) throw new Error('WB Chat: invalid getMe result');
         log.log(`WB Chat: getMe ${JSON.stringify({ id: bot.id, username: preview(bot.username),
             first_name: preview(bot.first_name), is_bot: bot.is_bot, can_join_groups: bot.can_join_groups,
             can_read_all_group_messages: bot.can_read_all_group_messages })}`);
-        let offset = 0;
-        let ownerId;
-        let groups = {};
-        try {
-            const saved = JSON.parse(await readFile(cursorFile, 'utf8'));
-            if (!validId(saved?.botId) || !validOffset(saved.offset)) throw new Error('Invalid cursor');
-            if (saved.botId === bot.id) {
-                offset = saved.offset;
-                if (Number.isSafeInteger(saved.ownerId) && saved.ownerId > 0) ownerId = saved.ownerId;
-                if (saved.groups && typeof saved.groups === 'object' && !Array.isArray(saved.groups)) groups = saved.groups;
+        const { openWbHandlers } = await import('./dev/wb-handlers.mjs');
+        const database = join(dirname(cursorFile), 'lunarreturns.db');
+        const oldDatabase = join(dirname(cursorFile), 'wb.db');
+        handlers = await openWbHandlers({ bot, file: !existsSync(database) && existsSync(oldDatabase) ? oldDatabase : database,
+            loadSnapshot() {
+                try {
+                    const saved = JSON.parse(readFileSync(cursorFile, 'utf8'));
+                    if (!validId(saved?.botId) || !validOffset(saved.offset)) throw new Error('Invalid cursor');
+                    if (saved.botId === bot.id) return saved;
+                } catch (err) {
+                    if (err.code !== 'ENOENT') throw new Error('WB Chat: cannot read legacy update cursor');
+                }
+            }, call, async download(path) {
+            const parts = typeof path === 'string' ? path.split('/') : [];
+            if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid WB file path');
+            try {
+                const res = await fetchApi(`https://chat.wb.ru/v3/api/file/bot${encodedToken}/${parts.map(encodeURIComponent).join('/')}`, {
+                    redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+                });
+                if (res.ok) return new Uint8Array(await res.arrayBuffer());
+            } catch { signal.throwIfAborted(); }
+            throw new Error('WB file download failed');
+        } });
+        const groupCall = async (method, params) => {
+            try { return await call(method, params); }
+            catch (err) {
+                if (![400, 403, 404].includes(err.code)) throw err;
+                log.warn(err.message);
             }
-        } catch (err) {
-            if (err.code !== 'ENOENT') throw new Error('WB Chat: cannot read update cursor');
-        }
-        const getGroup = id => groups[id] && { ...groups[id], id };
-        const groupApproval = createPollingGroupApproval({ bot: { id: bot.id, username: preview(bot.username) }, isGroup, call,
-            owner: () => ownerId, claimOwner: id => { ownerId ??= id; }, get: getGroup,
-            pending: group => { groups[group.id] = { status: 'pending', title: preview(group.title), inviterId: group.inviterId }; },
-            pendingGroups: () => Object.keys(groups).map(id => getGroup(Number(id))),
-            savePrompt: (id, messageId) => { groups[id].messageId = messageId; },
-            decide(id, status, messageId) {
-                const group = groups[id];
-                if (group?.status !== 'pending' || group.messageId !== messageId) return false;
-                group.status = status;
-                return true;
+        };
+        const { state } = handlers;
+        let offset = state.offset;
+        const groupApproval = createPollingGroupApproval({ bot: { id: bot.id, username: preview(bot.username) }, isGroup, call: groupCall,
+            ...state, owner: state.ownerId,
+            leave: chat_id => groupCall('leaveChat', { chat_id }),
+            async welcome(chat_id) {
+                try { await handlers.dispatch({ message: { chat: { id: chat_id, type: 'supergroup' }, from: { id: state.ownerId() }, text: '/' } }); }
+                catch (err) {
+                    if (![400, 403, 404].includes(err.code)) throw err;
+                    log.warn(`WB Chat: group welcome rejected (${err.code})`);
+                }
             },
             joinedLog: event => log.log(`WB Chat: group joined ${JSON.stringify({ ...event, title: preview(event.title) })}`),
         });
-        log.log(`WB Chat: polling started; ownerId: ${ownerId ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}`);
+        log.log(`WB Chat: polling started; ownerId: ${state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}`);
+        if (daily) stopDaily = startPollingDaily({ state, call, signal, log });
         while (!signal.aborted) {
             const updates = await call('getUpdates', { allowed_updates: ['message', 'my_chat_member', 'callback_query'], timeout: pollTimeout, offset });
             if (!Array.isArray(updates) || updates.some(update => !validOffset(update?.update_id + 1)
@@ -106,9 +121,6 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
                 if (signal.aborted) return;
                 if (update_id < offset) continue;
                 const dispatch = await groupApproval(update);
-                if (dispatch && typeof callback?.id === 'string') await call('answerCallbackQuery', {
-                    callback_query_id: callback.id, text: 'Кнопка недоступна',
-                });
                 if (dispatch && message && (message.chat?.type === 'private' || isGroup(message.chat))) {
                     const details = {
                         update_id,
@@ -126,34 +138,26 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
                         ...details, is_bot: message.from?.is_bot, fields: Object.keys(message).sort(),
                         text: textPreview, caption: preview(message.caption),
                     })}`);
-                    let reply;
-                    if (message.from?.is_bot === false && validId(details.user_id) && details.user_id !== bot.id && validId(details.chat_id)) {
-                        if (message.text === '/' || message.text === '/start') reply = 'help';
-                        else if (typeof message.text === 'string' && /^\/jubilee(?:\s|$)/.test(message.text)) {
-                            const input = message.text.slice('/jubilee'.length).trim();
-                            const parsed = /[\r\n]/.test(input) ? null : parseTrigger(input);
-                            reply = parsed?.error ? `Не удалось разобрать событие: ${parsed.error}`
-                                : parsed?.rec?.d ? jubileeText(parsed.rec, parsed.note)
-                                    : 'Укажите имя и дату события: /jubilee Имя 1963-09-27 12:30 (Пермь)';
-                        }
+                }
+                const human = message?.from?.is_bot === false && validId(message.from.id) && message.from.id !== bot.id;
+                try {
+                    if (dispatch && (callback || human && (message.chat?.type === 'private' || isGroup(message.chat))
+                        && validId(message.chat.id) && !/^\/jubilee(?:\s|$)/i.test(message.text?.trimStart() ?? ''))) {
+                        await handlers.dispatch(update);
                     }
-                    if (reply) {
-                        const sent = await call('sendMessage', { chat_id: details.chat_id, text: reply,
-                            ...(validId(details.message_thread_id) ? { message_thread_id: details.message_thread_id } : {}) });
-                        if (sent !== undefined && !validId(sent?.message_id)) throw new Error('WB Chat: invalid sendMessage result');
-                    }
+                } catch (err) {
+                    if (signal.aborted || [401, 409].includes(err.code)) throw err;
+                    log.warn(`WB Chat: handler failed for update ${update_id}${Number.isInteger(err.code) ? ` (${err.code})` : ''}`);
                 }
                 offset = update_id + 1;
-                try {
-                    const tmp = cursorFile + '.tmp';
-                    await writeFile(tmp, JSON.stringify({ botId: bot.id, offset, ownerId,
-                        groups: Object.keys(groups).length ? groups : undefined }), { mode: 0o600 });
-                    await rename(tmp, cursorFile);
-                } catch { throw new Error('WB Chat: cannot save update cursor'); }
+                state.save(offset);
             }
         }
     } catch (err) {
         if (!signal.aborted) throw err;
+    } finally {
+        await stopDaily?.();
+        handlers?.state.close();
     }
 }
 

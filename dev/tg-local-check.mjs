@@ -48,7 +48,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
-            await poll({ token, signal: stop.signal, fetchApi: mock, loadHandlers: id => loadLocalHandlers(id, database),
+            await poll({ token, signal: stop.signal, fetchApi: mock, daily: false, loadHandlers: id => loadLocalHandlers(id, database),
                 log: { log: line => logs.push(line), warn: line => warnings.push(line) } });
         } finally { globalThis.fetch.mock.restore(); }
     };
@@ -67,8 +67,8 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     assert.doesNotMatch(searchReplies.find(args => args.chat_id === 12).text, /Анна 2000/);
     const sqlite = new DatabaseSync(file, { readOnly: true });
     try {
-        assert.deepEqual(sqlite.prepare('SELECT chat_id, name FROM indi ORDER BY chat_id').all().map(Object.values), [[11, 'Анна'], [12, 'Борис']]);
-        assert.ok(JSON.parse(sqlite.prepare('SELECT config FROM settings WHERE chat_id=11').get().config).orth);
+        assert.deepEqual(sqlite.prepare('SELECT chat, name FROM indi ORDER BY chat').all().map(Object.values), [[11, 'Анна'], [12, 'Борис']]);
+        assert.ok(JSON.parse(sqlite.prepare('SELECT config FROM settings WHERE chat=11').get().config).orth);
         assert.equal(sqlite.prepare('SELECT offset FROM lr_poll_state').get().offset, 7);
     } finally { sqlite.close(); }
 
@@ -113,7 +113,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         return event;
     };
     const old = new DatabaseSync(file);
-    try { old.exec('DROP TABLE lr_group_access; INSERT INTO settings(chat_id) VALUES (-50)'); }
+    try { old.exec('DROP TABLE lr_group_access; INSERT INTO settings(chat) VALUES (-50)'); }
     finally { old.close(); }
     const joined = { update_id: 13, my_chat_member: { chat: { id: -51, type: 'group', title: 'New group', username: 'tg_group' }, from: { id: 19, username: 'tg_inviter' },
         old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 123 } } } };

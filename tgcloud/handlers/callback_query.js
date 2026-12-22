@@ -305,7 +305,7 @@ export default async function (cq, ctx) {
         if (!rec) { await answer("Событие не найдено"); return; }
         // связи персоны, свадьба пары «Имя+Имя», висячие кандидаты, семьи
         await deleteEventCascade(chatId, rec.n + " " + rec.d);
-        await editText("🗑 Событие удалено: " + rec.n + " " + rec.d, undefined);
+        await editText("🗑 Событие удалено: " + rec.n + " " + rec.d, { inline_keyboard: [] });
         await answer();
         console.log("deleted:", rec.n, rec.d, "xref", xref, "chat", chatId);
         return;
@@ -453,7 +453,7 @@ export default async function (cq, ctx) {
             await editText("Файл не добавлен: " + row.fileName, emptyMarkup);
             return;
         }
-        await editMarkup(emptyMarkup);
+        await editText('Идёт замена древа: ' + row.fileName, emptyMarkup);
         // роспись .ged.txt: ЗАМЕНА дерева чата (с резервом сначала файлом)
         if (/\.ged\.txt$/i.test(row.fileName)) {
             if (!(await sendTreeBackup(chatId))) {

@@ -15,7 +15,9 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     store.qr('INSERT INTO settings(chat) VALUES (?)', old);
     store.close();
     const base = new DatabaseSync(file);
-    base.exec("DROP TABLE group_access; DELETE FROM meta WHERE k='groupAccessMigrated'");
+    base.exec(`DROP TABLE lr_group_access;
+        CREATE TABLE group_access(peer INTEGER PRIMARY KEY, status TEXT NOT NULL, inviter_id INTEGER, prompt_cmid INTEGER);
+        INSERT INTO group_access(peer,status) VALUES (${old},'approved');`);
     base.close();
     const requests = [];
     const warnings = t.mock.method(console, 'warn', () => {});
@@ -75,9 +77,9 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     await message(fresh, '/today');
     assert.equal(requests.filter(([m, p]) => m === 'messages.send' && p.peer_id === String(fresh)).length, 1);
     await message(fresh, '', { action: { type: 'chat_invite_user', member_id: 123 } });
-    assert.equal(bot.q1('SELECT status FROM group_access WHERE peer=?', fresh).status, 'approved');
+    assert.equal(bot.q1('SELECT status FROM lr_group_access WHERE chat_id=?', fresh).status, 'approved');
     await message(fresh, '', { action: { type: 'chat_invite_user', member_id: -community }, from_id: 12 });
-    assert.deepEqual({ ...bot.q1('SELECT status, inviter_id, prompt_cmid FROM group_access WHERE peer=?', fresh) },
+    assert.deepEqual({ ...bot.q1('SELECT status, inviter_id, message_id AS prompt_cmid FROM lr_group_access WHERE chat_id=?', fresh) },
         { status: 'pending', inviter_id: 12, prompt_cmid: 9 });
     await tap(fresh, true);
     await message(fresh, '/today');
@@ -102,5 +104,6 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     assert.deepEqual(requests.filter(([m]) => m === 'messages.edit').map(([, p]) => [p.conversation_message_id, p.message, JSON.parse(p.keyboard)]),
         ['8', '9', '10'].map(cmid => [cmid, `${promptText.get(cmid)}\n\n${cmid === '10' ? 'Нет' : 'Да'}`, { inline: true, buttons: [] }]));
     assert.ok(requests.filter(([m]) => m === 'messages.sendMessageEventAnswer').every(([, p]) => JSON.parse(p.event_data).text));
-    assert.deepEqual(bot.qa('SELECT status FROM group_access ORDER BY peer').map(r => r.status), ['approved', 'approved', 'denied']);
+    assert.deepEqual(bot.qa('SELECT status FROM lr_group_access ORDER BY chat_id').map(r => r.status), ['approved', 'approved', 'denied']);
+    assert.equal(bot.q1("SELECT 1 FROM sqlite_schema WHERE name='group_access'"), undefined);
 });

@@ -2,7 +2,7 @@
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
-const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, eventDate, exportReplyRadius, helpText } = require('../../tgcloud/lib/text.cjs');
+const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, eventDate, exportReplyRadius, helpText, weddingSearchKey, findWeddingSearch } = require('../../tgcloud/lib/text.cjs');
 const { COMMAND_MAX_RADIUS, focusDepth, isExactEvent, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
 
 // «Начать» (payload {"command":"start"}) работает как «/»
@@ -444,15 +444,11 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             let hits, hit, line;
             try {
                 if (!msg.reply_message && !/[\r\n\u2028\u2029]/.test(text)) {
-                    const condition = parsed.conditions[0];
-                    const exactWedding = condition && !condition.sub && !condition.mark && condition.comment === null
-                        && /^\/([^+]+\+[^+]+) (\d{4}(?:-\d{2}-\d{2}|_\d{2}_\d{2}))$/.exec(q);
+                    const exactWedding = weddingSearchKey(q, parsed);
                     if (exactWedding) {
-                        const [, name, date] = exactWedding;
-                        const matches = weddingRows(peerId).filter(r => r.n === name && (date.includes('_')
-                            ? eventDate(r.d, r.mabt) === date : r.d === date));
-                        if (matches.length === 1) {
-                            await sendJubileeMsg(peerId, matches[0], '', msgId, convMsgId, fromId);
+                        const rec = findWeddingSearch(weddingRows(peerId), exactWedding);
+                        if (rec) {
+                            await sendFocus(peerId, pkey(rec), msgId, convMsgId, fromId, rec.dd, rec.dabt);
                             return;
                         }
                     }
@@ -468,16 +464,15 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                 return;
             }
             if (hits.length) {
-                // ровно одно попадание, резолвящееся в персону, — сжатый юбилей
-                // с клавиатурой-юбилеем (триггера нет — реплаить не на что, новое
-                // сообщение); нерезолвимое (свадьба, заглушка, тёзки) —
+                // ровно одно попадание, резолвящееся в персону, — фокус;
+                // нерезолвимое (свадьба, заглушка, тёзки) —
                 // списком/файлом как прежде
                 if (hit == null && hits.length === 1) {
                     const key = flatHitKey(hits[0], personRows(peerId));
                     const rec = key ? recordOf(peerId, key) : null;
                     if (rec) {
-                        await sendJubileeMsg(peerId, rec, "", msgId, convMsgId, fromId);
-                        console.log("flat search:", JSON.stringify(q), "-> юбилей", key, "peer", peerId);
+                        await sendFocus(peerId, key, msgId, convMsgId, fromId, rec.dd, rec.dabt);
+                        console.log("flat search:", JSON.stringify(q), "-> фокус", key, "peer", peerId);
                         return;
                     }
                 }

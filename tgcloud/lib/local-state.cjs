@@ -1,0 +1,51 @@
+'use strict';
+
+const meta = 'lr_poll_state';
+const groups = 'lr_group_access';
+const legacy = `CREATE TABLE ${meta} (id INTEGER PRIMARY KEY CHECK (id=1), bot_id INTEGER NOT NULL, offset INTEGER NOT NULL)`;
+const withCreator = legacy.slice(0, -1) + ', creator_id INTEGER)';
+const stateSql = legacy.slice(0, -1) + ', ownerId INTEGER)';
+const groupsSql = `CREATE TABLE ${groups} (chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT, inviter_id INTEGER, message_id INTEGER)`;
+
+function groupStore(db) {
+    const get = db.prepare(`SELECT * FROM ${groups} WHERE chat_id=?`);
+    const normalize = row => row && { id: row.chat_id, status: row.status, title: row.title,
+        inviterId: row.inviter_id, messageId: row.message_id };
+    return {
+        get: id => normalize(get.get(id)),
+        pending(group, rejoined) {
+            db.prepare(`INSERT INTO ${groups}(chat_id,status,title,inviter_id) VALUES (?,'pending',?,?)
+                ON CONFLICT(chat_id) ${rejoined ? "DO UPDATE SET status='pending', title=excluded.title, inviter_id=excluded.inviter_id, message_id=NULL" : 'DO NOTHING'}`)
+                .run(group.id, group.title ?? null, Number.isSafeInteger(group.inviterId) && group.inviterId > 0 ? group.inviterId : null);
+        },
+        pendingGroups() { return db.prepare(`SELECT * FROM ${groups} WHERE status='pending' AND message_id IS NULL`).all().map(normalize); },
+        savePrompt(id, messageId) { db.prepare(`UPDATE ${groups} SET message_id=? WHERE chat_id=?`).run(messageId, id); },
+        decide(id, status, messageId) {
+            return db.prepare(`UPDATE ${groups} SET status=? WHERE chat_id=? AND status='pending' AND message_id=?`)
+                .run(status, id, messageId).changes === 1;
+        },
+    };
+}
+
+function initState(db, botId) {
+    const old = db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(meta)?.sql;
+    if (!old) db.exec(stateSql);
+    else if (old === legacy) db.exec(`ALTER TABLE ${meta} ADD COLUMN ownerId INTEGER`);
+    else if (old === withCreator) db.exec(`ALTER TABLE ${meta} RENAME TO ${meta}_old; ${stateSql};
+        INSERT INTO ${meta} SELECT id, bot_id, offset, creator_id FROM ${meta}_old; DROP TABLE ${meta}_old;`);
+    else if (old !== stateSql) throw new Error('Incompatible local bot state schema');
+    const read = db.prepare(`SELECT bot_id, offset, ownerId FROM ${meta} WHERE id=1`);
+    const current = read.get();
+    if (current && current.bot_id !== botId) throw new Error('Local database belongs to another bot; use separate state');
+    if (current && (!Number.isSafeInteger(current.offset) || current.offset < 0)) throw new Error('Invalid local bot cursor');
+    if (!current) db.prepare(`INSERT INTO ${meta}(id, bot_id, offset) VALUES (1, ?, 0)`).run(botId);
+    return {
+        offset: current?.offset ?? 0,
+        ownerId: () => read.get().ownerId,
+        claimOwner: id => db.prepare(`UPDATE ${meta} SET ownerId=? WHERE id=1 AND ownerId IS NULL`).run(id),
+        setOwner: id => db.prepare(`UPDATE ${meta} SET ownerId=? WHERE id=1`).run(id),
+        save: offset => db.prepare(`UPDATE ${meta} SET offset=? WHERE id=1`).run(offset),
+    };
+}
+
+module.exports = { groupStore, initState, groupsSql, stateSql, legacy, withCreator };

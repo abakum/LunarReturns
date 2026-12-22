@@ -1,5 +1,7 @@
 // Local implementation of the sdk/db subset used by tgcloud.
 import { DatabaseSync } from 'node:sqlite';
+import { groupStore, initState, groupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
+import { ensureSchema } from '../../tgcloud/lib/local-sqlite.cjs';
 
 const quote = name => `"${name.replaceAll('"', '""')}"`;
 const bind = value => typeof value === 'boolean' ? Number(value) : value ?? null;
@@ -45,72 +47,60 @@ export function table(name, cols, extras) {
     for (const idx of Object.values(extras?.(t) ?? {})) {
         definitions.set(idx.name, `CREATE UNIQUE INDEX ${quote(idx.name)} ON ${t[tableName]} (${columnNames(idx.cols)})`);
     }
-    return t;
+    const tree = ['indi', 'fam', 'chil', 'edges', 'settings'].includes(name);
+    if (!tree) return t;
+    const physical = Object.fromEntries(Object.entries(cols).filter(([key]) => name !== 'settings' || ['chatId', 'config'].includes(key))
+        .map(([key, col]) => [key, { ...col,
+        name: col.name === 'chat_id' ? 'chat' : name === 'edges' ?
+            ({ parent: 'p', child: 'c', fam_xref: 'fam', pair_cand: 'pairCand' }[col.name] ?? col.name)
+            : col.name === 'id' && name !== 'settings' ? 'rowid' : col.name,
+    }]));
+    return { ...physical, [columns]: physical, [tableName]: quote(name === 'edges' ? 'links' : name) };
 }
 
 const meta = 'lr_poll_state';
 const groups = 'lr_group_access';
 let sqlite;
-export function openState(file, botId) {
+export function openState(file, botId, loadSnapshot) {
     if (sqlite) throw new Error('Local Telegram database already open');
     const connection = new DatabaseSync(file);
     try {
-        connection.exec('BEGIN IMMEDIATE');
         const existing = new Map(connection.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'").all()
             .map(row => [row.name, row.sql]));
-        const legacyMetaSql = `CREATE TABLE ${meta} (id INTEGER PRIMARY KEY CHECK (id=1), bot_id INTEGER NOT NULL, offset INTEGER NOT NULL)`;
-        const creatorMetaSql = legacyMetaSql.slice(0, -1) + ', creator_id INTEGER)';
-        const metaSql = legacyMetaSql.slice(0, -1) + ', ownerId INTEGER)';
-        const groupsSql = `CREATE TABLE ${groups} (chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT, inviter_id INTEGER, message_id INTEGER)`;
-        const expected = new Map([[meta, metaSql], ...definitions]);
+        const expected = new Map([[meta, stateSql], ...definitions]);
         const hasGroups = existing.has(groups);
         if (hasGroups) expected.set(groups, groupsSql);
-        let offset = 0;
-        if (!existing.size) {
-            for (const ddl of expected.values()) connection.exec(ddl);
-            connection.prepare(`INSERT INTO ${meta}(id, bot_id, offset) VALUES (1, ?, 0)`).run(botId);
-        } else {
+        if (existing.size) {
             const previousMeta = existing.get(meta);
-            if (existing.size !== expected.size || [...expected].some(([name, ddl]) => existing.get(name) !== ddl
-                && !(name === meta && [legacyMetaSql, creatorMetaSql].includes(previousMeta))))
+            const legacyTree = connection.prepare('PRAGMA table_info(indi)').all().some(col => col.name === 'chat_id');
+            if (![stateSql, legacy, withCreator].includes(previousMeta) || legacyTree && (existing.size !== expected.size
+                || [...expected].some(([name, ddl]) => name !== meta && existing.get(name) !== ddl)))
                 throw new Error('Local Telegram database schema is incompatible');
-            const state = connection.prepare(`SELECT bot_id, offset FROM ${meta} WHERE id=1`).get();
-            if (!state || !Number.isSafeInteger(state.offset) || state.offset < 0) throw new Error('Invalid local Telegram cursor');
-            if (state.bot_id !== botId) throw new Error('Local Telegram database belongs to another bot; use separate state');
-            if (previousMeta === legacyMetaSql) connection.exec(`ALTER TABLE ${meta} ADD COLUMN ownerId INTEGER`);
-            else if (previousMeta === creatorMetaSql) {
-                connection.exec(`ALTER TABLE ${meta} RENAME TO ${meta}_old; ${metaSql};
-                    INSERT INTO ${meta} SELECT id, bot_id, offset, creator_id FROM ${meta}_old;
-                    DROP TABLE ${meta}_old;`);
-            }
-            offset = state.offset;
+            if (connection.prepare(`SELECT bot_id FROM ${meta} WHERE id=1`).get()?.bot_id !== botId)
+                throw new Error('Local database belongs to another bot; use separate state');
         }
-        if (!hasGroups) {
-            connection.exec(groupsSql);
-            connection.exec(`INSERT INTO ${groups}(chat_id,status)
-                SELECT chat_id,'approved' FROM (SELECT chat_id FROM indi UNION SELECT chat_id FROM fam
-                    UNION SELECT chat_id FROM chil UNION SELECT chat_id FROM edges UNION SELECT chat_id FROM settings
-                    UNION SELECT chat_id FROM focus_view UNION SELECT chat_id FROM ged_drops) WHERE chat_id<0`);
+        ensureSchema(connection, 'polling');
+        connection.exec('BEGIN IMMEDIATE');
+        const state = initState(connection, botId);
+        if (loadSnapshot && connection.prepare('PRAGMA user_version').get().user_version === 0) {
+            const snapshot = loadSnapshot();
+            if (snapshot && state.offset === 0 && state.ownerId() == null) {
+                const insert = connection.prepare(`INSERT OR IGNORE INTO ${groups}(chat_id,status,title,inviter_id) VALUES (?,?,?,?)`);
+                for (const [key, row] of Object.entries(snapshot.groups ?? {})) {
+                    const id = Number(key);
+                    if (!Number.isSafeInteger(id) || !id || !['approved', 'denied'].includes(row?.status)) continue;
+                    insert.run(id, row.status, typeof row.title === 'string' ? row.title : null,
+                        Number.isSafeInteger(row.inviterId) ? row.inviterId : null);
+                }
+                if (Number.isSafeInteger(snapshot.ownerId) && snapshot.ownerId > 0) state.claimOwner(snapshot.ownerId);
+                state.save(snapshot.offset);
+                state.offset = snapshot.offset;
+            }
+            connection.exec('PRAGMA user_version=1');
         }
         connection.exec('COMMIT');
         sqlite = connection;
-        const claim = connection.prepare(`UPDATE ${meta} SET ownerId=? WHERE id=1 AND ownerId IS NULL`);
-        return { offset, claimOwner(userId) { claim.run(userId); },
-            ownerId() { return connection.prepare(`SELECT ownerId FROM ${meta} WHERE id=1`).get().ownerId; },
-            group(chatId) { return connection.prepare(`SELECT * FROM ${groups} WHERE chat_id=?`).get(chatId); },
-            addGroup(chatId, title, inviter, rejoined) {
-                connection.prepare(`INSERT INTO ${groups}(chat_id,status,title,inviter_id) VALUES (?,'pending',?,?)
-                    ON CONFLICT(chat_id) ${rejoined ? "DO UPDATE SET status='pending', title=excluded.title, inviter_id=excluded.inviter_id, message_id=NULL" : 'DO NOTHING'}`)
-                    .run(chatId, title ?? null, inviter ?? null);
-            },
-            pendingGroups() { return connection.prepare(`SELECT * FROM ${groups} WHERE status='pending' AND message_id IS NULL`).all(); },
-            savePrompt(chatId, messageId) { connection.prepare(`UPDATE ${groups} SET message_id=? WHERE chat_id=?`).run(messageId, chatId); },
-            decide(chatId, status, messageId) {
-                return connection.prepare(`UPDATE ${groups} SET status=? WHERE chat_id=? AND status='pending' AND message_id=?`)
-                    .run(status, chatId, messageId).changes === 1;
-            },
-            save(next) { connection.prepare(`UPDATE ${meta} SET offset=? WHERE id=1`).run(next); },
-            close() { sqlite = undefined; connection.close(); } };
+        return { ...state, ...groupStore(connection), connection, close() { sqlite = undefined; connection.close(); } };
     } catch (err) {
         connection.close();
         throw err;

@@ -41,14 +41,18 @@ case $node_bin in
     *) echo 'Нужен системный Node.js вне домашнего каталога.' >&2; exit 1 ;;
 esac
 if [[ ! $node_bin =~ ^/[a-zA-Z0-9_./+-]+$ || ! -x $node_bin ]] ||
-    ! "$node_bin" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
-    echo 'Нужен системный Node.js 22 или новее.' >&2
+    ! "$node_bin" -e 'require("node:sqlite")'; then
+    echo 'Нужен системный Node.js 22.5 или новее с node:sqlite.' >&2
     exit 1
 fi
 
 app=/usr/local/lib/lunarreturns-wb
-install -d -o root -g root -m 755 "$app" "$app/tgcloud" "$app/tgcloud/lib"
-install -o root -g root -m 644 tgcloud/lib/*.cjs "$app/tgcloud/lib/"
+install -d -o root -g root -m 755 "$app" "$app/tgcloud" "$app/dev" "$app/node_modules/sdk"
+install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcloud/"
+cp -R -- tgcloud/handlers tgcloud/lib "$app/tgcloud/"
+install -o root -g root -m 644 dev/wb-handlers.mjs "$app/dev/"
+install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"
+install -o root -g root -m 644 dev/tg-sqlite.mjs "$app/node_modules/sdk/db.js"
 install -o root -g root -m 644 lunarreturns-wb.js "$app/lunarreturns-wb.js"
 sed "s|@NODE@|$node_bin|g" lunarreturns-wb.service.in > "/etc/systemd/system/$unit"
 systemctl daemon-reload

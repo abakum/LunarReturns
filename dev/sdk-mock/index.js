@@ -3,6 +3,10 @@
 // TG_TOKEN задан (dev/poll.mjs): реальные вызовы Bot API через fetch,
 // результат развёрнут, ошибка — BotApiError (как на платформе).
 import { db, table, integer, text, boolean, json, index, uniqueIndex, check, sql, eq, and, or, not, ne, gt, gte, lt, lte, asc, desc, inArray } from './db.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const transport = new AsyncLocalStorage();
+export const withBotApi = (call, run) => transport.run(call, run);
 
 export { db, table, integer, text, boolean, json, index, uniqueIndex, check, sql, eq, and, or, not, ne, gt, gte, lt, lte, asc, desc, inArray };
 
@@ -61,6 +65,8 @@ const hook = (method, params) => {
 
 export const api = new Proxy({}, {
     get: (_t, method) => (params) => {
+        const call = transport.getStore();
+        if (call) return call(method, params);
         if (process.env.TG_TOKEN) return realCall(method, params);
         if (method === 'getMe') return Promise.resolve({ id: 999, is_bot: true });
         if (method === 'getChatMember') {

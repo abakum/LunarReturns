@@ -7,7 +7,7 @@ import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
 import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch, searchChain, searchRadius, searchProgressHead, prepareReplySearch } from '../lib/tree.cjs';
 import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
-    CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch } from '../lib/text.cjs';
+    CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch } from '../lib/text.cjs';
 import {
     helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
     recordOf, recordShownOf, recordByXref, replaceWithGedcom,
@@ -540,11 +540,22 @@ export default async function (message, ctx) {
         }
         const snapshot = await flatRows(chatId);
         const ambiguous = [];
-        const exact = /[\r\n\u2028\u2029]/.test(message.text) ? null : findPersonSearch(snapshot[0], parsed, ambiguous);
+        const singleLine = !/[\r\n\u2028\u2029]/.test(message.text);
+        const wedding = singleLine && weddingSearchKey(text.trim(), parsed);
+        if (wedding) {
+            const rec = findWeddingSearch(await weddingRows(chatId), wedding);
+            if (rec) {
+                await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
+                    '', false, rec.fx, rec.dabt);
+                return;
+            }
+        }
+        const exact = singleLine ? findPersonSearch(snapshot[0], parsed, ambiguous) : null;
         if (exact?.d != null) {
             const rec = await recordByXref(chatId, exact.key);
             if (rec?.xref === exact.key && rec.d === exact.d && rec.n === exact.name) {
-                await sendJubilee(chatId, rec, '', message.message_id);
+                await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
+                    '', false, rec.xref, rec.dabt);
                 return;
             }
         } else if (exact && await sendDatelessView(chatId, exact, snapshot, message.message_id)) return;
@@ -552,15 +563,16 @@ export default async function (message, ctx) {
         const hits = exact === false ? personSearchLines(snapshot, ambiguous.map(p => p.key))
             : flatSearch(await chatFlatText(chatId, null, snapshot), parsed);
         if (hits.length) {
-            // ровно одно попадание, резолвящееся в персону, — сжатый юбилей
-            // с единой клавиатурой, реплаем на запрос; нерезолвимое (свадьба,
+            // ровно одно попадание, резолвящееся в персону, — фокус
+            // с клавиатурой, реплаем на запрос; нерезолвимое (свадьба,
             // заглушка, тёзки) — списком
             if (exact === null && hits.length === 1) {
                 const key = flatHitKey(hits[0], await personRows(chatId));
                 const rec = key ? await recordOf(chatId, key) : null;
                 if (rec && rec.xref) { // резолвится в персону (xref есть)
-                    await sendJubilee(chatId, rec, "", message.message_id);
-                    console.log("flat search:", JSON.stringify(text), "-> юбилей", key, "чат", chatId);
+                    await sendFocus(message.chat, chatId, key, 1, rec.dd, message.message_id,
+                        '', false, rec.xref, rec.dabt);
+                    console.log("flat search:", JSON.stringify(text), "-> фокус", key, "чат", chatId);
                     return;
                 }
             }
@@ -590,7 +602,8 @@ export default async function (message, ctx) {
             console.log("flat search:", JSON.stringify(text), "->", hits.length, "строк, чат", chatId);
             return;
         }
-        await api.sendMessage({ chat_id: chatId, text: "Ничего не найдено" });
+        await api.sendMessage({ chat_id: chatId, text: "Ничего не найдено",
+            reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
         return;
     }
 

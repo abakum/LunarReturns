@@ -1,18 +1,19 @@
 #!/usr/bin/env node
 // Manual long polling: TG_TOKEN=... node dev/poll.mjs. The service uses --systemd.
-import { cpSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync } from 'node:fs';
 import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { createPollingGroupApproval } from '../tgcloud/lib/group-approval.cjs';
+import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
 
 const root = new URL('../', import.meta.url);
 const validOffset = n => Number.isSafeInteger(n) && n >= 0;
 
-export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log = console, loadHandlers }) {
+export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log = console, loadHandlers, daily = true }) {
     if (!token) throw new Error('Set TG_TOKEN before starting local Telegram');
     const base = `https://api.telegram.org/bot${token}/`;
-    async function call(method, params = {}) {
+    async function call(method, params = {}, signal = stopSignal) {
         for (let delay = 1000;; delay = Math.min(delay * 2, 30000)) {
             signal.throwIfAborted();
             let response, body;
@@ -37,7 +38,8 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
         }
     }
 
-    let handlers;
+    const stopSignal = signal;
+    let handlers, stopDaily;
     try {
         const bot = await call('getMe');
         if (!Number.isSafeInteger(bot?.id) || bot.id <= 0) throw new Error('Invalid Telegram getMe response');
@@ -56,17 +58,14 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
                 log.warn(`Telegram local: group approval ${method} failed`);
             }
         };
-        const normalize = row => row && { id: row.chat_id, status: row.status, title: row.title,
-            inviterId: row.inviter_id, messageId: row.message_id };
         const groupApproval = state && createPollingGroupApproval({ bot, isGroup, call: groupCall,
-            owner: state.ownerId, claimOwner: state.claimOwner, get: id => normalize(state.group(id)),
-            pending: (group, joined) => state.addGroup(group.id, group.title, group.inviterId, joined),
-            pendingGroups: () => state.pendingGroups().map(normalize), savePrompt: state.savePrompt, decide: state.decide,
+            ...state, owner: state.ownerId,
             leave: chat_id => groupCall('leaveChat', { chat_id }),
             joinedLog: event => log.log(`Telegram local: group joined ${JSON.stringify(event)}`),
         });
         const ownerAtStartup = state ? `; ownerId: ${state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}` : '';
         log.log(`Telegram local: polling started (bot ${bot.id})${ownerAtStartup}`);
+        if (daily && state) stopDaily = startPollingDaily({ state, call, signal, log });
         while (!signal.aborted) {
             const updates = await call('getUpdates', { offset, timeout: 25,
                 allowed_updates: state ? ['message', 'callback_query', 'my_chat_member'] : ['message', 'callback_query'] });
@@ -90,6 +89,7 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
     } catch (err) {
         if (!signal.aborted || err !== signal.reason && err?.name !== 'AbortError') throw err;
     } finally {
+        await stopDaily?.();
         handlers?.state?.close();
     }
 }
@@ -115,7 +115,8 @@ async function main() {
     process.once('SIGTERM', () => stop.abort());
     process.once('SIGINT', () => stop.abort());
     await poll({ token, signal: stop.signal,
-        loadHandlers: botId => loadLocalHandlers(botId, system ? resolve('tg.db') : undefined) });
+        loadHandlers: botId => loadLocalHandlers(botId, system ? resolve(existsSync('tg.db') && !existsSync('lunarreturns.db')
+            ? 'tg.db' : 'lunarreturns.db') : undefined) });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

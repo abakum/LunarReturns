@@ -15,7 +15,7 @@ import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
 import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, trimImport } from './parse.cjs';
-import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isExactEvent } from './tree.cjs';
+import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isAnniversary } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
 // импорта handlers не менялись
 // чистые функции родословной росписи -+= — общий канон tgcloud/lib/flat.cjs
@@ -1015,7 +1015,7 @@ export async function todayMessages(chatId) {
     if (s.bell) {
         const mmdd = now.toISOString().slice(5, 10);
         const rows = [...await personRows(chatId), ...await weddingRows(chatId)];
-        for (const r of rows) if (isExactEvent(r) && r.d.slice(5) === mmdd) parts.push(jubileeText(r, ""));
+        for (const r of rows) if (isAnniversary(r, mmdd)) parts.push(jubileeText(r, ""));
     }
     const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
     parts.push(nowText(now) + (digest ? "\n\n" + digest : ""));
@@ -1884,7 +1884,8 @@ export { focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKey
 // (ВК-копия: lunarreturns.js, uniqueKeyOf)
 export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
     while (true) {
-        const same = (await indiRows(chatId)).find(r => r.name === name && r.birtD === birtD);
+        const same = await db.select({ id: indi.id }).from(indi)
+            .where(and(eq(indi.chatId, chatId), eq(indi.name, name), eq(indi.birtD, birtD))).get();
         if (!same) return { name, birtD };
         if (yearly) {
             // фиктивные даты (второй проход): не близнецы — разводим по годам
@@ -1909,6 +1910,7 @@ export async function importGedcom(chatId, g) {
     g = mskGedcom(g);
     await clearChatTree(chatId);
     const byX = new Map(); // xref файла → xref в базе (совпавшие «Имя Д» — один)
+    const datedKeys = new Map();
     const famRefs = new Set(); // xref'ы, упомянутые в семьях (супруги/дети)
     for (const f of g.fams) {
         if (f.husb) famRefs.add(f.husb);
@@ -1944,6 +1946,7 @@ export async function importGedcom(chatId, g) {
             deatAbt: (ind.deat && ind.deat.abt) || 0,
         }).run();
         byX.set(ind.__xref, ind.__xref);
+        datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
     }
     const { dateOf, birthOrderErrors, childrenByFamily } = gedFictiveDates(g, famRefs, resolved);
@@ -1995,9 +1998,11 @@ export async function importGedcom(chatId, g) {
             deatAbt: (ind.deat && ind.deat.abt) || 0,
         }).run();
         byX.set(ind.__xref, ind.__xref);
+        datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
     }
     let famCount = 0, childCount = 0;
+    const importedEdges = new Set();
     for (const f of g.fams) {
         const h = f.husb && byX.get(f.husb), w = f.wife && byX.get(f.wife);
         const hasMarr = f.marr && f.marr.date;
@@ -2021,11 +2026,12 @@ export async function importGedcom(chatId, g) {
             } catch { /* дубли */ }
             for (const p of [h, w]) {
                 if (!p || p === c) continue;
-                const pk = await keyOfXref(chatId, p), ck = await keyOfXref(chatId, c);
+                const pk = datedKeys.get(p), ck = datedKeys.get(c);
                 if (!pk || !ck) continue;
-                const exists = (await edgeRows(chatId)).find(l => l.parent === pk && l.child === ck);
-                if (exists) continue;
+                const edge = JSON.stringify([pk, ck]);
+                if (importedEdges.has(edge)) continue;
                 await db.insert(edges).values({ chatId, parent: pk, child: ck, who: "c", famXref: f.__xref }).run();
+                importedEdges.add(edge);
             }
         }
     }
