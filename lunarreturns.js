@@ -1039,7 +1039,7 @@ function importGedcom(peerId, g) {
         chartWarnings: importChartWarnings(peerId) };
 }
 
-const { createExportData, personFromRow } = reqVk('lib/export-data');
+const { createExportData, personFromRow } = reqLib('export-data');
 
 function exportSnapshot(peerId, settings = getSettings(peerId)) {
     return {
@@ -1149,23 +1149,33 @@ async function sendViewer(format, peerId, keys, head, heroKey, heroXref, msgId, 
 }
 
 async function sendExportFile(peerId, head, msgId, convMsgId, op, input, toFile, errorText) {
-    return withWorkerIndicator(peerId, async (signal, progress, finish) => {
+    const timing = reqLib('import-timing').createExportTiming({ platform: 'vk', chat: peerId, message_id: convMsgId,
+        scope: 'command', command: '/' + op });
+    let status = 'error';
+    try { return await withWorkerIndicator(peerId, async (signal, progress, finish) => {
         let text = head, attachment;
         try {
-            const { title, file } = await runExportStep(peerId, op, { ...input, head, publicExport: true }, undefined, signal, progress);
+            const { title, file } = await timing.measure('prepare',
+                () => runExportStep(peerId, op, { ...input, head, publicExport: true }, undefined, signal, progress));
             signal?.throwIfAborted();
             text = title;
-            attachment = await vkUploadDoc(peerId, ...toFile(file, title), signal, () => progress?.(true));
+            attachment = await timing.measure('upload', () => vkUploadDoc(peerId, ...toFile(file, title), signal, () => progress?.(true)), Boolean);
         } catch (e) {
             signal?.throwIfAborted();
             console.error(op + ':', e.message);
             text = errorText(e);
         }
         signal?.throwIfAborted();
-        if (finish && await finish(text, attachment)) return;
+        if (finish && await timing.measure('publish', () => finish(text, attachment), Boolean)) {
+            status = attachment ? 'ok' : 'error';
+            return;
+        }
         signal?.throwIfAborted();
-        await messagesSend(peerId, text, msgId, convMsgId, undefined, attachment);
-    }, { msgId, convMsgId });
+        await timing.measure('publish', () => messagesSend(peerId, text, msgId, convMsgId, undefined, attachment));
+        status = attachment ? 'ok' : 'error';
+    }, { msgId, convMsgId }); }
+    catch (err) { if (isWorkerCancelled(err)) status = 'closed'; throw err; }
+    finally { timing.finish(status); }
 }
 
 // Повтор загрузки использует новый upload_url; docs.save повторяется при сетевом сбое.
@@ -1217,7 +1227,7 @@ const activeDnaExports = new Map();
 const workerUpdates = new (require('node:async_hooks').AsyncLocalStorage)();
 const workerIndicators = new Map();
 let indicatorSerial = 0;
-const { createExportPool } = reqVk('lib/export-pool');
+const { createExportPool } = reqLib('export-pool');
 let exportPool, workerTestOptions;
 
 function closeExportPool() {
@@ -1263,16 +1273,21 @@ async function withWorkerIndicator(peerId, run, indicator) {
         const key = `${peerId}:${original}`;
         cancelDnaExport(peerId, original);
         activeDnaExports.set(key, control);
-        let last = -Infinity, dots = 0;
-        const edit = () => vkApi('messages.edit', { peer_id: peerId, conversation_message_id: original,
-            message: indicator.text + '.'.repeat(dots), keyboard: indicator.keyboard })
-            .catch(e => console.error('worker progress:', e.message));
+        const nextDot = reqLib('import-timing').workDots(() => 4000 - indicator.text.length);
+        let dots = 0;
+        const edit = async () => {
+            try {
+                await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: original,
+                    message: indicator.text + '.'.repeat(dots), keyboard: indicator.keyboard });
+            } catch (e) { console.error('worker progress:', e.message); }
+        };
         try {
             await (control.progressTail = edit());
             return await run(control.signal, () => {
-                if (control.signal.aborted || dots >= 8 || performance.now() - last < 2000) return;
-                last = performance.now();
-                dots++;
+                if (control.signal.aborted) return;
+                const count = nextDot();
+                if (!count) return;
+                dots = count;
                 control.progressTail = control.progressTail.then(() => {
                     if (!control.signal.aborted) return edit();
                 });
@@ -1290,7 +1305,9 @@ async function withWorkerIndicator(peerId, run, indicator) {
     const backup = indicator?.backup;
     const job = { peerId, control, userId: indicator?.userId, tail: Promise.resolve() };
     workerIndicators.set(id, job);
-    let messageId, dots = 0, last = -Infinity, finalized = false, previousEdit = false;
+    const label = backup ? '🧬 Резерв прежнего дерева ⏳' : '⏳';
+    const nextDot = reqLib('import-timing').workDots(() => 4000 - label.length);
+    let messageId, finalized = false, previousEdit = false;
     const finish = async (message, attachment) => {
         await job.tail;
         control.signal.throwIfAborted();
@@ -1318,18 +1335,18 @@ async function withWorkerIndicator(peerId, run, indicator) {
         return true;
     };
     try {
-        const label = backup ? '🧬 Резерв прежнего дерева ⏳' : '⏳';
         messageId = await messagesSend(peerId, label, indicator?.msgId, indicator?.convMsgId, keyboard,
             undefined, false, undefined, backup);
         if (backup && !messageId) throw new Error('VK did not return a backup indicator message ID');
         control.signal.throwIfAborted();
         const result = await run(control.signal, retry => {
-            if (control.signal.aborted || (retry !== true && (dots >= 8 || performance.now() - last < 2000))) return;
-            last = performance.now();
-            const message = label + '.'.repeat(Math.min(++dots, 4000 - label.length));
+            if (control.signal.aborted) return;
+            const count = nextDot(retry);
+            if (count <= 0) return;
             const edit = job.tail.then(() => {
-                if (!control.signal.aborted) return vkApi('messages.edit', { peer_id: peerId, message_id: messageId, message, keyboard },
-                    backup ? control.signal : undefined);
+                if (control.signal.aborted) return;
+                return vkApi('messages.edit', { peer_id: peerId, message_id: messageId,
+                    message: label + '.'.repeat(count), keyboard }, backup ? control.signal : undefined);
             });
             job.tail = edit.catch(e => console.error('worker progress:', e.message));
             if (backup) return edit.catch(e => { if (lostWorkerIndicator(e)) throw e; });
@@ -1396,12 +1413,17 @@ async function exportWhole(o, kb) {
 async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
     const peerId = o.peer_id;
     const focused = !!(heroKey || dateless);
+    const timing = reqLib('import-timing').createExportTiming({ platform: 'vk', chat: peerId,
+        message_id: o.conversation_message_id, callback: o.event_id || o.id, scope: focused ? 'focus' : 'chat' });
+    let status = 'error', handingOff = false;
     const s = getSettings(peerId);
     const id = peerId + ':' + o.conversation_message_id;
     cancelDnaExport(peerId, o.conversation_message_id);
     const control = new AbortController();
     activeDnaExports.set(id, control);
-    let lastDot = -Infinity, dots = 0;
+    let progressLabel = head + '\n⏳';
+    const nextDot = reqLib('import-timing').workDots(() => 4000 - progressLabel.length);
+    let dots = 0;
     const isCurrent = () => activeDnaExports.get(id) === control && (!dateless || dateless.current());
     const editProgress = (text, attachment = '') => {
         const previous = control.progressTail;
@@ -1410,33 +1432,34 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
                 message: text, attachment, keyboard: kb ?? undefined });
         }).catch(e => console.error('DNA progress:', e.message));
     };
-    let showProgress = () => editProgress(head + '\n⏳' + '.'.repeat(dots));
+    let showProgress = () => editProgress(progressLabel + '.'.repeat(dots));
     const onProgress = progress => {
         const retry = progress === true;
         if (LOG_VK_TIMINGS && !retry) vkTiming('export_progress', { peer: peerId, cmid: o.conversation_message_id,
             event_id: o.event_id || o.id, ...progress });
-        const now = performance.now();
-        if (!isCurrent() || (!retry && (dots >= 8 || now - lastDot < 2000))) return;
-        lastDot = now;
-        dots++;
+        if (!isCurrent()) return;
+        const count = nextDot(retry);
+        if (!count) return;
+        dots = count;
         void showProgress();
     };
     let lease;
     try {
         const trace = { peer: peerId, cmid: o.conversation_message_id, event_id: o.event_id || o.id };
         const started = performance.now();
-        await showProgress();
+        await timing.measure('progress', () => showProgress());
         if (!isCurrent()) {
             if (activeDnaExports.get(id) === control) activeDnaExports.delete(id);
             return;
         }
-        lease = await openExport(peerId, s, { head: dateless?.title ?? head, heroKey, radius, heroXref,
-            fullPack: !focused, manualCancel: true, publicExport: true, keys: dateless?.keys }, trace, control.signal, onProgress);
-        const pack = await lease.step(heroKey ? 'focus' : 'flat');
+        lease = await timing.measure('snapshot', () => openExport(peerId, s, { head: dateless?.title ?? head, heroKey, radius, heroXref,
+            fullPack: !focused, manualCancel: true, publicExport: true, keys: dateless?.keys }, trace, control.signal, onProgress));
+        const pack = await timing.measure('pack', () => lease.step(heroKey ? 'focus' : 'flat'));
         if (control.signal.aborted) { lease.release(); return; }
         if (!focused) {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, pack.trim() ? 'роспись древа чата' : 'древо пусто');
             if (!pack.trim()) {
+                status = 'empty';
                 await editProgress(head + '\n(древо пусто)');
                 lease.release();
                 if (isCurrent()) activeDnaExports.delete(id);
@@ -1450,13 +1473,13 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         }
         if (dateless && !pack.trim()) throw new Error('Пустая роспись радиуса');
         if (LOG_VK_TIMINGS && heroKey) vkTiming('focus_prepare', { ...trace, status: 'ok', ms: elapsedMs(started) });
-        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, onRetry: () => onProgress(true),
+        handingOff = true;
+        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, exportTiming: timing, onRetry: () => onProgress(true),
             progress: (text, attachments) => {
+                progressLabel = text;
                 showProgress = () => {
-                    const suffix = '.'.repeat(Math.min(dots, 3997));
-                    const preview = text.length + suffix.length <= 4000 ? text
-                        : text.slice(0, 4000 - suffix.length - 3).trimEnd() + '…\n⏳';
-                    return editProgress(preview + suffix, attachments());
+                    const suffix = '.'.repeat(Math.min(dots, Math.max(0, 4000 - progressLabel.length)));
+                    return editProgress(progressLabel + suffix, attachments());
                 };
                 return showProgress();
             } });
@@ -1464,7 +1487,7 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         lease?.release();
         if (activeDnaExports.get(id) === control) activeDnaExports.delete(id);
         if (!control.signal.aborted) throw e;
-    }
+    } finally { if (!handingOff) timing.finish(control.signal.aborted ? 'closed' : status); }
 }
 
 async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
@@ -1485,6 +1508,8 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
     const atts = [], errors = [];
     let publicHead = title;
     const timing = LOG_VK_TIMINGS && { peer: peerId, cmid: o.conversation_message_id, event_id: o.event_id || o.id };
+    const exportTiming = offload?.exportTiming;
+    const measure = exportTiming?.measure ?? ((_stage, run) => run());
     const exportId = peerId + ':' + o.conversation_message_id;
     const token = offload?.control ?? Symbol();
     if (!offload) cancelDnaExport(peerId, o.conversation_message_id);
@@ -1498,15 +1523,17 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
     const notice = text => messagesSend(peerId, text, 0, o.conversation_message_id).catch(e => console.error('DNA notice:', e.message));
     const publish = async (label, make) => {
         if (!isCurrent()) return;
+        const format = label === 'роспись' ? 'ged.txt' : label.toLowerCase();
         let tier = 'prepare', started = timing && performance.now();
         try {
-            const file = await make();
+            const file = await measure('prepare', make, Boolean, { format });
             if (timing) vkTiming('export_stage', { ...timing, format: label, phase: tier,
                 status: file ? 'ok' : 'skipped', ms: elapsedMs(started) });
             if (!file || !isCurrent()) return;
             tier = 'upload';
             if (timing) started = performance.now();
-            const attachment = await vkUploadDoc(peerId, ...file, offload?.control.signal, offload?.onRetry);
+            const attachment = await measure('upload', () => vkUploadDoc(peerId, ...file, offload?.control.signal, offload?.onRetry),
+                Boolean, { format, bytes: typeof file[1] === 'string' ? Buffer.byteLength(file[1]) : file[1]?.length });
             if (!isCurrent()) return;
             atts.push(attachment);
             if (timing) vkTiming('export_stage', { ...timing, format: label, phase: tier, status: 'ok', ms: elapsedMs(started) });
@@ -1517,7 +1544,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
             errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
             return;
         }
-        if (isCurrent()) await editHold();
+        if (isCurrent()) await measure('publish', editHold, result => result === 1 || result === true, { format });
     };
     const run = async () => {
         const started = timing && performance.now();
@@ -1565,12 +1592,13 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
         } finally {
             offload?.lease.release();
             try {
-                if (isCurrent()) await finish();
+                if (isCurrent()) await measure('report', finish);
                 else if (status !== 'error') status = 'superseded';
             } catch (e) {
                 status = 'error';
                 throw e;
             } finally {
+                exportTiming?.finish(status === 'ok' && errors.length ? 'partial' : status);
                 if (timing) vkTiming('export_done', { ...timing, status: status === 'ok' && errors.length ? 'partial' : status,
                     ms: elapsedMs(started) });
             }
@@ -1987,6 +2015,11 @@ const groupAllowed = peer => !enforceGroupApproval || !isVkGroup(peer)
 
 async function routeGroupAccess(type, payload, peer) {
     if (!enforceGroupApproval) return false;
+    if (type === 'message_new' && isVkGroup(peer) && groupId > 0
+        && payload.action?.type === 'chat_kick_user' && payload.action.member_id === -groupId) {
+        approvalStore().departed(peer);
+        return true;
+    }
     if (type === 'message_event') {
         const p = unpay(payload.payload);
         return groupApproval.tap({ id: payload.event_id, chatId: peer, userId: payload.user_id, messageId: payload.conversation_message_id },
@@ -2062,7 +2095,7 @@ async function longPollInit() {
 // параллельная обработка по чатам: обновление разных peer_id идёт
 // одновременно (тяжёлая замена древа в одном чате не останавливает
 // остальные), внутри одного чата — строго по порядку (состояние древа,
-// gedPending и toggle-логика кнопок опираются на последовательность).
+// Подтверждения импорта и toggle-логика опираются на последовательность).
 // Синхронные участки БД-мутаций не перемежаются await'ами — гонок
 // между чатами нет; узкое место (event loop на sync-SQLite) смягчают
 // транзакция и WAL
@@ -2160,7 +2193,19 @@ async function holdAttach(peerId, log, sent, holdTxt, finalTxt, name, content,
 // дроп .ged-документа: скачать, разобрать и спросить кнопками «Да/Нет»;
 // текст файла до ответа держим в памяти (последний дроп выигрывает, живёт час)
 const GED_TTL = 3600000;
-const gedPending = new Map(); // peerId → {name, text, fromId, ts}
+const gedImports = () => reqLib('local-state').importStore(sq());
+
+async function promptGedImport(peerId, fromId, name, text, msgId, convMsgId, prompt) {
+    const store = gedImports();
+    const id = store.offer(peerId, fromId, name, text);
+    const button = (label, c) => ({ action: { type: 'callback', label, payload: JSON.stringify({ c, id }) }, color: 'secondary' });
+    const keyboard = JSON.stringify({ inline: true, buttons: [[button('Нет', 'ged:ign'), button('Да', 'ged:rep')]] });
+    const sent = await messagesSend(peerId, prompt, msgId, convMsgId, keyboard, undefined, true, undefined, true);
+    const cmid = Array.isArray(sent) ? sent.find(row => row.peer_id === peerId && !row.error)?.conversation_message_id : null;
+    store.bind(peerId, id, cmid);
+    console.log(/\.ged\.txt$/i.test(name) ? 'txt drop:' : 'ged drop:',
+        JSON.stringify({ request: id, file: name, prompt_cmid: cmid ?? null, peer: peerId }));
+}
 
 // скачать текст документа-дропа с ретраями: CDN отдаёт файл не сразу
 // (наблюдалось HTTP 502), поэтому после дропа ждём 3 с, попытка; провал —
@@ -2197,16 +2242,8 @@ async function handleGedDrop(peerId, doc, msgId, convMsgId, fromId) {
         return;
     }
     const s = gedStats(g);
-    gedPending.set(peerId, { name, text, fromId, ts: Date.now() });
-    const btn = (label, c) => ({
-        action: { type: "callback", label, payload: JSON.stringify({ c }) }, color: "secondary"
-    });
-    const kb = JSON.stringify({ inline: true, buttons: [[
-        btn("Нет", "ged:ign"),
-        btn("Да", "ged:rep"),
-    ]] });
-    await messagesSend(peerId, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата деревом?", msgId, convMsgId, kb);
+    await promptGedImport(peerId, fromId, name, text, msgId, convMsgId, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
+        + ", детей " + s.links + ". Заменить события чата деревом?");
 }
 
 // дроп .txt-документа с родословной росписью -+=: в ответе на триггер —
@@ -2260,19 +2297,10 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg) {
         console.log("txt tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.links, "детей, peer", peerId);
         return;
     }
-    gedPending.set(peerId, { name, text, fromId, ts: Date.now() });
-    const btn = (label, c) => ({
-        action: { type: "callback", label, payload: JSON.stringify({ c }) }, color: "secondary"
-    });
-    const kb = JSON.stringify({ inline: true, buttons: [[
-        btn("Нет", "ged:ign"),
-        btn("Да", "ged:rep"),
-    ]] });
-    await messagesSend(peerId, "📄 Файл " + name + ": персон " + new Set(tree.persons
+    await promptGedImport(peerId, fromId, name, text, msgId, convMsgId, "📄 Файл " + name + ": персон " + new Set(tree.persons
         .map(p => p.rec.n + "|" + (p.rec.d ?? ""))).size
         + ", семей " + tree.weddings.length + ", детей " + tree.children.length
-        + ". Заменить тем древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.",
-        msgId, convMsgId, kb);
+        + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.");
 }
 
 // ---- фокус-сообщение: «/» ответом на триггер, радиус родни 1–5 ----
@@ -2417,10 +2445,10 @@ function focusSpousePairs(peerId) {
 }
 
 // текст фокуса: заголовок (с датой смерти dd) + (bell ? список : гедком-фрагмент)
-function focusText(peerId, key, radius, dd, byFull = false, indicator) {
+function focusText(peerId, key, radius, dd, byFull = false, indicator, dabt) {
     const { mo, d: dToday } = mskNowParts();
     const mmdd = String(mo).padStart(2, "0") + "-" + String(dToday).padStart(2, "0");
-    return computeExport(peerId, 'bell', { heroKey: key, radius, head: focusHead(key, radius, dd) },
+    return computeExport(peerId, 'bell', { heroKey: key, radius, head: focusHead(key, radius, dd, dabt) },
         { weddings: weddingRows(peerId), mmdd, byFull }, indicator);
 }
 
@@ -2480,14 +2508,15 @@ function resolveReply(peerId, reply, withWeddingCompleteness = false) {
 
 
 // Непустая строка результата означает, что старое дерево нельзя заменять.
-async function sendTreeBackup(peerId, origin) {
+async function sendTreeBackup(peerId, origin, measure = (_stage, run) => run()) {
     if (!q1("SELECT xref FROM indi WHERE chat=? LIMIT 1", peerId)) return '';
     const { setTimeout: delay } = require('node:timers/promises');
     const caption = "🧬 Резерв прежнего дерева";
     try {
         await withWorkerIndicator(peerId, async (signal, progress, finish) => {
-            const g = await runExportStep(peerId, 'gedcom', { publicExport: false }, undefined, signal);
-            const attachment = await vkUploadDoc(peerId, fileBaseOf("Гедком-древо чата") + "-old.ged", g, signal, progress, !!signal);
+            const g = await measure('backup_build', () => runExportStep(peerId, 'gedcom', { publicExport: false }, undefined, signal));
+            const attachment = await measure('backup_upload', () => vkUploadDoc(peerId, fileBaseOf("Гедком-древо чата") + "-old.ged", g, signal, progress, !!signal));
+            await measure('backup_publish', async () => {
             if (!signal) {
                 // При catchUp Long Poll ещё не принимает кнопки.
                 if (!(await messagesSend(peerId, caption, 0, 0, null, attachment)))
@@ -2503,6 +2532,7 @@ async function sendTreeBackup(peerId, origin) {
                     await delay(10000, undefined, { signal });
                 }
             }
+            });
         }, { ...origin, backup: true });
         return '';
     } catch (e) {
@@ -2514,15 +2544,17 @@ async function sendTreeBackup(peerId, origin) {
 
 // замена дерева чата гедкомом только после публикации резерва.
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
-async function replaceWithGedcom(peerId, g, origin) {
-    const head = await sendTreeBackup(peerId, origin);
+async function replaceWithGedcom(peerId, g, origin, importId, measure = (_stage, run) => run()) {
+    const head = await measure('backup_total', () => sendTreeBackup(peerId, origin, measure), error => !error);
     if (head) return { ok: false, head };
+    return measure('transaction', () => {
     // одна транзакция: без неё каждый INSERT — свой коммит на диск, большое
     // древо (тысячи персон) пишется минутами
     const started = LOG_VK_TIMINGS && performance.now();
     let status = 'error';
     sq().exec("BEGIN");
     try {
+        if (importId && !gedImports().consume(peerId, importId)) throw new Error('Import request superseded');
         const r = importGedcom(peerId, g);
         sq().exec("COMMIT");
         status = 'ok';
@@ -2533,6 +2565,7 @@ async function replaceWithGedcom(peerId, g, origin) {
     } finally {
         if (LOG_VK_TIMINGS) vkTiming('import_transaction', { peer: peerId, status, ms: elapsedMs(started) });
     }
+    });
 }
 
 // payload — JSON-объект (после перехода на POST ВК отдаёт его объектом)
@@ -2853,7 +2886,8 @@ const updateRouter = createUpdateRouter({
     GED_TTL, answerEvent, applyTree, bellKeyboard, routeGroupAccess, groupAllowed,
     clearChatTree, cmidText, cutAndGraft, deleteByCmid, deleteEventCascade, editOrigin,
     editOriginDoc, editTrigger, findRecordByCmid, focusHead, focusLabel, focusKeyboard,
-    focusSpousePairs, focusText, gedPending, getSettings, handleGedDrop, handleTxtDrop, hasTree,
+    focusSpousePairs, focusText, gedImports, deleteRequests: () => reqLib('local-state').importStore(sq(), true),
+    getSettings, handleGedDrop, handleTxtDrop, hasTree, sq,
     holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, markSeen, messagesSend,
     mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
     replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus, sendGedcom,

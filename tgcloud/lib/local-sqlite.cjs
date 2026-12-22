@@ -55,6 +55,10 @@ function ensureSchema(sdb, platform = 'vk') {
                 DROP TABLE lr_old_indi; DROP TABLE lr_old_fam; DROP TABLE lr_old_chil; DROP TABLE lr_old_edges; DROP TABLE lr_old_settings;`);
         }
         sdb.exec(`
+    CREATE TABLE IF NOT EXISTS lr_import(chat INTEGER PRIMARY KEY, id TEXT NOT NULL, from_id INTEGER NOT NULL,
+        name TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL, message_id INTEGER);
+    CREATE TABLE IF NOT EXISTS lr_delete(chat INTEGER PRIMARY KEY, id TEXT NOT NULL, from_id INTEGER NOT NULL,
+        name TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL, message_id INTEGER);
     CREATE TABLE IF NOT EXISTS ged_drops(chat_id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL,
         file_name TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS focus_view(id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
@@ -74,6 +78,7 @@ function ensureSchema(sdb, platform = 'vk') {
         source_key TEXT NOT NULL, source_peer INTEGER NOT NULL, source_cmid INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_day ON voice_gift_choices(day, scope, person_key);
     CREATE INDEX IF NOT EXISTS voice_gift_choice_source ON voice_gift_choices(source_key);
+    CREATE TABLE IF NOT EXISTS lr_inbox(update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         sdb.exec(stateSql.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS '));
         sdb.exec(groupsSql.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS '));

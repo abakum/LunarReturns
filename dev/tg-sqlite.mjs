@@ -1,6 +1,7 @@
 // Local implementation of the sdk/db subset used by tgcloud.
 import { DatabaseSync } from 'node:sqlite';
-import { groupStore, initState, groupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { groupStore, importStore, initState, groupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
 import { ensureSchema } from '../../tgcloud/lib/local-sqlite.cjs';
 
 const quote = name => `"${name.replaceAll('"', '""')}"`;
@@ -61,6 +62,15 @@ export function table(name, cols, extras) {
 const meta = 'lr_poll_state';
 const groups = 'lr_group_access';
 let sqlite;
+const transaction = new AsyncLocalStorage();
+let writing;
+async function quiet() {
+    while (writing && transaction.getStore() !== writing) await writing;
+}
+async function isolated(run) {
+    while (writing && transaction.getStore() !== writing) await writing;
+    return run();
+}
 export function openState(file, botId, loadSnapshot) {
     if (sqlite) throw new Error('Local Telegram database already open');
     const connection = new DatabaseSync(file);
@@ -100,7 +110,17 @@ export function openState(file, botId, loadSnapshot) {
         }
         connection.exec('COMMIT');
         sqlite = connection;
-        return { ...state, ...groupStore(connection), connection, close() { sqlite = undefined; connection.close(); } };
+        return { ...state, ...groupStore(connection), connection, imports: importStore(connection), deletions: importStore(connection, true),
+            quiet,
+            async replaceTree(run) {
+                while (writing) await writing;
+                connection.exec('BEGIN IMMEDIATE');
+                let release;
+                writing = new Promise(resolve => { release = resolve; });
+                try { const result = await transaction.run(writing, run); connection.exec('COMMIT'); return result; }
+                catch (err) { connection.exec('ROLLBACK'); throw err; }
+                finally { writing = undefined; release(); }
+            }, close() { sqlite = undefined; connection.close(); } };
     } catch (err) {
         connection.close();
         throw err;
@@ -130,7 +150,9 @@ const fieldsOf = (t, values) => Object.entries(values).map(([key, value]) => {
     if (!Object.hasOwn(t[columns], key)) throw new Error(`Unknown local SQLite column: ${key}`);
     return [quote(t[columns][key].name), value?.params && typeof value.text === 'string' ? value : fragment('?', [bind(value)])];
 });
-const changes = (query, params) => ({ rowsAffected: sqlite.prepare(query).run(...params).changes });
+async function changes(query, params) {
+    return isolated(() => ({ rowsAffected: sqlite.prepare(query).run(...params).changes }));
+}
 const assignments = fields => fields.map(([name, value]) => `${name}=${value.text}`).join(', ');
 const parameters = fields => fields.flatMap(([, value]) => value.params);
 
@@ -141,8 +163,8 @@ export const db = {
             const query = (...terms) => {
                 const where = and(...terms);
                 const statement = sqlite.prepare(`SELECT ${project(selected)} FROM ${t[tableName]} WHERE ${where.text}`);
-                return { async all() { return statement.all(...where.params).map(row => decode(row, selected)); },
-                    async get() { return decode(statement.get(...where.params), selected); },
+                return { all: () => isolated(() => statement.all(...where.params).map(row => decode(row, selected))),
+                    get: () => isolated(() => decode(statement.get(...where.params), selected)),
                     async values() { return (await this.all()).map(Object.values); } };
             };
             return { where: query, all: () => query().all(), get: () => query().get(), values: () => query().values() };
@@ -163,7 +185,7 @@ export const db = {
                 },
                 onConflictDoNothing({ target } = {}) { query += ` ON CONFLICT${conflict(target)} DO NOTHING`; return this; },
                 returning(selected = t[columns]) {
-                    const promise = Promise.resolve().then(() => sqlite.prepare(`${query} RETURNING ${project(selected)}`)
+                    const promise = isolated(() => sqlite.prepare(`${query} RETURNING ${project(selected)}`)
                         .all(...params).map(row => decode(row, selected)));
                     promise.run = () => promise;
                     return promise;
@@ -186,6 +208,6 @@ export const db = {
     },
     async $count(t, ...terms) {
         const where = and(...terms);
-        return sqlite.prepare(`SELECT count(*) AS count FROM ${t[tableName]} WHERE ${where.text}`).get(...where.params).count;
+        return isolated(() => sqlite.prepare(`SELECT count(*) AS count FROM ${t[tableName]} WHERE ${where.text}`).get(...where.params).count);
     },
 };

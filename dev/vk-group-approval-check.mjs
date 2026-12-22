@@ -21,6 +21,7 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     base.close();
     const requests = [];
     const warnings = t.mock.method(console, 'warn', () => {});
+    const logs = t.mock.method(console, 'log', () => {});
     let nextPrompt = 8;
     let welcomed = false;
     const promptText = new Map();
@@ -68,6 +69,9 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
     assert.ok(!requests.some(([method, p]) => method === 'messages.send'
         && (p.peer_id === String(fresh) || p.peer_ids === String(fresh))));
     await tap(fresh, true);
+    assert.ok(logs.mock.calls.some(({ arguments: args }) => args[0] === 'кнопка: ' + JSON.stringify({
+        platform: 'vk', chat: owner, message_id: 8, callback: 'tap', payload: { c: 'group:approve', peer: fresh, approved: true },
+    })));
     const welcome = requests.findIndex(([m, p]) => m === 'messages.send' && p.peer_ids === String(fresh)
         && p.message.startsWith('Отправьте событие'));
     assert.ok(welcome >= 0);

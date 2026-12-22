@@ -26,7 +26,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (richText) return;
         const text = String(msg.text || "");
         // Replay does not pass reply context to the command handler.
-        if (msg.reply_message && /^\s*\//m.test(text)) {
+        if (msg.reply_message) {
             if (msg.date) markSeen(msg.date);
             return;
         }
@@ -283,7 +283,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                     // как тап: радиус не глубже имеющихся связей
                     const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), skey, radius);
                     const r = normalizeFocusRadius(radius, depth, COMMAND_MAX_RADIUS);
-                    const txt = await focusText(peerId, skey, r, rec.dd);
+                    const txt = await focusText(peerId, skey, r, rec.dd, false, undefined, rec.dabt);
                     await finish(txt);
                     console.log("bell text:", skey, "радиус", r, "peer", peerId);
                     return;

@@ -175,9 +175,9 @@ const srv = http.createServer((req, res) => {
                     showBot(m, true);
                     return json({ response: 1 });
                 }
+                if (p.keyboard !== undefined) m.kb = p.keyboard;
                 if (p.attachment) { m.text = (p.message !== undefined ? String(p.message) + '\n' : '') + '📎 вложение ' + String(p.attachment); showBot(m, true); }
                 else if (p.message !== undefined) { m.text = String(p.message); showBot(m, true); }
-                if (p.keyboard !== undefined) m.kb = p.keyboard;
                 return json({ response: 1 });
             }
             if (method === 'messages.getByConversationMessageId') {

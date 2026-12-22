@@ -21,7 +21,7 @@ function createExportPool(timing, testOptions, idleMs = 90000) {
 
     function ensureWorker() {
         if (worker) return;
-        const current = new Worker(path.join(__dirname, 'export-worker.js'), { env: { TZ: process.env.TZ }, execArgv: [], ...testOptions });
+        const current = new Worker(path.join(__dirname, 'export-worker.cjs'), { env: { TZ: process.env.TZ }, execArgv: [], ...testOptions });
         current.unref();
         worker = current;
         current.on('message', msg => {

@@ -54,7 +54,7 @@ fi
 
 app=/usr/local/lib/lunarreturns-tg
 install -d -o root -g root -m 755 "$app" "$app/dev" "$app/tgcloud" "$app/node_modules" "$app/node_modules/sdk"
-install -o root -g root -m 644 dev/poll.mjs "$app/dev/poll.mjs"
+install -o root -g root -m 644 dev/poll.mjs dev/polling-handlers.mjs "$app/dev/"
 install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcloud/"
 cp -R -- tgcloud/handlers tgcloud/lib "$app/tgcloud/"
 install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"

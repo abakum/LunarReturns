@@ -10,6 +10,8 @@ const { DEAT_Y_ABT } = require('./event-time.cjs');
 
 const REPLY_TARGET_ERROR = "Не удалось найти цитируемую запись в дереве этого чата. Ответьте на актуальное событие пользователя, расчёт, фокус или экспорт ветви самого бота с однозначным героем. Для всего чата отправьте команду без ответа.";
 
+const DAILY_HELP = 'Блок «Сейчас» приходит ежедневно, если включён колокольчик или хотя бы один религиозный календарь.\n';
+const DNA_HELP = '🧬 Сейчас: роспись без дополнительных файлов.\n';
 const HELP = "Отправьте событие, покажу лунно-солнечные юбилеи:\n"
     + "Иван 1950-01-02 12:30 (Пермь)\n"
     + "Без времени — полдень, без зоны — МСК. Можно указать дату смерти.\n\n"
@@ -21,9 +23,10 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "/today — «Сейчас» по МСК и события по подписке. Можно вызвать повторно.\n"
     + "/bell — список событий, /gedcom — древо: в ответ на событие — родня героя, без ответа — весь чат. /bell2 и /gedcom2 — радиус 2.\n"
     + "/bell0 и /bell1 без ответа выключают и включают ежедневные оповещения о годовщинах, не затрагивая религиозные дни и список 🔔.\n"
-    + "В ВК блок «Сейчас» приходит ежедневно, если включён колокольчик или хотя бы один религиозный календарь.\n"
+    + DAILY_HELP
     + "/epub, /pdf и /html — древо одним файлом. В ответ на запись или фокус у /bell, /gedcom, /epub, /pdf и /html суффикс 1–9 задаёт радиус (например, /html9). Без суффикса экспорты берут радиус из заголовка, иначе 1; /bell берёт 1. Без ответа суффиксы 2–9 не ограничивают выдачу по чату.\n"
-    + "🧬 по умолчанию показывает только роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
+    + "🧬 показывает роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
+    + DNA_HELP
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
     + "/trim1 — импорт .ged/.ged.txt: инициалы, без мест и примечаний; /trim0 — полные данные (trim=0).\n"
@@ -35,10 +38,19 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "Замена всего дерева из .ged или .ged.txt требует подтверждения (Нет / Да). При «Да» бот сначала выгружает резерв, если дерево не пустое. Если резерв не удалось выгрузить, замена отменяется.\n\n"
     + "Формат росписи: https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md";
 
-function helpText(settings = {}) {
-    return HELP.replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
+function helpText(settings = {}, scheduled = true) {
+    const formats = ['gedcom', 'pdf', 'epub', 'html'].filter(key => settings[key]).map(key => key.toUpperCase());
+    return (scheduled ? HELP : HELP.replace(DAILY_HELP, ''))
+        .replace(DNA_HELP, formats.length ? `🧬 Сейчас: роспись + ${formats.join(', ')}.\n` : DNA_HELP)
+        .replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
         .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
         .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
+}
+
+function isHelpText(text) {
+    const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)')
+        .replace(/^🧬 Сейчас: роспись.*\n/m, DNA_HELP);
+    return normalized === HELP || normalized === helpText({}, false);
 }
 
 // примерная дата текстом: гранулярность G — урезание («1234», «1234-05»),
@@ -158,6 +170,6 @@ function jubileeText(rec, note, detail = false) {
     return head + '\n' + la(t, detail).join('\n');
 }
 
-module.exports = { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
+module.exports = { REPLY_TARGET_ERROR, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
     chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch };

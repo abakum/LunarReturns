@@ -1,10 +1,10 @@
 'use strict';
 const { parentPort } = require('node:worker_threads');
-const { createExportData } = require('./export-data.js');
-const { focusListKeys, focusListText, focusListMessage, focusSearch, prepareReplySearch } = require('../../tgcloud/lib/tree.cjs');
-const { checkEpubLimit } = require('../../tgcloud/lib/epub.cjs');
-const { createFlatAnnotationScope, datelessFocusList, datelessSearchLine, flatSearch, personSearchLines } = require('../../tgcloud/lib/flat.cjs');
-const { findPersonSearch } = require('../../tgcloud/lib/text.cjs');
+const { createExportData } = require('./export-data.cjs');
+const { focusListKeys, focusListText, focusListMessage, focusSearch, prepareReplySearch } = require('./tree.cjs');
+const { checkEpubLimit } = require('./epub.cjs');
+const { createFlatAnnotationScope, datelessFocusList, datelessSearchLine, flatSearch, personSearchLines } = require('./flat.cjs');
+const { findPersonSearch } = require('./text.cjs');
 
 let job;
 parentPort.on('message', async ({ op, input }) => {
@@ -12,7 +12,8 @@ parentPort.on('message', async ({ op, input }) => {
     if (op === 'open') {
         const { snapshot, head, heroKey, radius, heroXref, fullPack, manualCancel } = input;
         job = { data: snapshot && createExportData(snapshot, input.publicExport), settings: snapshot?.settings, head, heroKey, radius, heroXref,
-            keys: input.keys, fullPack, progress: manualCancel ? (phase, done, total) => parentPort.postMessage({ progress: { phase, done, total } }) : undefined };
+            keys: input.keys, fullPack, rawHtml: input.rawHtml,
+            progress: manualCancel ? (phase, done, total) => parentPort.postMessage({ progress: { phase, done, total } }) : undefined };
         return parentPort.postMessage({ result: null });
     }
     const started = performance.now();
@@ -51,12 +52,12 @@ parentPort.on('message', async ({ op, input }) => {
             const ged = getGed();
             progress?.('gedcom', ged.length, ged.length);
             checkEpubLimit(ged, op.toUpperCase());
-            job.viewer ??= data.exportViewer(ged, heroKey, heroXref, radius, settings, await getChart(), progress);
+            job.viewer ??= data.exportViewer(ged, heroKey, heroXref, radius, settings, await getChart(), progress, job.rawHtml);
             result = job.viewer(op);
             break;
         }
-        case 'parse_gedcom': result = require('../../tgcloud/lib/parse.cjs').parseGedcom(input); break;
-        case 'parse_flat': result = require('../../tgcloud/lib/parse.cjs').parseTree(input); break;
+        case 'parse_gedcom': result = require('./parse.cjs').parseGedcom(input); break;
+        case 'parse_flat': result = require('./parse.cjs').parseTree(input); break;
         case 'flat_search': {
             if (!input.exact) { result = flatSearch(data.chatFlatText(), input); break; }
             const snapshot = data.flatRows();

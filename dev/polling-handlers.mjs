@@ -1,0 +1,281 @@
+import { withBotApi, BotApiError, InputFile } from 'sdk';
+import message from '../tgcloud/handlers/message.js';
+import callback from '../tgcloud/handlers/callback_query.js';
+import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib/import-timing.cjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { randomBytes } from 'node:crypto';
+import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
+
+const exportPool = createExportPool();
+const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
+
+export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool }) {
+    const { openState } = await import('sdk/db');
+    const state = openState(file, bot.id, loadSnapshot);
+    return { dispatch: createPollingDispatch({ bot, call, download, state, platform, wait, pool }), state };
+}
+
+export function createPollingDispatch({ bot, call, download, state, platform = 'tg', wait = delay, pool = exportPool }) {
+    const backups = new Map();
+    const exports = new Map();
+    const standalone = new Map();
+    const panelKey = query => `${query.message?.chat?.id}:${query.message?.message_id}`;
+    const exportToClose = query => ['close', 'dateless:close'].includes(query?.data) && exports.get(panelKey(query));
+    if (state) state.cancelWork = async query => {
+        const work = query?.data?.startsWith?.('work:cancel:') && standalone.get(panelKey(query));
+        const exporting = exportToClose(query) || work;
+        if (exporting) {
+            const valid = Number.isSafeInteger(query.from?.id) && query.from.id > 0 && !exporting.controller.signal.aborted
+                && (!work || work.user === query.from.id && query.data === `work:cancel:${work.user}`);
+            if (valid) exporting.controller.abort();
+            await call('answerCallbackQuery', { callback_query_id: query.id,
+                text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+            if (valid) await call('deleteMessage', { chat_id: query.message.chat.id, message_id: query.message.message_id }, undefined, true).catch(() => {});
+            return true;
+        }
+        const id = typeof query?.data === 'string' && /^backup:cancel:([a-f0-9]{24})$/.exec(query.data)?.[1];
+        if (!id) return false;
+        const job = backups.get(id);
+        const valid = job && Number.isSafeInteger(job.user) && job.user > 0
+            && query.from?.id === job.user && query.message?.chat?.id === job.chat
+            && query.message.message_id === job.message && !job.controller.signal.aborted;
+        if (valid) job.controller.abort();
+        await call('answerCallbackQuery', { callback_query_id: query.id,
+            text: valid ? 'Замена отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+        return true;
+    };
+    const local = { ...state, importTiming: context => createImportTiming({ platform, ...context }),
+        exportTiming: context => createExportTiming({ platform, ...context }) };
+    async function openExport(chat, settings, input, signal, onProgress) {
+        signal.throwIfAborted();
+        await state.quiet();
+        signal.throwIfAborted();
+        const query = (table, order = 'rowid') => state.connection.prepare(`SELECT * FROM ${table} WHERE chat=? ORDER BY ${order}`).all(chat);
+        const snapshot = { people: query('indi'), families: query('fam'), children: query('chil'),
+            pairs: state.connection.prepare('SELECT p,c FROM links WHERE chat=? ORDER BY id').all(chat).map(({ p, c }) => [p, c]), settings };
+        return pool.open({ snapshot, ...input, rawHtml: true, publicExport: true, manualCancel: true },
+            { platform, chat }, signal, Buffer.byteLength(JSON.stringify(snapshot)), onProgress);
+    }
+    function multipart(args, file) {
+        const body = new FormData();
+        const blob = new Blob([file.bytes], { type: file.type || 'application/octet-stream' });
+        for (const [key, value] of Object.entries(args)) {
+            if (key === 'document') body.append(key, blob, file.filename);
+            else if (key === 'media') {
+                body.append(key, JSON.stringify({ ...value, media: 'attach://file' }));
+                body.append('file', blob, file.filename);
+            } else if (value != null) body.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+        }
+        return body;
+    }
+    async function progress(target, label, markup, signal, dots) {
+        const count = Math.min(dots, 4096 - label.length);
+        if (count <= 0) return;
+        await call('editMessageText', { ...target, text: label + '.'.repeat(count), reply_markup: markup }, signal, true).catch(() => {});
+    }
+    function indicator(target, label, markup, signal) {
+        const next = workDots(() => 4096 - label.length);
+        let tail = Promise.resolve();
+        return {
+            show(retry = false) {
+                if (signal.aborted) return tail;
+                const count = next(retry);
+                if (count) tail = tail.then(() => { if (!signal.aborted) return progress(target, label, markup, signal, count); });
+                return tail;
+            },
+            flush: () => tail,
+        };
+    }
+    async function publish(args, file, signal, onRetry) {
+        const body = multipart(args, file);
+        for (let attempt = 1;; attempt++) {
+            signal.throwIfAborted();
+            try {
+                const result = await call('editMessageMedia', body, signal, true);
+                signal.throwIfAborted();
+                if (result?.message_id === args.message_id) return result;
+                throw new Error('Document edit not confirmed');
+            } catch (err) {
+                signal.throwIfAborted();
+                if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)) throw err;
+                console.warn('export publish retry:', JSON.stringify({ platform, chat: args.chat_id, message_id: args.message_id,
+                    attempt, code: err.code ?? null, reason: err.message }));
+                await onRetry?.();
+                signal.throwIfAborted();
+                await wait(Math.max(10000, err.retryMs || 0), undefined, { signal });
+            }
+        }
+    }
+    return function dispatch(update) {
+        const incoming = update.message ?? update.callback_query?.message;
+        const thread = incoming?.message_thread_id;
+        const cq = update.callback_query;
+        if (state && (cq?.data?.startsWith?.('backup:cancel:') || exportToClose(cq)
+            || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
+        const dna = state && ['tree', 'foctree', 'dateless:tree'].includes(cq?.data) && cq.message?.message_id > 0
+            ? { controller: new AbortController() } : null;
+        let dnaProgress;
+        const exportSignal = dna && (state.pollSignal ? AbortSignal.any([dna.controller.signal, state.pollSignal]) : dna.controller.signal);
+        let exportWork;
+        let stopStandalone;
+        const buildExport = async (chat, format, settings, input) => {
+            const signal = exportSignal || exportWork?.signal;
+            if (!signal) throw new Error('Export indicator not available');
+            const lease = await openExport(chat, settings, input, signal, () => exportWork?.progress.show());
+            try {
+                const caption = await lease.step('public_head');
+                const result = await lease.step(format);
+                const [name, bytes] = Array.isArray(result) ? result : [undefined, result];
+                return { caption, name, bytes: typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes, type: mime[format] };
+            } catch (err) {
+                if (signal.aborted) throw new BotApiError('message to edit not found', 400);
+                throw err;
+            } finally { lease.release(); }
+        };
+        const context = cq && state ? { ...local, async publishBackup(chat, file, caption) {
+            const id = randomBytes(12).toString('hex');
+            const controller = new AbortController();
+            const empty = { inline_keyboard: [] };
+            const markup = { inline_keyboard: [[{ text: '❌', callback_data: `backup:cancel:${id}` }]] };
+            const prompt = await call('sendMessage', { chat_id: chat, text: `${caption} ⏳`,
+                ...(thread > 0 ? { message_thread_id: thread } : {}),
+                reply_markup: markup });
+            if (!Number.isSafeInteger(prompt?.message_id) || prompt.message_id <= 0) return false;
+            const job = { controller, chat, user: cq.from?.id, message: prompt.message_id };
+            backups.set(id, job);
+            const target = { chat_id: chat, message_id: job.message };
+            const body = new FormData();
+            body.append('chat_id', String(chat));
+            body.append('message_id', String(job.message));
+            body.append('media', JSON.stringify({ type: 'document', media: 'attach://file', caption }));
+            // Keep cancellation available if the edit succeeds but its response is lost.
+            body.append('reply_markup', JSON.stringify(markup));
+            body.append('file', new Blob([file.bytes], { type: file.type }), file.filename);
+            const stop = state.watchWork?.();
+            const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
+            const backupProgress = indicator(target, `${caption} ⏳`, markup, signal);
+            try {
+                for (let attempt = 1; !signal.aborted; attempt++) {
+                    try {
+                        const sent = await call('editMessageMedia', body, signal, true);
+                        if (sent?.message_id !== job.message) throw new Error('Backup edit not confirmed');
+                        if (signal.aborted) break;
+                        await call('editMessageReplyMarkup', { ...target, reply_markup: empty }, signal, true).catch(() => {});
+                        if (signal.aborted) break;
+                        return true;
+                    } catch (err) {
+                        if (signal.aborted) break;
+                        if ([401, 403, 409].includes(err.code)) {
+                            await call('editMessageReplyMarkup', { ...target, reply_markup: empty }, undefined, true).catch(() => {});
+                            return false;
+                        }
+                        console.warn('backup publish retry:', JSON.stringify({ platform, chat, attempt, code: err.code ?? null }));
+                        await backupProgress.show(true);
+                        await wait(Math.max(10000, err.retryMs || 0), undefined, { signal }).catch(err => {
+                            if (!signal.aborted) throw err;
+                        });
+                    }
+                }
+                if (controller.signal.aborted) await call('deleteMessage', target, undefined, true).catch(() => {});
+                return controller.signal.aborted ? 'cancelled' : false;
+            } finally { backups.delete(id); stop?.(); }
+        }, exportSignal, buildExport, openExport: dna ? (chat, settings, input) => openExport(chat, settings, input, exportSignal,
+            () => dnaProgress?.show()) : undefined }
+            : { ...local, buildExport };
+        let answered = false;
+        const acknowledge = (text, params = {}) => {
+            if (answered) return Promise.resolve();
+            answered = true;
+            return call('answerCallbackQuery', { ...params, callback_query_id: cq.id, text: text?.trim() ? text : 'Готово' });
+        };
+        return withBotApi(async (method, params) => {
+            if (cq?.id && method === 'answerCallbackQuery') return acknowledge(params?.text, params);
+            if (method === 'getMe') return bot;
+            if (method === 'getFileContent') {
+                const fileId = typeof params === 'string' ? params : params?.file_id;
+                const result = await call('getFile', { file_id: fileId });
+                if (!result?.file_path) throw new BotApiError('File unavailable', 400);
+                return download(result.file_path);
+            }
+            const args = { ...params };
+            const isExportPanel = state && update.message && method === 'sendMessage' && /^(?:🧬|🖨️|📖)⏳$/.test(args.text ?? '')
+                && args.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === `work:cancel:${incoming.from?.id}`;
+            if (isExportPanel) args.text = '⏳';
+            if (['sendMessage', 'sendDocument'].includes(method) && args.chat_id === incoming?.chat?.id
+                && Number.isSafeInteger(thread) && thread > 0) args.message_thread_id ??= thread;
+            let body = args;
+            const file = method === 'sendDocument' ? args.document : method === 'editMessageMedia' ? args.media?.media : null;
+            try {
+                exportSignal?.throwIfAborted();
+                exportWork?.signal.throwIfAborted();
+                if (dna && method === 'sendDocument' && file instanceof InputFile) {
+                    const prompt = await call('sendMessage', { chat_id: args.chat_id, reply_parameters: args.reply_parameters,
+                        message_thread_id: args.message_thread_id, text: '⏳ ' + args.caption }, exportSignal);
+                    if (!Number.isSafeInteger(prompt?.message_id) || prompt.message_id <= 0) throw new Error('Export panel not confirmed');
+                    const target = { chat_id: args.chat_id, message_id: prompt.message_id };
+                    try {
+                        return await publish({ ...target, media: { type: 'document', media: file, caption: args.caption } }, file, exportSignal,
+                            () => dnaProgress?.show(true));
+                    } catch (err) {
+                        const cleanup = dna.controller.signal.aborted ? 'deleteMessage' : 'editMessageText';
+                        await call(cleanup, cleanup === 'deleteMessage' ? target : { ...target, text: 'Не удалось выложить файл.' }, undefined, true).catch(() => {});
+                        throw err;
+                    }
+                }
+                if (method === 'editMessageMedia' && file instanceof InputFile && exportWork
+                    && args.chat_id === incoming.chat.id && args.message_id === exportWork.messageId) {
+                    await exportWork.progress.flush();
+                    exportWork.timing.mark('prepare');
+                    const sent = await exportWork.timing.measure('upload_publish',
+                        () => publish({ ...args, reply_markup: exportWork.markup }, file, exportWork.signal, () => exportWork.progress.show(true)), Boolean, { bytes: file.bytes?.length });
+                    exportWork.status = 'ok';
+                    standalone.delete(exportWork.key);
+                    await call('editMessageReplyMarkup', { chat_id: args.chat_id, message_id: args.message_id,
+                        reply_markup: { inline_keyboard: [] } }, undefined, true).catch(() => {});
+                    return sent;
+                }
+                if (method === 'editMessageText' && dna && args.message_id === incoming.message_id) await dnaProgress?.flush();
+                if (method === 'editMessageText' && args.message_id === exportWork?.messageId) await exportWork.progress.flush();
+                if (file instanceof InputFile) body = multipart(args, file);
+                const result = await call(method, body, exportSignal || exportWork?.signal);
+                if (dna && method === 'editMessageText' && args.message_id === incoming.message_id && args.text?.endsWith('⏳')) {
+                    dnaProgress = indicator({ chat_id: args.chat_id, message_id: args.message_id }, args.text, args.reply_markup, exportSignal);
+                }
+                if (isExportPanel && Number.isSafeInteger(result?.message_id) && result.message_id > 0) {
+                    const controller = new AbortController();
+                    const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
+                    const key = `${args.chat_id}:${result.message_id}`;
+                    exportWork = { controller, signal, key, user: incoming.from.id, messageId: result.message_id, markup: args.reply_markup,
+                        progress: indicator({ chat_id: args.chat_id, message_id: result.message_id }, args.text, args.reply_markup, signal),
+                        status: 'error', timing: createExportTiming({ platform, chat: args.chat_id,
+                            message_id: result.message_id, scope: 'command', command: incoming.text?.trim().split(/\s/, 1)[0] }) };
+                    standalone.set(key, exportWork);
+                    stopStandalone = state.watchWork?.();
+                }
+                return result;
+            }
+            catch (err) {
+                if (exportWork?.controller.signal.aborted) throw new BotApiError('message to edit not found', 400);
+                throw new BotApiError(err.message, err.code);
+            }
+        }, async () => {
+            const timer = cq?.id && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);
+            if (dna) exports.set(panelKey(cq), dna);
+            const stop = dna && state.watchWork?.();
+            try {
+                if (update.message) return await message(update.message, { update, local: context });
+                return await callback(cq, { update, local: context });
+            } finally {
+                if (dna) { await dnaProgress?.flush(); exports.delete(panelKey(cq)); stop?.(); }
+                if (exportWork) {
+                    await exportWork.progress.flush();
+                    standalone.delete(exportWork.key);
+                    stopStandalone?.();
+                    exportWork.timing.finish(exportWork.signal.aborted ? 'closed' : exportWork.status);
+                }
+                if (timer) clearTimeout(timer);
+                if (cq?.id && !answered) await acknowledge('Кнопка недоступна').catch(() => {});
+            }
+        });
+    };
+}

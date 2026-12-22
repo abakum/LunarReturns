@@ -84,6 +84,11 @@ function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, 
         }
         const joined = isGroup(change?.chat) && change.new_chat_member?.user?.id === bot.id
             && member(change.new_chat_member) && !member(change.old_chat_member);
+        if (isGroup(change?.chat) && change.new_chat_member?.user?.id === bot.id
+            && ['left', 'kicked'].includes(change.new_chat_member.status)) {
+            storage.departed?.(change.chat.id);
+            return false;
+        }
         const chat = joined ? change.chat : message?.chat ?? callback?.message?.chat;
         const dispatch = !isGroup(chat) || (joined || message?.from?.is_bot === false
             ? await approval.observe({ id: chat.id, title: chat.title,

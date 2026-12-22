@@ -2,8 +2,34 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createStore, ensureSchema } from '../tgcloud/lib/local-sqlite.cjs';
+import { importStore } from '../tgcloud/lib/local-state.cjs';
 
 const schema = db => db.prepare("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
+
+test('import requests reject stale or foreign taps, and rollback restores request and tree', () => {
+    const store = createStore(':memory:');
+    try {
+        const db = store.sq(), imports = importStore(db);
+        store.qr("INSERT INTO indi(chat,xref,name) VALUES (11,'P1','Old')");
+        const first = imports.offer(11, 42, 'first.ged', 'old payload');
+        imports.bind(11, first, 90);
+        const second = imports.offer(11, 42, 'second.ged', 'new payload');
+        imports.bind(11, second, 91);
+        const match = (id, messageId, userId, chat = 11) => imports.match(chat, id, messageId, userId, 3600000);
+        assert.equal(match(first, 90, 42), undefined);
+        assert.equal(match(second, 90, 42), undefined);
+        assert.equal(match(second, 91, 43), undefined);
+        assert.equal(match(second, 91, 42, 12), undefined);
+        assert.equal(match(second, 91, 42).text, 'new payload');
+        db.exec('BEGIN');
+        assert.equal(imports.consume(11, second), true);
+        db.exec('DELETE FROM indi; ROLLBACK');
+        assert.equal(store.q1('SELECT name FROM indi').name, 'Old');
+        assert.ok(match(second, 91, 42));
+        assert.equal(imports.consume(11, second), true);
+        assert.equal(match(second, 91, 42), undefined);
+    } finally { store.close(); }
+});
 
 test('fresh VK and polling databases have identical physical schemas', () => {
     const vk = createStore(':memory:');

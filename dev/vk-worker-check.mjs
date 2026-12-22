@@ -2,7 +2,20 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { createExportPool } = require('../vk/lib/export-pool.js');
+const { createExportPool } = require('../tgcloud/lib/export-pool.cjs');
+const { workDots } = require('../tgcloud/lib/import-timing.cjs');
+let time = 0;
+const dots = workDots(() => 10, () => time);
+for (let i = 1; i <= 9; i++) {
+    assert.equal(dots(), i);
+    assert.equal(dots(), 0);
+    time += 4999;
+    assert.equal(dots(), 0);
+    time++;
+}
+assert.equal(dots(true), 10);
+assert.equal(dots(true), 0);
+assert.equal(dots(), 0);
 const input = { snapshot: { people: [], families: [], children: [], pairs: [], settings: {} } };
 const pool = createExportPool();
 try {

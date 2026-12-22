@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // dev/repl.mjs — консольная отладка tgcloud/handlers/* без облака:
-//   node dev/repl.mjs [--wb] [--chat 1] [--fresh] [--private] [--admin]
+//   node dev/repl.mjs [--local|--wb] [--chat 1] [--fresh] [--private] [--admin]
 // Ввод: текст сообщения (в т.ч. /start, /today), `/N M [uID]` — нажать
 // кнопку M ответа N (можно от участника uID), `>N текст` — ответ (reply)
 // на сообщение N (бота или своё), `!ged путь` — дроп .ged-файла,
@@ -22,6 +22,7 @@ const ROOT = path.resolve(__dirname, '..');
 const argv = process.argv.slice(2);
 const fresh = argv.includes('--fresh');
 const WB = argv.includes('--wb');
+const localSQLite = WB || argv.includes('--local');
 const PRIVATE = argv.includes('--private');
 const ADMIN = argv.includes('--admin');
 let CHAT = 1;
@@ -35,13 +36,14 @@ const CHAT_TYPE = PRIVATE ? 'private' : 'group';
 const MOCK_SRC = path.join(__dirname, 'sdk-mock');
 const MOCK_DST = path.join(ROOT, 'node_modules', 'sdk');
 fs.cpSync(MOCK_SRC, MOCK_DST, { recursive: true });
-if (WB) fs.copyFileSync(path.join(__dirname, 'tg-sqlite.mjs'), path.join(MOCK_DST, 'db.js'));
+if (localSQLite) fs.copyFileSync(path.join(__dirname, 'tg-sqlite.mjs'), path.join(MOCK_DST, 'db.js'));
 delete process.env.TG_TOKEN;
 const { BotApiError } = await import('sdk');
 
 // ---- сброс БД по --fresh ----
 const DB_FILE = WB ? process.env.LR_WB_DEV_DB || path.join(os.tmpdir(), 'lunarreturns-wb-repl.db')
-    : process.env.LR_DEV_DB || path.join('dev', 'tg-db.json');
+    : localSQLite ? process.env.LR_TG_LOCAL_DEV_DB || path.join(os.tmpdir(), 'lunarreturns-tg-repl.db')
+        : process.env.LR_DEV_DB || path.join('dev', 'tg-db.json');
 const dbAbs = path.isAbsolute(DB_FILE) ? DB_FILE : path.join(ROOT, DB_FILE);
 if (fresh && fs.existsSync(dbAbs)) fs.unlinkSync(dbAbs);
 
@@ -194,7 +196,7 @@ globalThis.__tgdev = {
 // ---- импорт хендлеров (после установки мока!) ----
 const messageHandler = (await import(path.join(ROOT, 'tgcloud/handlers/message.js'))).default;
 const callbackHandler = (await import(path.join(ROOT, 'tgcloud/handlers/callback_query.js'))).default;
-const wb = WB ? await (await import('./wb-handlers.mjs')).openWbHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs,
+const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPollingHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs, platform: WB ? 'wb' : 'tg',
     async call(method, body) {
         let params = body;
         if (body instanceof FormData) {

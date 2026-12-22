@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import test from 'node:test';
 import { runBot } from '../lunarreturns-wb.js';
 
@@ -20,7 +21,7 @@ async function setup(t) {
     const app = join(dir, 'app');
     await mkdir(join(app, 'dev'), { recursive: true });
     await cp(new URL('../lunarreturns-wb.js', import.meta.url), join(app, 'lunarreturns-wb.js'));
-    await cp(new URL('./wb-handlers.mjs', import.meta.url), join(app, 'dev/wb-handlers.mjs'));
+    await cp(new URL('./polling-handlers.mjs', import.meta.url), join(app, 'dev/polling-handlers.mjs'));
     await cp(new URL('../tgcloud/', import.meta.url), join(app, 'tgcloud'), { recursive: true });
     await cp(new URL('./sdk-mock/', import.meta.url), join(app, 'node_modules/sdk'), { recursive: true });
     await cp(new URL('./tg-sqlite.mjs', import.meta.url), join(app, 'node_modules/sdk/db.js'));
@@ -38,9 +39,9 @@ async function setup(t) {
         } finally { db.close(); }
     },
         seed: state => writeFile(cursorFile, JSON.stringify(state)), legacy: () => readFile(cursorFile, 'utf8'),
-        run(handler, { botId = 22, wait, fileContent } = {}) {
+        run(handler, { botId = 22, wait, fileContent, pool } = {}) {
         const stop = new AbortController();
-        return runBot({ token, signal: stop.signal, cursorFile, wait, log, daily: false, async fetchApi(url, options) {
+        return runBot({ token, signal: stop.signal, cursorFile, wait, log, daily: false, pool, async fetchApi(url, options) {
             const base = 'https://chat.wb.ru/v3/api/bottest%3Asecret/';
             if (url === 'https://chat.wb.ru/v3/api/file/bottest%3Asecret/docs/tree.ged' && fileContent)
                 return new Response(fileContent);
@@ -50,7 +51,7 @@ async function setup(t) {
             const method = url.slice(base.length);
             return method === 'getMe' ? ok({ id: botId, is_bot: true, username: 'test_bot', first_name: token,
                 can_join_groups: true, can_read_all_group_messages: false, pages_key: 'private-field' })
-                : handler(method, options.body instanceof FormData ? options.body : JSON.parse(options.body), stop);
+                : handler(method, options.body instanceof FormData ? options.body : JSON.parse(options.body), stop, options.signal);
         } });
     } };
 }
@@ -74,6 +75,8 @@ test('human slash and start use shared help; resumes the saved bot cursor', asyn
     ]);
     const sent = requests.filter(([method]) => method === 'sendMessage').map(([, params]) => params);
     assert.match(sent[0].text, /Отправьте событие/);
+    assert.match(sent[0].text, /^Блок «Сейчас» приходит ежедневно/m);
+    assert.match(sent[0].text, /^🧬 Сейчас: роспись без дополнительных файлов\.$/m);
     assert.equal(sent[0].message_thread_id, 9);
     assert.equal(sent[1].text, sent[0].text);
     assert.deepEqual(await s.cursor(), { botId: 22, offset: 8 });
@@ -110,7 +113,7 @@ test('the first private human start sets ownerId and later starts keep it', asyn
     ]);
 });
 
-test('a temporary send error does not advance the cursor; 429 respects retry_after', async t => {
+test('429 respects retry_after with the update already saved to the inbox', async t => {
     const s = await setup(t);
     let attempts = 0;
     const waits = [];
@@ -120,7 +123,7 @@ test('a temporary send error does not advance the cursor; 429 respects retry_aft
         stop.abort();
         return ok([]);
     }, { wait: async ms => waits.push([ms, await s.cursor()]) });
-    assert.deepEqual(waits, [[2000, { botId: 22, offset: 4 }]]);
+    assert.deepEqual(waits, [[2000, { botId: 22, offset: 5 }]]);
     assert.deepEqual(await s.cursor(), { botId: 22, offset: 5 });
     assert.equal(attempts, 2);
     assert.doesNotMatch(s.logs.join('\n'), /test:secret/);
@@ -147,6 +150,37 @@ test('legacy WB JSON imports into SQLite once without reviving pending keyboards
     await run();
 });
 
+test('WB lets another chat reply while an earlier chat waits and resumes the saved update after restart', { timeout: 10000 }, async t => {
+    const s = await setup(t);
+    const unblock = Promise.withResolvers();
+    const sent = [];
+    await assert.rejects(s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            const at = (id, peer) => {
+                const update = message(id, '/');
+                update.message.chat.id = peer;
+                return update;
+            };
+            return ok([at(1, 55), at(3, 55), at(4, 66)]);
+        }
+        if (method === 'sendMessage') {
+            sent.push(params.chat_id);
+            if (params.chat_id === 55) { await unblock.promise; return error(401); }
+            unblock.resolve();
+        }
+        return ok({ message_id: 88 });
+    }), /401/);
+    assert.deepEqual(sent, [55, 66]);
+    assert.equal((await s.cursor()).offset, 5);
+    const afterRestart = [];
+    await s.run((method, params, stop) => {
+        if (method === 'getUpdates') { assert.equal(params.offset, 5); stop.abort(); return ok([]); }
+        if (method === 'sendMessage') afterRestart.push(params.chat_id);
+        return ok({ message_id: 89 });
+    });
+    assert.deepEqual(afterRestart, [55, 55]);
+});
+
 test('WB saves a plain event, searches without writing and routes replies to the same thread', async t => {
     const s = await setup(t);
     await s.seed({ botId: 22, offset: 0, groups: { '-77': { status: 'approved' } } });
@@ -165,9 +199,9 @@ test('WB saves a plain event, searches without writing and routes replies to the
         return ok([update, message(4, '/Имя 1963-09-27'), groupMessage(5, '/Имя 1963-09-27'),
             groupMessage(6, '/jubilee ' + input), groupMessage(7, input), groupMessage(9, '/today')]);
     });
-    assert.match(replies[0].text, /Имя 1963-09-27 10:30\b/);
-    assert.match(replies[0].text, /Пермь 12:30 → МСК 10:30/);
-    assert.equal(replies[0].message_thread_id, 9);
+    const firstCard = replies.find(p => p.chat_id === -77 && p.message_thread_id === 9);
+    assert.match(firstCard.text, /Имя 1963-09-27 10:30\b/);
+    assert.match(firstCard.text, /Пермь 12:30 → МСК 10:30/);
     assert.deepEqual(replies.find(p => p.chat_id === 55), {
         chat_id: 55, text: 'Ничего не найдено', reply_parameters: { message_id: 33, allow_sending_without_reply: true },
     });
@@ -176,7 +210,7 @@ test('WB saves a plain event, searches without writing and routes replies to the
     try { assert.deepEqual(db.prepare('SELECT chat,name FROM indi').all().map(Object.values), [[-77, 'Имя']]); }
     finally { db.close(); }
     assert.deepEqual(await s.cursor(), { botId: 22, offset: 10, groups: { '-77': { status: 'approved' } } });
-    const dislike = replies[0].reply_markup.inline_keyboard.flat().find(button => button.text === '👎');
+    const dislike = firstCard.reply_markup.inline_keyboard.flat().find(button => button.text === '👎');
     assert.ok(dislike);
     const afterRestart = [];
     await s.run((method, params, stop) => {
@@ -213,37 +247,275 @@ test('WB confirms a large GEDCOM replacement, backs up and resumes queued comman
         ...Array.from({ length: 1720 }, (_, i) => `0 @F${i + 1}@ FAM\n1 HUSB @I1@\n1 CHIL @I${i * 2 + 2}@\n1 CHIL @I${i * 2 + 3}@`),
         '0 TRLR'].join('\n');
     const sent = [];
+    const otherChat = Promise.withResolvers();
+    const targets = [];
+    const waits = [];
     await s.run(async (method, params, stop) => {
         if (method !== 'getUpdates') {
             sent.push([method, params]);
+            if (method === 'sendMessage' && params.chat_id === 66) otherChat.resolve();
+            if (method === 'editMessageMedia') {
+                await otherChat.promise;
+                targets.push(Number(params.get('message_id')));
+                if (targets.length < 5) return error(502);
+                return ok({ message_id: targets.at(-1) });
+            }
             return ok(method === 'getFile' ? { file_path: 'docs/tree.ged' } : { message_id: 80 + sent.length });
         }
         if (params.offset === 0) return ok([message(1, 'Анна 1970-01-07'), { update_id: 2, message: {
             ...message(2, undefined).message, document: { file_id: 'tree', file_name: 'tree.ged' },
         } }]);
-        if (params.offset === 3) return ok([{ update_id: 3, callback_query: { id: 'replace', data: 'ged:rep',
-            from: { id: 11 }, message: { message_id: 90, chat: { id: 55, type: 'private' } } } }, message(4, '/Person4993 2000-01-01')]);
+        if (params.offset === 3) {
+            const prompt = sent.findIndex(([m, p]) => m === 'sendMessage' && p.text.startsWith('🧬 Файл tree.ged'));
+            assert.ok(prompt >= 0);
+            const data = sent[prompt][1].reply_markup.inline_keyboard[0][1].callback_data;
+            const tap = (update_id, message_id) => ({ update_id, callback_query: { id: update_id === 4 ? 'replace' : 'stale', data,
+                from: { id: 11 }, message: { message_id, chat: { id: 55, type: 'private' } } } });
+            const other = message(6, '/');
+            other.message.chat.id = 66;
+            return ok([tap(3, 80 + prompt), tap(4, 81 + prompt), message(5, '/Person4993 2000-01-01'), other]);
+        }
         stop.abort();
         return ok([]);
-    }, { fileContent });
-    const toast = sent.findIndex(([method]) => method === 'answerCallbackQuery');
+    }, { fileContent, wait: async ms => waits.push(ms) });
+    const toast = sent.findIndex(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === 'replace');
+    assert.ok(sent.some(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === 'stale' && /устарел/.test(p.text)));
     const progress = sent.findIndex(([method, p]) => method === 'editMessageText' && p.text === 'Идёт замена древа: tree.ged');
-    const backup = sent.findIndex(([method]) => method === 'sendDocument');
+    const backup = sent.findIndex(([method]) => method === 'editMessageMedia');
     assert.ok(toast >= 0 && toast < progress && progress < backup);
     assert.deepEqual(sent[progress][1].reply_markup, { inline_keyboard: [] });
-    assert.match(await sent[backup][1].get('document').text(), /Анна/);
-    assert.match(sent.filter(([method, p]) => method === 'editMessageText' && p.message_id === 90).at(-1)[1].text, /4993/);
+    assert.match(await sent[backup][1].get('file').text(), /Анна/);
+    assert.deepEqual(waits, [10000, 10000, 10000, 10000]);
+    assert.equal(targets.length, 5);
+    assert.equal(new Set(targets).size, 1);
+    assert.match(sent.filter(([method, p]) => method === 'editMessageText' && p.message_id === sent[progress][1].message_id).at(-1)[1].text, /4993/);
     assert.ok(sent.some(([method, p]) => method === 'editMessageText' && /^1 Person4993 2000-01-01/.test(p.text)));
-    assert.equal((await s.cursor()).offset, 5);
+    assert.equal((await s.cursor()).offset, 7);
 });
 
-test('WB exports GEDCOM through multipart using the shared Telegram handler', async t => {
+test('WB accepts backup cancellation from the next poll while upload waits', { timeout: 15000 }, async t => {
+    const s = await setup(t);
+    const started = Promise.withResolvers();
+    let prompt, backup, nextId = 100, done = false, uploads = 0;
+    const fileContent = '0 HEAD\n0 @I1@ INDI\n1 NAME New person\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR';
+    const tap = (update_id, panel, from = 11) => ({ update_id, callback_query: {
+        id: String(update_id), from: { id: from, is_bot: false }, data: panel.data,
+        message: { message_id: panel.id, chat: { id: 55, type: 'private' } },
+    } });
+    const toasts = [];
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, 'Анна 1970-01-07'), { update_id: 2, message: {
+                ...message(2).message, document: { file_id: 'tree', file_name: 'tree.ged' },
+            } }]);
+            if (params.offset === 3) return ok([tap(3, prompt)]);
+            if (params.offset === 4) { await started.promise; return ok([tap(4, backup, 99), tap(5, backup)]); }
+            if (done) { stop.abort(); return ok([]); }
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            signal.throwIfAborted();
+        }
+        if (method === 'getFile') return ok({ file_path: 'docs/tree.ged' });
+        if (method === 'sendMessage' && params.text.startsWith('🧬 Файл'))
+            prompt = { id: ++nextId, data: params.reply_markup.inline_keyboard[0][1].callback_data };
+        else if (method === 'sendMessage' && params.text.endsWith('⏳'))
+            backup = { id: ++nextId, data: params.reply_markup.inline_keyboard[0][0].callback_data };
+        if (method === 'editMessageMedia') {
+            uploads++;
+            started.resolve();
+            await new Promise(resolve => {
+                if (signal.aborted) resolve();
+                else signal.addEventListener('abort', resolve, { once: true });
+            });
+            signal.throwIfAborted();
+        }
+        if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
+        if (method === 'editMessageText' && params.text === 'Замена отменена, прежнее дерево цело') done = true;
+        return ok({ message_id: nextId });
+    }, { fileContent });
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+    try { assert.equal(db.prepare('SELECT name FROM indi WHERE chat=55').get().name, 'Анна'); }
+    finally { db.close(); }
+    assert.ok(done);
+    assert.equal(uploads, 1);
+    assert.deepEqual(toasts.slice(-2), [['4', 'Запрос устарел или недоступен'], ['5', 'Замена отменена']]);
+    assert.equal((await s.cursor()).offset, 6);
+});
+
+test('WB closes an active DNA export from the next poll and stops publishing files', { timeout: 15000 }, async t => {
+    const s = await setup(t);
+    const publishing = Promise.withResolvers();
+    const toasts = [], files = [], removed = [];
+    let closed = false, abortedUpload = false;
+    const tap = (update_id, data, from = 11, message_id = 90) => ({ update_id, callback_query: {
+        id: String(update_id), data, from: { id: from, is_bot: false },
+        message: { message_id, chat: { id: 55, type: 'private' } },
+    } });
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/gedcom1'),
+                message(3, '/html1'), tap(4, 'tree')]);
+            if (params.offset === 5) { await publishing.promise; return ok([tap(5, 'close', 11, 91), tap(6, 'close')]); }
+            if (closed) { stop.abort(); return ok([]); }
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            signal.throwIfAborted();
+        }
+        if (method === 'editMessageMedia') {
+            files.push(params.get('file').name);
+            publishing.resolve();
+            await new Promise(resolve => {
+                if (signal.aborted) resolve();
+                else signal.addEventListener('abort', resolve, { once: true });
+            });
+            abortedUpload = signal.aborted;
+            signal.throwIfAborted();
+        }
+        if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
+        if (method === 'deleteMessage') { removed.push(params.message_id); if (params.message_id === 91) closed = true; }
+        return ok({ message_id: 100 });
+    });
+    assert.ok(abortedUpload);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /\.ged$/);
+    assert.deepEqual(removed.sort((a, b) => a - b), [90, 91, 100]);
+    assert.deepEqual(toasts.slice(-2), [['6', 'Выгрузка отменена'], ['5', 'закрыто']]);
+    assert.equal((await s.cursor()).offset, 7);
+});
+
+test('WB interrupts standalone export while retry waits', { timeout: 15000 }, async t => {
+    const s = await setup(t);
+    const retrying = Promise.withResolvers();
+    let panel, closed = false, uploads = 0;
+    const toasts = [];
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/gedcom')]);
+            if (params.offset === 3) {
+                await retrying.promise;
+                return ok([{ update_id: 3, callback_query: { id: 'cancel-export', from: { id: 11 },
+                    data: panel.reply_markup.inline_keyboard[0][0].callback_data,
+                    message: { message_id: 88, chat: { id: 55, type: 'private' } } } }]);
+            }
+            if (closed) { stop.abort(); return ok([]); }
+            await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+            signal.throwIfAborted();
+        }
+        if (method === 'sendMessage' && params.text === '⏳') panel = params;
+        if (method === 'editMessageMedia') { uploads++; return error(502); }
+        if (method === 'deleteMessage') { assert.equal(params.message_id, 88); closed = true; }
+        if (method === 'answerCallbackQuery') toasts.push(params.text);
+        return ok({ message_id: 88 });
+    }, { wait: async (ms, _, { signal }) => {
+        assert.equal(ms, 10000);
+        retrying.resolve();
+        await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+        signal.throwIfAborted();
+    } });
+    assert.deepEqual(toasts, ['Выгрузка отменена']);
+    assert.equal(uploads, 1);
+    assert.equal((await s.cursor()).offset, 4);
+});
+
+test('WB rolls back a failing replacement and keeps its request after restart', async t => {
+    const s = await setup(t);
+    const fileContent = '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n0 @I1@ INDI\n1 NAME New person\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR';
+    const sent = [];
+    const run = (offset, batch) => s.run((method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === offset) return ok(batch);
+            stop.abort();
+            return ok([]);
+        }
+        sent.push([method, params]);
+        if (method === 'editMessageMedia') return ok({ message_id: Number(params.get('message_id')) });
+        return ok(method === 'getFile' ? { file_path: 'docs/tree.ged' } : { message_id: 100 + sent.length });
+    }, { fileContent });
+    await run(0, [message(1, 'Анна 1970-01-07'), { update_id: 2, message: {
+        ...message(2).message, document: { file_id: 'tree', file_name: 'tree.ged' },
+    } }]);
+    const i = sent.findIndex(([m, p]) => m === 'sendMessage' && p.text.startsWith('🧬 Файл tree.ged'));
+    assert.ok(i >= 0);
+    const database = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    try {
+        database.exec("CREATE TRIGGER test_reject BEFORE INSERT ON indi WHEN NEW.name='New person' BEGIN SELECT RAISE(ABORT, 'test fault'); END");
+        await run(3, [{ update_id: 3, callback_query: { id: 'replace',
+            data: sent[i][1].reply_markup.inline_keyboard[0][1].callback_data,
+            from: { id: 11 }, message: { message_id: 101 + i, chat: { id: 55, type: 'private' } } } }]);
+        assert.equal(database.prepare('SELECT name FROM indi WHERE chat=55').get().name, 'Анна');
+        assert.equal(database.prepare('SELECT count(*) AS n FROM lr_import WHERE chat=55').get().n, 1);
+        assert.ok(sent.some(([m, p]) => m === 'editMessageText' && /прежнее дерево сохранено/.test(p.text)));
+    } finally { database.close(); }
+});
+
+test('WB updates progress and cancels /html while its worker is computing', { timeout: 18000 }, async t => {
+    const s = await setup(t);
+    const running = new Int32Array(new SharedArrayBuffer(4));
+    // A busy worker emits no points until it reports actual progress.
+    const hook = 'data:text/javascript,' + encodeURIComponent(`
+        import { parentPort, workerData } from 'node:worker_threads';
+        const on = parentPort.on.bind(parentPort);
+        parentPort.on = (event, callback) => on(event, event !== 'message' ? callback : message => {
+            if (message.op === 'html') {
+                const state = new Int32Array(workerData);
+                Atomics.store(state, 0, 1);
+                Atomics.wait(state, 0, 1, 5400);
+                Atomics.store(state, 0, 2);
+                parentPort.postMessage({ progress: { phase: 'annotations', done: 1, total: 2 } });
+                Atomics.wait(state, 0, 2, 8000);
+            }
+            callback(message);
+        });
+    `);
+    const pool = createExportPool(undefined, { execArgv: ['--import', hook], workerData: running.buffer });
+    t.after(() => pool.close());
+    const progress = Promise.withResolvers();
+    let prompt, closed = false;
+    const toasts = [];
+    let duringSilence = 0;
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/html')]);
+            if (params.offset === 3) {
+                await Promise.race([progress.promise, new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))]);
+                signal.throwIfAborted();
+                return ok([{ update_id: 3, callback_query: { id: 'cancel-worker', from: { id: 11 },
+                    data: prompt.reply_markup.inline_keyboard[0][0].callback_data,
+                    message: { message_id: 88, chat: { id: 55, type: 'private' } } } }]);
+            }
+            if (closed) { stop.abort(); return ok([]); }
+            await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+            signal.throwIfAborted();
+        }
+        if (method === 'sendMessage' && params.text === '⏳') prompt = params;
+        if (method === 'editMessageText' && /^⏳\.+$/.test(params.text) && Atomics.load(running, 0) === 1) duringSilence++;
+        if (method === 'editMessageText' && /^⏳\.+$/.test(params.text) && Atomics.load(running, 0) === 2) {
+            assert.equal(params.message_id, 88);
+            assert.deepEqual(params.reply_markup, prompt.reply_markup);
+            progress.resolve();
+        }
+        if (method === 'answerCallbackQuery') toasts.push(params.text);
+        if (method === 'deleteMessage') { assert.equal(params.message_id, 88); closed = true; }
+        assert.notEqual(method, 'editMessageMedia', 'Cancelled computation must not publish a file');
+        return ok({ message_id: 88 });
+    }, { pool });
+    assert.equal(closed, true);
+    assert.equal(duringSilence, 0);
+    assert.deepEqual(toasts, ['Выгрузка отменена']);
+    assert.equal((await s.cursor()).offset, 4);
+});
+
+test('WB retries standalone GEDCOM against the same message until publication is confirmed', async t => {
     const s = await setup(t);
     let exported;
     const seen = [];
-    await s.run(async (method, params, stop) => {
+    const targets = [];
+    const waits = [];
+    await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
             if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/gedcom')]);
+            if (!exported) {
+                await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+                signal.throwIfAborted();
+            }
             stop.abort();
             return ok([]);
         }
@@ -252,15 +524,64 @@ test('WB exports GEDCOM through multipart using the shared Telegram handler', as
             assert.ok(params instanceof FormData);
             assert.equal(params.get('chat_id'), '55');
             assert.equal(JSON.parse(params.get('media')).media, 'attach://file');
+            targets.push(params.get('message_id'));
+            if (targets.length < 5) return error(502);
             const file = params.get('file');
             assert.match(file.name, /\.ged$/);
             exported = await file.text();
+            return ok({ message_id: Number(targets.at(-1)) });
         }
         return ok({ message_id: method === 'sendDocument' ? 89 : 88 });
-    });
+    }, { wait: async ms => waits.push(ms) });
     assert.equal(typeof exported, 'string', JSON.stringify(seen));
     assert.match(exported, /0 HEAD/);
     assert.match(exported, /Анна/);
+    assert.deepEqual(targets, Array(5).fill('88'));
+    assert.deepEqual(waits, Array(4).fill(10000));
+    const dots = seen.filter(([method, params]) => method === 'editMessageText' && /^⏳\.+$/.test(params.text));
+    assert.equal(dots.length, 5);
+    assert.deepEqual(dots.map(([, params]) => [params.message_id, params.text, params.reply_markup.inline_keyboard[0][0].text]),
+        [1, 2, 3, 4, 5].map(count => [88, '⏳' + '.'.repeat(count), '❌']));
+});
+
+test('WB DNA times building and publishing both overflow GED text and HTML', async t => {
+    const s = await setup(t);
+    const log = t.mock.method(console, 'log', () => {});
+    const documents = [];
+    const tree = ['-Анна 1970-01-07', ...Array.from({ length: 110 }, (_, i) =>
+        `--Длинное тестовое имя для страницы ${i + 1} 2000-01-07`)].join('\n');
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, tree), message(2, '/html1'), { update_id: 3,
+                callback_query: { id: 'dna-timing', data: 'tree', from: { id: 11 }, message: {
+                    message_id: 90, chat: { id: 55, type: 'private' },
+                } } }]);
+            if (documents.length < 2) {
+                await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+                signal.throwIfAborted();
+            }
+            stop.abort();
+            return ok([]);
+        }
+        if (method === 'editMessageMedia') {
+            documents.push(params.get('file').name);
+            if (documents.at(-1).endsWith('.html')) assert.match(await params.get('file').text(), /^<!doctype html>/i);
+        }
+        return ok({ message_id: 90 });
+    });
+    assert.deepEqual(documents.map(name => name.match(/(?:\.ged\.txt|\.html)$/)?.[0]), ['.ged.txt', '.html']);
+    const stages = log.mock.calls.filter(({ arguments: args }) => args[0] === 'DNA export timing:')
+        .map(({ arguments: args }) => JSON.parse(args[1]));
+    assert.deepEqual(stages.map(({ stage, status, format }) => [stage, status, format]), [
+        ['total', 'start', undefined], ['snapshot', 'ok', undefined], ['pack', 'ok', undefined],
+        ['progress', 'ok', undefined], ['prepare', 'ok', 'ged.txt'], ['upload_publish', 'ok', 'ged.txt'],
+        ['prepare', 'ok', 'html'], ['upload_publish', 'ok', 'html'], ['report', 'ok', undefined], ['total', 'ok', undefined],
+    ]);
+    assert.ok(stages.every(row => row.platform === 'wb' && row.callback === 'dna-timing' && row.ms >= 0));
+    assert.deepEqual(s.logs.filter(line => line.startsWith('кнопка: ')).map(line => JSON.parse(line.slice('кнопка: '.length))),
+        [{ platform: 'wb', chat: 55, message_id: 90, callback: 'dna-timing', payload: 'tree' }]);
+    assert.ok(stages.filter(row => row.bytes !== undefined).every(row => row.bytes > 0));
+    assert.doesNotMatch(JSON.stringify(stages), /Анна|Длинное тестовое имя/);
 });
 
 test('groups stay silent until the owner decides in private and decisions survive restart', async t => {

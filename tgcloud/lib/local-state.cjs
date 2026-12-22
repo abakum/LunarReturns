@@ -1,5 +1,31 @@
 'use strict';
 
+const { randomBytes } = require('node:crypto');
+
+function importStore(db, deletion = false) {
+    const table = deletion ? 'lr_delete' : 'lr_import';
+    return {
+        offer(chat, fromId, name, text) {
+            const id = randomBytes(12).toString('hex');
+            db.prepare(`INSERT OR REPLACE INTO ${table}(chat,id,from_id,name,content,ts) VALUES (?,?,?,?,?,?)`)
+                .run(chat, id, fromId ?? 0, name, text, Date.now());
+            return id;
+        },
+        bind(chat, id, messageId) {
+            if (Number.isSafeInteger(messageId) && messageId > 0)
+                db.prepare(`UPDATE ${table} SET message_id=? WHERE chat=? AND id=?`).run(messageId, chat, id);
+        },
+        match(chat, id, messageId, userId, ttl) {
+            return db.prepare(`SELECT name, content AS text, from_id AS fromId FROM ${table}
+                WHERE chat=? AND id=? AND message_id=? AND from_id=? AND ts>=?`)
+                .get(chat, id, messageId ?? null, userId ?? null, Date.now() - ttl);
+        },
+        consume(chat, id) {
+            return db.prepare(`DELETE FROM ${table} WHERE chat=? AND id=?`).run(chat, id).changes === 1;
+        },
+    };
+}
+
 const meta = 'lr_poll_state';
 const groups = 'lr_group_access';
 const legacy = `CREATE TABLE ${meta} (id INTEGER PRIMARY KEY CHECK (id=1), bot_id INTEGER NOT NULL, offset INTEGER NOT NULL)`;
@@ -20,6 +46,10 @@ function groupStore(db) {
         },
         pendingGroups() { return db.prepare(`SELECT * FROM ${groups} WHERE status='pending' AND message_id IS NULL`).all().map(normalize); },
         savePrompt(id, messageId) { db.prepare(`UPDATE ${groups} SET message_id=? WHERE chat_id=?`).run(messageId, id); },
+        departed(id) {
+            db.prepare(`INSERT INTO ${groups}(chat_id,status) VALUES (?,'left')
+                ON CONFLICT(chat_id) DO UPDATE SET status='left', message_id=NULL`).run(id);
+        },
         decide(id, status, messageId) {
             return db.prepare(`UPDATE ${groups} SET status=? WHERE chat_id=? AND status='pending' AND message_id=?`)
                 .run(status, id, messageId).changes === 1;
@@ -48,4 +78,4 @@ function initState(db, botId) {
     };
 }
 
-module.exports = { groupStore, initState, groupsSql, stateSql, legacy, withCreator };
+module.exports = { groupStore, importStore, initState, groupsSql, stateSql, legacy, withCreator };

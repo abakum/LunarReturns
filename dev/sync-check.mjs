@@ -91,6 +91,13 @@ fs.cpSync(path.join(ROOT, 'dev', 'sdk-mock'), path.join(ROOT, 'node_modules', 's
 const TG = await import(path.join(ROOT, 'tgcloud', 'lib', 'bot.js'));
 assert.equal(typeof VK.HELP, 'string');
 assert.equal(VK.HELP, TG.HELP, 'VK and TG HELP must match');
+assert.match(TG.helpText({}), /^🧬 Сейчас: роспись без дополнительных файлов\.$/m);
+const currentHelp = TG.helpText({ gedcom: true, html: true, hide: true });
+assert.match(currentHelp, /^🧬 Сейчас: роспись \+ GEDCOM, HTML\.$/m);
+assert.match(currentHelp, /^Блок «Сейчас» приходит ежедневно/m);
+const cloudHelp = TG.helpText({ html: true }, false);
+assert.doesNotMatch(cloudHelp, /Блок «Сейчас» приходит ежедневно/);
+assert.ok(TG.isHelpText(currentHelp) && TG.isHelpText(cloudHelp));
 const TGP = await import(path.join(ROOT, 'tgcloud', 'lib', 'parse.cjs'));
 const TGOS = await import(path.join(ROOT, 'tgcloud', 'lib', 'religion.cjs'));
 // chart нужен уже в блоке 3в (бездатные в связях) — грузим сразу;

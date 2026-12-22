@@ -12,6 +12,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     const app = join(dir, 'app'), sdk = join(app, 'node_modules/sdk');
     await mkdir(join(app, 'dev'), { recursive: true });
     await cp(new URL('./poll.mjs', import.meta.url), join(app, 'dev/poll.mjs'));
+    await cp(new URL('./polling-handlers.mjs', import.meta.url), join(app, 'dev/polling-handlers.mjs'));
     await cp(new URL('../tgcloud/', import.meta.url), join(app, 'tgcloud'), { recursive: true });
     await cp(new URL('./sdk-mock/', import.meta.url), sdk, { recursive: true });
     await cp(new URL('./tg-sqlite.mjs', import.meta.url), join(sdk, 'db.js'));
@@ -33,18 +34,23 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         let batch = updates;
         const mock = async (url, options) => {
             const method = url.split('/').at(-1);
-            const body = JSON.parse(options.body);
+            const body = options.body instanceof FormData ? Object.fromEntries(options.body) : JSON.parse(options.body);
             if (method === 'getMe') return ok({ id: botId, username: 'test_bot' });
             if (method === 'getWebhookInfo') return ok({ url: webhook });
             if (method === 'getUpdates') {
                 offsets.push(body.offset);
+                if (!batch.length && updates.some(update => update.message?.text === '/gedcom')
+                    && !replies.some(([method]) => method === 'editMessageMedia')) {
+                    await new Promise(resolve => options.signal.aborted ? resolve() : options.signal.addEventListener('abort', resolve, { once: true }));
+                    options.signal.throwIfAborted();
+                }
                 if (!batch.length) stop.abort();
                 const result = batch;
                 batch = [];
                 return ok(result);
             }
             replies.push([method, body]);
-            return ok({ message_id: 100 + replies.length });
+            return ok({ message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
@@ -62,6 +68,8 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     assert.deepEqual(offsets, [0, 4, 4, 7]);
     assert.deepEqual(warnings, []);
     assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === 'press'));
+    assert.ok(logs.includes('кнопка: ' + JSON.stringify({ platform: 'tg', chat: 11, message_id: button.callback_query.message.message_id,
+        callback: 'press', payload: 'rel:orth' })));
     const searchReplies = replies.filter(([method]) => method === 'sendMessage').slice(-2).map(([, args]) => args);
     assert.match(searchReplies.find(args => args.chat_id === 11).text, /Анна/);
     assert.doesNotMatch(searchReplies.find(args => args.chat_id === 12).text, /Анна 2000/);
@@ -143,4 +151,10 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     assert.equal(replies[rejoinIndex][1].text, replies[promptIndex][1].text);
     assert.deepEqual(replies.slice(rejoinIndex + 1), [['answerCallbackQuery', { callback_query_id: '24',
         text: 'Запрос недоступен или уже обработан' }]]);
+    const startExport = replies.length;
+    await run({ updates: [message(26, 11, '-Иван 1970-01-07\n--Мария 2000-01-07'), message(27, 11, '/gedcom')] });
+    const doc = replies.slice(startExport).find(([method]) => method === 'editMessageMedia')?.[1];
+    assert.equal(doc?.chat_id, '11');
+    assert.equal(JSON.parse(doc.media).media, 'attach://file');
+    assert.match(await doc.file.text(), /0 HEAD/);
 });

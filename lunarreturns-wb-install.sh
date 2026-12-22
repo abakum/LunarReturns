@@ -50,7 +50,7 @@ app=/usr/local/lib/lunarreturns-wb
 install -d -o root -g root -m 755 "$app" "$app/tgcloud" "$app/dev" "$app/node_modules/sdk"
 install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcloud/"
 cp -R -- tgcloud/handlers tgcloud/lib "$app/tgcloud/"
-install -o root -g root -m 644 dev/wb-handlers.mjs "$app/dev/"
+install -o root -g root -m 644 dev/polling-handlers.mjs "$app/dev/"
 install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"
 install -o root -g root -m 644 dev/tg-sqlite.mjs "$app/node_modules/sdk/db.js"
 install -o root -g root -m 644 lunarreturns-wb.js "$app/lunarreturns-wb.js"
