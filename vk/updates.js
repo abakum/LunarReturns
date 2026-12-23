@@ -4,6 +4,7 @@ const messageNew = require('./handlers/message_new.js');
 const messageEvent = require('./handlers/message_event.js');
 const messageReactionEvent = require('./handlers/message_reaction_event.js');
 const { logCallback } = require('../tgcloud/lib/callback-log.cjs');
+const { decodeCard, isCardClose } = require('../tgcloud/lib/card-buttons.cjs');
 
 const handlers = new Map([
     ['message_new', messageNew],
@@ -41,7 +42,9 @@ function createUpdateRouter(deps, byPeer) {
             }
             if (handler === messageEvent && (deps.hasDnaExport || deps.cancelWorkerIndicator || deps.voiceLibrary)) {
                 const p = deps.unpay(payload.payload);
-                const close = p === 'close' || p?.c === 'close' || (p?.c === 'dateless' && p.a === 'close');
+                const card = decodeCard(p?.card);
+                const close = p === 'close' || p?.c === 'close' || (p?.c === 'dateless' && p.a === 'close')
+                    || isCardClose(card, peerId);
                 if (p?.c === 'voice:cancel' || p?.c === 'work:cancel' || (close && deps.hasDnaExport?.(peerId, payload.conversation_message_id))) {
                     return byPeer(peerId, () => invoke(handler, payload, peerId, 'long_poll', update, groupId),
                         trace && trace(update, payload), true);

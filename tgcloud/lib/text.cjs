@@ -15,8 +15,7 @@ const DNA_HELP = '🧬 Сейчас: роспись без дополнител�
 const HELP = "Отправьте событие, покажу лунно-солнечные юбилеи:\n"
     + "Иван 1950-01-02 12:30 (Пермь)\n"
     + "Без времени — полдень, без зоны — МСК. Можно указать дату смерти.\n\n"
-    + "Часовой пояс только в скобках: (UTC+5), (МСК-2), (GMT).\n"
-    + "В файлах неизвестное время сохраняется; смерть без рождения: Имя * 2000-01-02 00:30 (UTC+5).\n\n"
+    + "Часовой пояс только в скобках: (UTC+5), (МСК-2), (GMT).\n\n"
     + "Кнопки под ответом: 👎 — удалить событие, 👀/🌙 — подробно/сжато.\n"
     + "🔔 — список событий, 🧬 — древо, -+= — родословная роспись.\n"
     + "Цифры задают радиус родни для 🔔 и 🧬; -+= выводит всю ветвь потомков.\n\n"
@@ -90,14 +89,16 @@ function replyHeader(text, bot = false) {
     return m && m[1].trim() + " " + m[2];
 }
 
-function resolveReplyRecord(records, text, bot = false, context = null) {
+function resolveReplyRecord(records, text, bot = false, context = null, strict = false) {
     const key = replyHeader(text, bot);
     if (!key) return null;
     const m = key.match(/^(.+) (\d{4}(?:[-._]\d{2}(?:[-._]\d{2})?)?)([?=<>~]?)$/);
     if (!m) return null;
     const date = m[2].replace(/[._]/g, "-") + m[3];
-    const hits = records.filter(r => r.n === m[1] && (r.n + " " + r.d === key
-        || approxOut(newStyleDate(r.d), r.abt || r.mabt || 0) === date));
+    const full = m[2] + m[3];
+    const hits = records.filter(r => r.d && r.n === m[1] && (strict
+        ? eventDate(r.d, r.abt || r.mabt || 0) === full || (/^[1-5] /.test(text) && r.d === full)
+        : r.n + " " + r.d === key || approxOut(newStyleDate(r.d), r.abt || r.mabt || 0) === date));
     if (hits.length !== 1) return null;
     const rec = hits[0];
     if (context && (context.pkey !== rec.n + " " + rec.d

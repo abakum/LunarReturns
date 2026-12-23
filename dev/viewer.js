@@ -271,6 +271,7 @@ try {
             const details = super.getIndiDetails(indi);
             const birth = input.births[indi.getId()];
             if (/^\d{4}-$/.test(birth) && details[0]?.symbol === '*') details[0].text = '\u{1F512}' + birth.slice(0, -1);
+            for (const detail of details) if (detail.symbol === '+') detail.symbol = '/';
             return stripYearSuffix(details);
         }
         getFamDetails(fam) {

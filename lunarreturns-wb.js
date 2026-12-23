@@ -6,6 +6,7 @@ const { dirname, join } = require('node:path');
 const { createPollingGroupApproval } = require('./tgcloud/lib/group-approval.cjs');
 const { logPollingCallback } = require('./tgcloud/lib/callback-log.cjs');
 const { startPollingDaily } = require('./tgcloud/lib/local-daily.cjs');
+const { reportStartup } = require('./tgcloud/lib/event-conflicts.cjs');
 const { pollingInbox, drainInbox, drainWithBackupControl } = require('./tgcloud/lib/local-inbox.cjs');
 
 const pollTimeout = 30;
@@ -119,6 +120,9 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
             joinedLog: event => log.log(`WB Chat: group joined ${JSON.stringify({ ...event, title: preview(event.title) })}`),
         });
         log.log(`WB Chat: polling started; ownerId: ${state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}`);
+        await reportStartup(state.connection, chat => state.get(chat)?.status === 'approved'
+            || chat > 0 && !state.get(chat) && chat === state.ownerId(),
+        (chat_id, text) => call('sendMessage', { chat_id, text }, undefined, true), log);
         async function dispatchUpdate(update) {
                 const { update_id, message, callback_query: callback } = update;
                 logPollingCallback(log, 'wb', callback);

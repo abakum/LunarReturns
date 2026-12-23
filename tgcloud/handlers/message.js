@@ -15,10 +15,10 @@ import {
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
     editTrigger, hasTree, NOT_FOR_GRAFT,
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
-    flatRows, sendDatelessView, isDatelessView, startWork,
+    flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
 
-async function resolveReply(chatId, reply) {
+async function resolveReply(chatId, reply, cards, exact = false, conflicts) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
         || reply.from.id <= 0 || reply.sender_chat) return null;
     const bot = !!reply.from?.is_bot;
@@ -27,6 +27,25 @@ async function resolveReply(chatId, reply) {
         let me;
         try { me = await api.getMe({}); } catch { return null; }
         if (reply.from.id !== me.id) return null;
+        if (cards) {
+            const payloads = (reply.reply_markup?.inline_keyboard ?? []).flat().map(button => button.callback_data)
+                .filter(data => data?.startsWith('~'));
+            const decoded = payloads.map(cards.decodeCard);
+            const target = decoded[0];
+            if (payloads.length) {
+                if (!target || decoded.some(c => c?.chat !== chatId || c.kind !== target.kind || c.xref !== target.xref
+                    || c.hash !== target.hash || c.radius !== target.radius)) return null;
+                const rec = await recordByXref(chatId, target.xref, target.kind);
+                return rec && cards.fingerprint(rec) === target.hash ? { ...rec, cardRadius: target.radius, cardHash: target.hash } : null;
+            }
+            const dateless = /^Без даты: ([^\r\n]+)\r?\n/.exec(reply.text ?? '');
+            if (dateless) {
+                const [rows] = await flatRows(chatId);
+                const matches = rows.filter(row => row.d == null && row.name === dateless[1]);
+                const rec = matches.length === 1 && { n: matches[0].name, d: null, xref: matches[0].key };
+                return rec ? { ...rec, cardHash: cards.fingerprint(rec) } : null;
+            }
+        }
         const contexts = (await db.select().from(focusView).where(eq(focusView.chatId, chatId)).all())
             .filter(r => r.messageId === reply.message_id);
         if (contexts.length > 1) return null;
@@ -34,7 +53,12 @@ async function resolveReply(chatId, reply) {
         if (isDatelessView(context) || reply.reply_markup?.inline_keyboard?.some(row =>
             row.some(b => b.callback_data?.startsWith('dateless:')))) return null;
     }
-    const rec = resolveReplyRecord([...await personRows(chatId), ...await weddingRows(chatId)], reply.text, bot, context);
+    if (exact && !bot) return null;
+    const rows = [...await personRows(chatId), ...await weddingRows(chatId, Boolean(cards))];
+    const hits = conflicts?.replyCandidates(rows, reply.text, bot);
+    if (hits?.length > 1) return { conflicts: hits };
+    const rec = hits?.[0] ?? (conflicts && / ~(?:p|f):/.test(reply.text ?? '') ? null
+        : resolveReplyRecord(rows, reply.text, bot, context, Boolean(cards && bot)));
     if (!rec) return null;
     const ids = new Set((reply.reply_markup?.inline_keyboard || []).flat()
         .map(b => b.callback_data?.match(/^(?:det|mon|del1):(.+)$/)?.[1]).filter(Boolean));
@@ -42,23 +66,28 @@ async function resolveReply(chatId, reply) {
         const identified = await recordByXref(chatId, id);
         if (!identified || identified.n !== rec.n || identified.d !== rec.d) return null;
     }
-    return rec;
+    return cards && bot ? { ...rec, cardHash: cards.fingerprint(rec) } : rec;
 }
 
 // сжатый юбилей + единая клавиатура (jubileeMarkup): цифры радиуса, 👎,
 // 👀/🌙, 🔔/🧬/-+=/❌; фок-кнопки работают через строку focus_view —
 // вставляем её по message_id отправленного сообщения (радиус 1);
 // replyTo — реплай на запрос поиска (как фокус-панель раньше)
-const sendJubilee = async (chatId, rec, note = "", replyTo = 0) => {
+export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards) => {
     const key = rec.n + " " + rec.d;
     const depth = Math.max(1, await focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
     // xref персоны, у свадьбы — fx fam-пары (recordByXref резолвит оба);
     // свадьба — сокращённый ряд [👀|🌙 👎 ❌]
     const xref = rec.xref ?? rec.fx ?? null;
     if (!xref) throw new Error("нет xref у записи");
-    const sent = await sendLong(chatId, jubileeText(rec, note),
-        jubileeMarkup(xref, depth, false, rec.n.includes("+")), undefined, replyTo, true);
-    if (sent && sent.message_id) {
+    let text = jubileeText(rec, note), markup = jubileeMarkup(xref, depth, false, rec.n.includes('+'));
+    if (cards) {
+        const card = cards.cardRecord(chatId, rec, 1);
+        markup = cards.pollingMarkup(markup, card);
+        if (!markup.inline_keyboard.length) text = cards.replyHint(card, text);
+    }
+    const sent = await sendLong(chatId, text, markup, undefined, replyTo, true);
+    if (!cards && sent && sent.message_id) {
         // чистка устаревших строк чата (старше 7 суток) + запись текущей
         const weekAgo = Date.now() - 7 * 24 * 3600000;
         const stale = (await db.select().from(focusView).where(eq(focusView.chatId, chatId)).all())
@@ -194,9 +223,22 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
 // (список 🔔, единственное попадание поиска) — сразу с панелью, не после тапа;
 // ng — вести тело с меткой «не для прививки» (перед головой: реплай на такое
 // сообщение прививкой не идёт); xref — для единых кнопок 👎/👀 (focusMarkup)
-async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null, dabt) {
+export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null, dabt, cards, rec) {
     // тело (список/гедком) — после тапа по кнопке; цифры радиуса — по глубине предков
     const head = focusHead(key, radius, dd, dabt);
+    if (cards && rec) {
+        const depth = focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key);
+        const card = cards.cardRecord(chatId, rec, radius);
+        const markup = cards.pollingMarkup(focusMarkup(chat, chatId, await getSettings(chatId), radius, depth, xref), card);
+        const display = rec.repairLabel ? focusHead(rec.repairLabel, radius, dd, dabt) : head;
+        // Keep the established send/edit sequence for focus panels.
+        const first = await api.sendMessage({ chat_id: chatId, text: head + '\n⏳',
+            ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) });
+        let text = display + (ng ? '\n' + NOT_FOR_GRAFT : '') + (body ? '\n' + body : '');
+        if (!markup.inline_keyboard.length) text = cards.replyHint(card, text);
+        await api.editMessageText({ chat_id: chatId, message_id: first.message_id, text, reply_markup: markup });
+        return;
+    }
     const first = await api.sendMessage({
         chat_id: chatId,
         // перелив с героем: порядок строк — герой, метка, тело
@@ -280,6 +322,44 @@ export default async function (message, ctx) {
 
     if (!text) return;
     if (local && message.entities?.some(entity => ['bold', 'italic', 'underline', 'strikethrough', 'spoiler', 'code', 'pre', 'text_link', 'blockquote', 'expandable_blockquote'].includes(entity.type))) return;
+    const conflicts = local?.eventConflicts;
+    const eventRows = async () => [...await personRows(chatId), ...await weddingRows(chatId, true)];
+    const listConflicts = rows => sendLong(chatId, conflicts.report(rows), undefined, undefined, message.message_id);
+    if (conflicts && !message.reply_to_message && /^\/.*\d{4}(?:[-_]\d{2}){0,2}[?=<>~]?$/.test(text)) {
+        const rows = await eventRows();
+        const key = text.slice(1).trim();
+        const exact = conflicts.explicit(rows, key);
+        if (exact !== undefined) {
+            if (!exact) await api.sendMessage({ chat_id: chatId, text: local.cards.STALE, ...reply });
+            else await sendFocus(message.chat, chatId, exact.n + ' ' + exact.d, 1, exact.dd, replyTo, '', false,
+                exact.fx ?? exact.xref, exact.dabt, local.cards, { ...exact, repairLabel: conflicts.label(exact) });
+            return;
+        }
+        const hits = conflicts.matches(rows, key);
+        if (hits.length > 1) { await listConflicts(hits); return; }
+    }
+    if (local?.cards && /^\/rm(?:@[a-z0-9_]+)?$/i.test(text)) {
+        const target = message.reply_to_message;
+        const rec = target && await resolveReply(chatId, target, local.cards, true, conflicts);
+        if (rec?.conflicts) return listConflicts(rec.conflicts);
+        if (rec?.d && conflicts && conflicts.matches(await eventRows(), rec.n + ' ' + rec.d).length > 1) {
+            await api.sendMessage({ chat_id: chatId, text: 'Сначала разделите совпадающие записи правкой имени или даты.', ...reply });
+            return;
+        }
+        const execute = async () => {
+            const current = await recordByXref(chatId, rec.fx ?? rec.xref, rec.fx ? 'family' : rec.d == null ? 'dateless' : 'person');
+            if (!current || local.cards.fingerprint(current) !== rec.cardHash) return local.cards.STALE;
+            if (current.d == null) {
+                const person = (await flatRows(chatId))[0].find(row => row.key === current.xref);
+                if (!person || !(await deleteDatelessPerson(chatId, person))) return local.cards.STALE;
+            } else await deleteEventCascade(chatId, current.n + ' ' + current.d, current);
+            return 'Событие удалено: ' + current.n;
+        };
+        const result = !target ? 'Ответьте /rm на карточку события.' : !rec ? local.cards.STALE
+            : rec.d == null && !(await chatAdmin(message.chat, message.from?.id)) ? 'только владелец' : await local.replaceTree(execute);
+        await api.sendMessage({ chat_id: chatId, text: result, ...reply });
+        return;
+    }
 
     // в группах команда приходит с упоминанием бота: /start@botname
     const start = /^\/start(?:@[a-z0-9_]+)?$/i.test(text);
@@ -334,11 +414,17 @@ export default async function (message, ctx) {
         || (text.split(/\r?\n/).length === 1 && parseTrigger(text)));
     let resolved = null;
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
-        resolved = await resolveReply(chatId, message.reply_to_message);
+        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts);
+        if (resolved?.conflicts) return listConflicts(resolved.conflicts);
+        if (resolved?.d == null) resolved = null;
         if (!resolved) {
             await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
             return;
         }
+    }
+    if (conflicts && anchorInput && /^Найдено несколько записей\./.test(message.reply_to_message?.text ?? '')) {
+        await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR, ...reply });
+        return;
     }
 
     if (start || text === "/") {
@@ -348,14 +434,14 @@ export default async function (message, ctx) {
             if (rec) {
                 // показанный ключ → хранимый
                 await sendFocus(message.chat, chatId, rec.n + " " + rec.d, 1, rec.dd, message.message_id,
-                    "", false, rec.xref ?? rec.fx ?? null, rec.dabt);
+                    "", false, rec.xref ?? rec.fx ?? null, rec.dabt, local?.cards, rec);
                 return;
             }
         }
         const admin = await chatAdmin(message.chat, message.from?.id);
         await api.sendMessage({
             chat_id: chatId, text: helpText(await getSettings(chatId), Boolean(local)),
-            reply_markup: startMarkup(message.chat, admin, chatId, await getSettings(chatId)),
+            reply_markup: startMarkup(message.chat, admin, chatId, await getSettings(chatId), Boolean(local)),
         });
         return;
     }
@@ -414,7 +500,7 @@ export default async function (message, ctx) {
         const format = exportCommand[1].toLowerCase();
         try {
         const reply = message.reply_to_message;
-        const radius = exportReplyRadius(exportCommand[2], reply?.from?.is_bot ? reply.text : null);
+        const radius = !exportCommand[2] && resolved?.cardRadius || exportReplyRadius(exportCommand[2], reply?.from?.is_bot ? reply.text : null);
         if (resolved) {
             const rows = await personRows(chatId);
             const skey = resolved.n + ' ' + resolved.d;
@@ -500,7 +586,8 @@ export default async function (message, ctx) {
         }
         const replySearch = !!message.reply_to_message;
         if (replySearch) {
-            resolved ||= await resolveReply(chatId, message.reply_to_message);
+            resolved ||= await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts);
+            if (resolved?.conflicts) return listConflicts(resolved.conflicts);
             if (!resolved || !resolved.xref || resolved.n.includes("+")) {
                 await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
                 return;
@@ -556,7 +643,7 @@ export default async function (message, ctx) {
             const rec = findWeddingSearch(await weddingRows(chatId), wedding);
             if (rec) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
-                    '', false, rec.fx, rec.dabt);
+                    '', false, rec.fx, rec.dabt, local?.cards, rec);
                 return;
             }
         }
@@ -565,10 +652,10 @@ export default async function (message, ctx) {
             const rec = await recordByXref(chatId, exact.key);
             if (rec?.xref === exact.key && rec.d === exact.d && rec.n === exact.name) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
-                    '', false, rec.xref, rec.dabt);
+                    '', false, rec.xref, rec.dabt, local?.cards, rec);
                 return;
             }
-        } else if (exact && await sendDatelessView(chatId, exact, snapshot, message.message_id)) return;
+        } else if (exact && await sendDatelessView(chatId, exact, snapshot, message.message_id, local?.cards)) return;
 
         const hits = exact === false ? personSearchLines(snapshot, ambiguous.map(p => p.key))
             : flatSearch(await chatFlatText(chatId, null, snapshot), parsed);
@@ -581,7 +668,7 @@ export default async function (message, ctx) {
                 const rec = key ? await recordOf(chatId, key) : null;
                 if (rec && rec.xref) { // резолвится в персону (xref есть)
                     await sendFocus(message.chat, chatId, key, 1, rec.dd, message.message_id,
-                        '', false, rec.xref, rec.dabt);
+                        '', false, rec.xref, rec.dabt, local?.cards, rec);
                     console.log("flat search:", JSON.stringify(text), "-> фокус", key, "чат", chatId);
                     return;
                 }
@@ -632,6 +719,10 @@ export default async function (message, ctx) {
                 const sh = resolved;
                 if (sh) anchor = sh.n + " " + sh.d;
             }
+            if (conflicts && anchor) {
+                const hits = conflicts.matches(await eventRows(), anchor);
+                if (hits.length > 1) return listConflicts(hits);
+            }
             const rep = anchor ? await cutAndGraft(chatId, anchor, tree) : await applyTree(chatId, tree);
             const body = treeReport(rep);
             await sendLong(chatId, body);
@@ -654,14 +745,15 @@ export default async function (message, ctx) {
             if (resolved) {
                 const sh = resolved;
                 const anchor = sh ? sh.n + " " + sh.d : "";
-                const ed = await editTrigger(chatId, anchor,
-                    Object.assign({}, parsed.rec, parsed.tail ? { note: parsed.tail } : {}));
+                const edit = () => editTrigger(chatId, anchor,
+                    Object.assign({}, parsed.rec, parsed.tail ? { note: parsed.tail } : {}), conflicts ? sh : undefined, conflicts);
+                const ed = conflicts ? await local.replaceTree(edit) : await edit();
                 if (ed) {
                     if (ed.error) {
                         await api.sendMessage({ chat_id: chatId, text: "💥 " + lines[0] + "\n" + ed.error, ...reply });
                         return;
                     }
-                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo);
+                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo, local?.cards);
                     console.log("edit:", anchor, "->", ed.rec.n, ed.rec.d, "chat", chatId);
                     return;
                 }
@@ -675,8 +767,12 @@ export default async function (message, ctx) {
             await api.sendMessage({ chat_id: chatId, text: "💥 " + line + "\n" + parsed.error, ...reply });
             continue;
         }
+        if (conflicts && parsed.rec.d) {
+            const hits = conflicts.matches(await eventRows(), parsed.rec.n + ' ' + parsed.rec.d);
+            if (hits.length > 1) { await listConflicts(hits); continue; }
+        }
         const rec = await upsertPerson(chatId, parsed.rec);
-        await sendJubilee(chatId, rec, parsed.note, replyTo);
+        await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards);
         console.log("record:", rec.n, rec.d, "xref", rec.xref, "chat", chatId);
     }
 }

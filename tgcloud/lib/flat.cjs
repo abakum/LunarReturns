@@ -18,7 +18,7 @@
 const { approxOut } = require('./text.cjs');
 const { focusDepth, focusListKeys, focusListText } = require('./tree.cjs');
 const { kinLabel } = require('./kinship.cjs');
-const { localRecord, DEAT_Y_ABT, DEAT_Y_MARK } = require('./event-time.cjs');
+const { localRecord, DEAT_Y_ABT, DIV_Y_ABT } = require('./event-time.cjs');
 
 // ключ персоны «Имя Д» — дословно как в копиях (lunarreturns.js, bot.js:
 // там DB-тиры держат собственный; здесь у flatHitKey своя, дословная)
@@ -137,13 +137,7 @@ function subsetBranch(persons, fams, x, extraKids = null) {
 // их семей; плавающие и остаток — по возрасту. Росписи радиуса и ветви героя
 // (герой первой строкой) — как прежде
 function flatTreeText(persons, fams, canonical = false, structured = false, heroKey = null) {
-    persons = persons.map(p => {
-        const r = localRecord(p);
-        if (r.dabt !== DEAT_Y_ABT) return r;
-        const details = r.dp ? `Смерть: (${r.dp})` : null;
-        return { ...r, dd: undefined, dh: undefined, dm: undefined, dp: undefined,
-            note: [DEAT_Y_MARK, details, r.note].filter(Boolean).join('^') };
-    });
+    persons = persons.map(localRecord);
     const byKey = new Map(persons.map(p => [p.key, p]));
     const pairOf = f => f.hKey != null && f.wKey != null ? JSON.stringify([f.hKey, f.wKey].sort()) : null;
     const counts = new Map();
@@ -170,13 +164,13 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
     // «1234», «1234-05», «1234-05-06~»/«1234-05?»/«1234=»…
     const dOut = approxOut;
     const tail = r => [
-        r.d !== undefined ? (r.hiddenBirth ?? dOut(r.d, r.abt)) : undefined,
+        r.d != null ? (r.hiddenBirth ?? dOut(r.d, r.abt)) : r.plac || r.dd != null || r.dabt === DEAT_Y_ABT ? '*' : undefined,
         r.plac
             ? (r.srcH !== undefined && r.srcH !== null ? pad(r.srcH) + ":" + pad(r.srcM ?? 0) : null)
             : (r.h !== undefined && r.h !== null ? pad(r.h) + ":" + pad(r.m ?? 0) : null),
         r.plac ? "(" + r.plac + ")" : null,
-        r.dd !== undefined ? dOut(r.dd, r.dabt) : undefined,
-        r.dh != null ? pad(r.dh) + ":" + pad(r.dm ?? 0) : null,
+        r.dabt === DEAT_Y_ABT ? '/' : r.dd != null ? dOut(r.dd, r.dabt) : undefined,
+        r.dabt !== DEAT_Y_ABT && r.dh != null ? pad(r.dh) + ":" + pad(r.dm ?? 0) : null,
         r.dp ? "(" + r.dp + ")" : null,
         r.note ? "^" + r.note : null,
     ].filter(Boolean).join(" ");
@@ -189,7 +183,7 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
     // экспорт сходится с импортом и дифы пустеют
     const birthOf = k => { const r = byKey.get(k); return r && r.d ? r.d : null; };
     const famKey = f => {
-        if (f.marr) return f.marr.d;
+        if (f.marr?.d) return f.marr.d;
         const ds = [f.hKey, f.wKey].filter(k => k != null).map(birthOf).filter(Boolean).sort();
         return ds.length ? ds[0] : null;
     };
@@ -209,16 +203,16 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
     const lineOf = (r, male, d, bare, person = r) => {
         const m = bare ? "" : (male ? "-" : "=").repeat(d + 1);
         emit(m, r.name
-            + (r.nameOnly ? (r.dd ? " * " + tail(r) : r.note ? " ^" + r.note : "")
-                 : (r.d != null || r.dd != null || r.note ? " " + tail(r) : "")), person, undefined, r.name.length);
+             + (r.d != null || r.plac || r.dd != null || r.dabt === DEAT_Y_ABT || r.note ? " " + tail(r) : ""), person, undefined, r.name.length);
         if (typeof r.key === "string") printed.add(r.key);
     };
     // Места сразу за своими датами; начальный пробел оставляет свадьбу неизвестной.
     // (примечание — с маркером «^», как у персон)
     const wedPlus = f => {
-        const bits = [f.marr ? dOut(f.marr.d, f.marr.abt) : ""];
+        const bits = [f.marr?.d ? dOut(f.marr.d, f.marr.abt) : f.marr?.plac || f.div ? '*' : ''];
         if (f.marr?.plac) bits.push("(" + f.marr.plac + ")");
-        if (f.div) bits.push(dOut(f.div.d, f.div.abt));
+        if (f.div?.d) bits.push(dOut(f.div.d, f.div.abt));
+        else if (f.div?.abt === DIV_Y_ABT) bits.push('/');
         if (f.div?.plac) bits.push("(" + f.div.plac + ")");
         if (f.xref && counts.get(pairOf(f)) > 1) bits.push("~" + String(f.xref).replace(/#/g, "№"));
         if (f.note) bits.push("^" + f.note);
@@ -486,7 +480,7 @@ function datelessFocusList([persons, families], scope, xref, radius, mmddToday, 
     const items = persons.filter(p => p.d != null).map(p => ({ ...p, n: p.name }));
     const weddings = new Set();
     for (const f of families) {
-        if (!f.marr || !names.has(f.hKey) || !names.has(f.wKey)) continue;
+        if (!f.marr?.d || !names.has(f.hKey) || !names.has(f.wKey)) continue;
         const n = names.get(f.hKey) + '+' + names.get(f.wKey);
         const signature = n + ' ' + f.marr.d;
         if (weddings.has(signature)) continue;

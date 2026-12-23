@@ -82,6 +82,10 @@ function ensureSchema(sdb, platform = 'vk') {
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);`);
         sdb.exec(stateSql.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS '));
         sdb.exec(groupsSql.replace('CREATE TABLE ', 'CREATE TABLE IF NOT EXISTS '));
+        if (!columns('lr_group_access').includes('prompt_text')) sdb.exec('ALTER TABLE lr_group_access ADD COLUMN prompt_text TEXT');
+        if (!columns('voice_gift_copies').includes('original_pick')) sdb.exec('ALTER TABLE voice_gift_copies ADD COLUMN original_pick TEXT');
+        sdb.exec(`CREATE TABLE IF NOT EXISTS lr_voice_list (peer INTEGER NOT NULL, cmid INTEGER NOT NULL, parts TEXT NOT NULL,
+            PRIMARY KEY(peer,cmid))`);
         if (sdb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='group_access'").get()) {
             sdb.exec(`INSERT OR IGNORE INTO lr_group_access(chat_id,status,inviter_id,message_id)
                 SELECT peer,status,inviter_id,prompt_cmid FROM group_access;

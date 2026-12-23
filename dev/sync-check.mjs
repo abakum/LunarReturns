@@ -227,7 +227,7 @@ for (const api of [VK, TG]) {
     ged = TGP.parseGedcom(await api.gedcomText(id));
     assert.equal(ged.fams.length, 2);
     assert.equal(ged.indis.length, 2);
-    for (const row of ['+ ~F2', '+1970 (Town) 1980 (Away) ~F2 ^note', '+ 1980 (Away) ~F2 ^note']) {
+    for (const row of ['+ ~F2', '+1970 (Town) 1980 (Away) ~F2 ^note', '+* 1980 (Away) ~F2 ^note']) {
         const parsed = TGP.parseTree('-Owner 1940\n' + row);
         assert.deepEqual(parsed.errors, []);
         assert.equal(parsed.weddings[0].xref, 'F2');
@@ -238,7 +238,7 @@ for (const api of [VK, TG]) {
         }
         assert.ok(TGP.packToCsv('-Owner 1940\n' + row).endsWith('\t~F2'));
     }
-    const solo = '-Single 1940\n+ ~Solo\n--Kid 1960\n+ 1980 (Away) ~Div ^note';
+    const solo = '-Single 1940\n+ ~Solo\n--Kid 1960\n+* 1980 (Away) ~Div ^note';
     await api.clearChatTree(id);
     for (let i = 0; i < 2; i++) await api.applyTree(id, TGP.parseTree(solo));
     ged = TGP.parseGedcom(await api.gedcomText(id));
@@ -582,17 +582,17 @@ for (const parser of [VK, TGP]) {
     for (const depth of [1, 2, 4]) for (const suffix of ['', '?', '=', '~', '<', '>'])
         for (const date of ['1980', '1980-02', '1980-02-03']) {
             const prefix = '+'.repeat(depth), token = date + suffix;
-            const parsed = parser.parseTreeLine(prefix + ' ' + token + ' (Казань) ^семья^строка');
+            const parsed = parser.parseTreeLine(prefix + '* ' + token + ' (Казань) ^семья^строка');
             const dated = parser.parseTreeLine(prefix + token).rec;
             assert.equal(parsed.depth, depth - 1);
             assert.deepEqual(parsed.rec, { dd: dated.d, ...(dated.abt ? { dabt: dated.abt } : {}), plac2: 'Казань' });
             assert.equal(parsed.note, 'семья^строка');
-            const csv = parser.packToCsv(prefix + ' ' + token + ' (Казань) ^семья^строка');
+            const csv = parser.packToCsv(prefix + '* ' + token + ' (Казань) ^семья^строка');
             assert.equal(csv, prefix.split('').join('\t') + '\t\t\t\t' + token + '\tКазань\tсемья^строка');
         }
 }
 for (const api of [VK, TG]) {
-    const txt = '-Отец 1940\n+ 1980 (Казань) ^развод без свадьбы\n--Сын 1960\n++ 2001-02? (Пермь) ^семья сына\nЖена 1962\n===Дочь 1985\n+1973 1980 (Казань)';
+    const txt = '-Отец 1940\n+* 1980 (Казань) ^развод без свадьбы\n--Сын 1960\n++* 2001-02? (Пермь) ^семья сына\nЖена 1962\n===Дочь 1985\n+1973 1980 (Казань)';
     await api.clearChatTree(ROUND_CH);
     const parsed = VK.parseTree(txt);
     assert.deepEqual(parsed.errors, []);
@@ -606,6 +606,24 @@ for (const api of [VK, TG]) {
     await api.clearChatTree(ROUND_CH);
     await api.applyTree(ROUND_CH, VK.parseTree(txt));
     assert.equal(await api.chatFlatText(ROUND_CH), txt);
+}
+
+for (const api of [VK, TG]) for (const yes of ['', ' Y']) {
+    const ged = `0 HEAD\n0 @I1@ INDI\n1 NAME One\n1 BIRT\n2 DATE 1 JAN 1940\n1 DEAT${yes}\n0 @I2@ INDI\n1 NAME Two\n1 BIRT\n2 DATE 1 JAN 1942\n0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 DIV${yes}\n2 PLAC Town\n0 TRLR`;
+    await api.clearChatTree(ROUND_CH);
+    await api.importGedcom(ROUND_CH, VK.parseGedcom(ged));
+    const pack = await api.chatFlatText(ROUND_CH);
+    assert.match(pack, /One 1940-01-01 \//);
+    assert.match(pack, /\+\* \/ \(Town\)/);
+    const parsed = VK.parseTree(pack);
+    assert.deepEqual(parsed.errors, []);
+    await api.clearChatTree(ROUND_CH);
+    await api.applyTree(ROUND_CH, parsed);
+    const result = await api.gedcomText(ROUND_CH);
+    assert.match(result, /^1 DIV Y\n2 PLAC Town$/m);
+    assert.match(result, /^1 DEAT Y$/m);
+    assert.doesNotMatch(result, /^1 (?:DEAT|DIV) Y\n2 DATE/m);
+    assert.doesNotMatch(result, /^1 MARR/m);
 }
 
 // «-+=» на фокусе — роспись ветви: поддерево потомков на всю глубину, герой
@@ -2473,7 +2491,7 @@ const ABT_CH = 143;
     if (jabs !== 'Январка:1:1987-01-01,Квалифик:3:1987-06-15')
         { failed++; console.log('✗ JAN/ABT Гранулярность: ' + jabs); }
     // реальный цикл «роспись → древо → роспись»: месяц печатается без «-01» и «~»
-    const TREE = ["- Имя 1970-01-01", "+ 1987-06", "Тёзка 1987-06", "-", "Пол 1990"].join('\n');
+    const TREE = ["- Имя 1970-01-01", "+1987-06", "Тёзка 1987-06", "-", "Пол 1990"].join('\n');
     cmp('applyTree месяцы отчёт', VK.applyTree(GR_CH, VK.parseTree(TREE)),
         await TG.applyTree(GR_CH, TGP.parseTree(TREE)));
     cmp('applyTree месяцы пачка', VK.chatFlatText(GR_CH), await TG.chatFlatText(GR_CH));
@@ -2481,7 +2499,7 @@ const ABT_CH = 143;
     if (!vkFlat.includes("Тёзка 1987-06") || vkFlat.includes("1987-06-01"))
         { failed++; console.log('✗ месяц в пачке:\n' + vkFlat); }
     // компактная «198706» — та же свадьба 1987-06
-    const TREE2 = ["- Имя 1970-01-01", "+ 198706", "Тёзка 199006"].join('\n');
+    const TREE2 = ["- Имя 1970-01-01", "+198706", "Тёзка 199006"].join('\n');
     const vkRep2 = VK.applyTree(GR_CH + 1, VK.parseTree(TREE2));
     cmp('applyTree 198706 отчёт', vkRep2, await TG.applyTree(GR_CH + 1, TGP.parseTree(TREE2)));
     cmp('applyTree 198706 пачка', VK.chatFlatText(GR_CH + 1), await TG.chatFlatText(GR_CH + 1));

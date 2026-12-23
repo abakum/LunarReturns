@@ -1,7 +1,7 @@
 // Local implementation of the sdk/db subset used by tgcloud.
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { groupStore, importStore, initState, groupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
+import { groupStore, importStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
 import { ensureSchema } from '../../tgcloud/lib/local-sqlite.cjs';
 
 const quote = name => `"${name.replaceAll('"', '""')}"`;
@@ -79,7 +79,7 @@ export function openState(file, botId, loadSnapshot) {
             .map(row => [row.name, row.sql]));
         const expected = new Map([[meta, stateSql], ...definitions]);
         const hasGroups = existing.has(groups);
-        if (hasGroups) expected.set(groups, groupsSql);
+        if (hasGroups) expected.set(groups, existing.get(groups) === legacyGroupsSql ? legacyGroupsSql : groupsSql);
         if (existing.size) {
             const previousMeta = existing.get(meta);
             const legacyTree = connection.prepare('PRAGMA table_info(indi)').all().some(col => col.name === 'chat_id');

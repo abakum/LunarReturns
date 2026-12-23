@@ -63,7 +63,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     assert.deepEqual(offsets, [0, 4]);
     const [, calendar] = replies.find(([method]) => method === 'editMessageText');
     button.update_id = 4;
-    button.callback_query.message.text = calendar.text;
+    button.callback_query.data = calendar.reply_markup.inline_keyboard.flat().find(b => b.callback_data === 'rel:orth:shown').callback_data;
     await run({ updates: [button, message(5, 11, '/Анна'), message(6, 12, '/Анна')] });
     assert.deepEqual(offsets, [0, 4, 4, 7]);
     assert.deepEqual(warnings, []);

@@ -31,12 +31,13 @@ const groups = 'lr_group_access';
 const legacy = `CREATE TABLE ${meta} (id INTEGER PRIMARY KEY CHECK (id=1), bot_id INTEGER NOT NULL, offset INTEGER NOT NULL)`;
 const withCreator = legacy.slice(0, -1) + ', creator_id INTEGER)';
 const stateSql = legacy.slice(0, -1) + ', ownerId INTEGER)';
-const groupsSql = `CREATE TABLE ${groups} (chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT, inviter_id INTEGER, message_id INTEGER)`;
+const legacyGroupsSql = `CREATE TABLE ${groups} (chat_id INTEGER PRIMARY KEY, status TEXT NOT NULL, title TEXT, inviter_id INTEGER, message_id INTEGER)`;
+const groupsSql = legacyGroupsSql.slice(0, -1) + ', prompt_text TEXT)';
 
 function groupStore(db) {
     const get = db.prepare(`SELECT * FROM ${groups} WHERE chat_id=?`);
     const normalize = row => row && { id: row.chat_id, status: row.status, title: row.title,
-        inviterId: row.inviter_id, messageId: row.message_id };
+        inviterId: row.inviter_id, messageId: row.message_id, promptText: row.prompt_text };
     return {
         get: id => normalize(get.get(id)),
         pending(group, rejoined) {
@@ -45,7 +46,7 @@ function groupStore(db) {
                 .run(group.id, group.title ?? null, Number.isSafeInteger(group.inviterId) && group.inviterId > 0 ? group.inviterId : null);
         },
         pendingGroups() { return db.prepare(`SELECT * FROM ${groups} WHERE status='pending' AND message_id IS NULL`).all().map(normalize); },
-        savePrompt(id, messageId) { db.prepare(`UPDATE ${groups} SET message_id=? WHERE chat_id=?`).run(messageId, id); },
+        savePrompt(id, messageId, text) { db.prepare(`UPDATE ${groups} SET message_id=?,prompt_text=? WHERE chat_id=?`).run(messageId, text ?? null, id); },
         departed(id) {
             db.prepare(`INSERT INTO ${groups}(chat_id,status) VALUES (?,'left')
                 ON CONFLICT(chat_id) DO UPDATE SET status='left', message_id=NULL`).run(id);
@@ -78,4 +79,4 @@ function initState(db, botId) {
     };
 }
 
-module.exports = { groupStore, importStore, initState, groupsSql, stateSql, legacy, withCreator };
+module.exports = { groupStore, importStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator };

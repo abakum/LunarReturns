@@ -447,7 +447,7 @@ function checkHiddenExports() {
         assert.deepEqual(parsedFlat.errors, []);
         const livingRow = parsedFlat.persons.find(p => p.rec.n.startsWith('Живой') && p.rec.abt === 2);
         assert.deepEqual([livingRow.rec.d, livingRow.rec.plac], ['2000-01-01', 'UTC+5']);
-        assert.match(flat, /\^Смерть:(?=\^|\r?$)/m);
+        assert.match(flat, / \/(?= \(| \^|\r?$)/m);
         assert.match(flat, /2018= \(Wedding Town\)/);
         assert.match(flat, /Предок без даты(?: ~OLDEST)? 1736-03-04~[^\n]*PUBLICANCESTOR/);
         assert.match(flat, /Оценочный год 1234~(?:\s|$)/);

@@ -1,4 +1,5 @@
 "use strict";
+const conflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
@@ -36,7 +37,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         console.log("action:", msg.action.type, "peer", peerId, "member", msg.action.member_id ?? "");
         if (msg.action.type === "chat_invite_user" && msg.action.member_id !== -groupId) {
             await messagesSend(peerId, helpText(getSettings(peerId)), 0, msg.conversation_message_id,
-                (ownerId && msg.action.member_id === ownerId) ? ownerKeyboard() : bellKeyboard());
+                deps.helpKeyboard((ownerId && msg.action.member_id === ownerId) ? ownerKeyboard() : bellKeyboard()));
         }
         return;
     }
@@ -93,7 +94,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             const target = () => {
                 if (!match) return '';
                 const [, name, date] = match;
-                const rows = name.includes('+') ? weddingRows(peerId, true) : personRows(peerId);
+                const rows = name.includes('+') ? weddingRows(peerId, true, null, true) : personRows(peerId);
                 const targets = rows.filter(row => row.n === name && !row.partialWedding && isExactEvent(row)
                     && (date.includes('_') ? eventDate(row.d, row.mabt) === date : row.d === date));
                 return targets.length === 1 ? pkey(targets[0]) : null;
@@ -119,6 +120,22 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         if (process.env.LOG_UPDATES) console.log("msg from", peerId, ":", text);
         if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
         if (date) markSeen(date);
+        const listConflicts = async rows => {
+            for (const part of splitText(conflicts.report(rows))) await messagesSend(peerId, part, msgId, convMsgId);
+        };
+        if (resolved?.conflicts) return listConflicts(resolved.conflicts);
+        if (deps.eventRows && !originalReply && /^\/.*\d{4}(?:[-_]\d{2}){0,2}[?=<>~]?$/.test(text.trim())) {
+            const rows = deps.eventRows(peerId), key = text.trim().slice(1).trim();
+            const exact = conflicts.explicit(rows, key);
+            if (exact !== undefined) {
+                if (!exact) await messagesSend(peerId, 'Карточка устарела', msgId, convMsgId);
+                else await sendFocus(peerId, pkey(exact), msgId, convMsgId, fromId, exact.dd, exact.dabt,
+                    { ...exact, repairLabel: conflicts.label(exact) });
+                return;
+            }
+            const hits = conflicts.matches(rows, key);
+            if (hits.length > 1) return listConflicts(hits);
+        }
         if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
             const { day, anniversaries, summary } = todayMessages(peerId);
             const gifts = source !== 'catch_up' && (peerId > 2000000000 || (peerId > 0 && fromId === peerId));
@@ -143,6 +160,10 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
         }
         const ls = /^\/ls(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
         const rm = /^\/rm(?:@[a-z0-9_]+)?(?:\s+(.+))?$/i.exec(text.trim());
+        if (rm && !rm[1] && msg.reply_message && source === 'long_poll') {
+            for (const part of splitText(await deps.removeQuotedCard(peerId, msg))) await messagesSend(peerId, part, msgId, convMsgId);
+            return;
+        }
         if (ls || rm) {
             if (source === 'catch_up') return;
             if (ls && !ls[1]) return voiceLibrary?.list(peerId, fromId, msgId, convMsgId, splitText, groupId);
@@ -189,14 +210,14 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             if (resolved) {
                 const rec = resolved;
                 if (rec) {
-                    await sendFocus(peerId, rec.n + " " + rec.d, msgId, convMsgId, fromId, rec.dd, rec.dabt);
+                    await sendFocus(peerId, rec.n + " " + rec.d, msgId, convMsgId, fromId, rec.dd, rec.dabt, rec, rec.cardRadius);
                     return;
                 }
             }
             let kb;
             if (peerId < 2000000000) kb = relKeyboard(peerId);
             else kb = (await isChatAdmin(peerId, fromId)) ? ownerKeyboard() : bellKeyboard();
-            await messagesSend(peerId, helpText(getSettings(peerId)), msgId, convMsgId, kb);
+            await messagesSend(peerId, helpText(getSettings(peerId)), msgId, convMsgId, deps.helpKeyboard(kb));
             return;
         }
         const t = text.trim().toLowerCase();
@@ -218,7 +239,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
             const format = exportCommand[1].toLowerCase();
             const hold = source !== 'long_poll' && await messagesSend(peerId, (format === 'pdf' ? '🖨️' : format === 'epub' || format === 'html' ? '📖' : '🧬') + '⏳', msgId, convMsgId);
             try {
-            const radius = exportReplyRadius(exportCommand[2], replyMsg?.from_id < 0 ? replyMsg.text : null);
+             const radius = !exportCommand[2] && resolved?.cardRadius || exportReplyRadius(exportCommand[2], replyMsg?.from_id < 0 ? replyMsg.text : null);
             if (resolved) {
                 const skey = pkey(resolved);
                 const rows = personRows(peerId);
@@ -455,7 +476,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                     if (exactWedding) {
                         const rec = findWeddingSearch(weddingRows(peerId), exactWedding);
                         if (rec) {
-                            await sendFocus(peerId, pkey(rec), msgId, convMsgId, fromId, rec.dd, rec.dabt);
+                            await sendFocus(peerId, pkey(rec), msgId, convMsgId, fromId, rec.dd, rec.dabt, rec);
                             return;
                         }
                     }
@@ -478,7 +499,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                     const key = flatHitKey(hits[0], personRows(peerId));
                     const rec = key ? recordOf(peerId, key) : null;
                     if (rec) {
-                        await sendFocus(peerId, key, msgId, convMsgId, fromId, rec.dd, rec.dabt);
+                        await sendFocus(peerId, key, msgId, convMsgId, fromId, rec.dd, rec.dabt, rec);
                         console.log("flat search:", JSON.stringify(q), "-> фокус", key, "peer", peerId);
                         return;
                     }
@@ -539,6 +560,10 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                     const sh = resolved;
                     if (sh) anchor = sh.n + " " + sh.d;
                 }
+                if (anchor && deps.eventRows) {
+                    const hits = conflicts.matches(deps.eventRows(peerId), anchor);
+                    if (hits.length > 1) return listConflicts(hits);
+                }
                 const rep = anchor ? cutAndGraft(peerId, anchor, tree) : applyTree(peerId, tree);
                 const body = treeReport(rep);
                 for (const part of splitText(body)) await messagesSend(peerId, part, msgId, convMsgId);
@@ -560,7 +585,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                 const sh = resolved;
                 const anchor = sh ? sh.n + " " + sh.d : "";
                 const ed = editTrigger(peerId, anchor,
-                    Object.assign({}, parsed.rec, parsed.tail ? { note: parsed.tail } : {}));
+                    Object.assign({}, parsed.rec, parsed.tail ? { note: parsed.tail } : {}), sh);
                 if (ed) {
                     if (ed.error) {
                         await messagesSend(peerId, "💥 " + lines[0] + "\n" + ed.error, msgId, convMsgId);
@@ -579,8 +604,12 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId }) => {
                 await messagesSend(peerId, "💥 " + line + "\n" + parsed.error, msgId, convMsgId);
                 continue;
             }
-            upsertPerson(peerId, parsed.rec);
-            await sendJubileeMsg(peerId, parsed.rec, parsed.note, msgId, convMsgId, fromId);
+            if (deps.eventRows && parsed.rec.d) {
+                const hits = conflicts.matches(deps.eventRows(peerId), pkey(parsed.rec));
+                if (hits.length > 1) { await listConflicts(hits); continue; }
+            }
+            const rec = upsertPerson(peerId, parsed.rec) ?? parsed.rec;
+            await sendJubileeMsg(peerId, rec, parsed.note, msgId, convMsgId, fromId);
             console.log("record:", parsed.rec.n, parsed.rec.d, "peer", peerId);
         }
     }

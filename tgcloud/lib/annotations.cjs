@@ -137,7 +137,7 @@ function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radiu
         const parents = [f.hKey, f.wKey].filter(x => visible.has(x));
         if (!parents.length) continue;
         for (const child of f.children) if (visible.has(child)) links.push({ child, parents });
-        if (f.marr) marriages.push({ fam: parents, year: Number(f.marr.d.slice(0, 4)) });
+        if (f.marr?.d) marriages.push({ fam: parents, year: Number(f.marr.d.slice(0, 4)) });
     }
     const rel = { hero: heroXref, range: radius, fynny, pairs: scope.pairs, spouses: scope.spouses,
         sex: Object.fromEntries(persons.map(p => [p.key, p.sex])) };

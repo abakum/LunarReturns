@@ -3,23 +3,44 @@ const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { NOT_FOR_GRAFT, trimImport, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
 const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
-const { isHelpText, helpText } = require('../../tgcloud/lib/text.cjs');
+const { helpText } = require('../../tgcloud/lib/text.cjs');
 const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs');
 const { createImportTiming } = require('../../tgcloud/lib/import-timing.cjs');
+const cards = require('../../tgcloud/lib/card-buttons.cjs');
+const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 
 module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     const {
         GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, exportWhole, parseImport,
-        clearChatTree, cmidText, deleteByCmid, deleteEventCascade, editOrigin,
-        editOriginDoc, findRecordByCmid, focusHead, focusKeyboard, focusLabel, focusSpousePairs, focusText,
+        clearChatTree, deleteByCmid, deleteEventCascade, editOrigin,
+        editOriginDoc, focusHead, focusKeyboard, focusLabel, focusSpousePairs, focusText,
         gedImports, getSettings, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend, sq,
         mskNowParts, peerKeyboard, personRows, pkey, relKeyboard, replaceWithGedcom,
         sendChatFlatArtifacts, sendTailDoc, sendTreeBackup, setChatSetting,
         splitText, unpay, upcomingEvents, vkApi, vkUploadDoc, weddingRows,
     } = deps;
-    const p = unpay(o.payload);
+    let p = unpay(o.payload);
+    const card = cards.decodeCard(p?.card);
+    let selected;
+    if (p?.card !== undefined || ['dateless', 'foc', 'foc:bell', 'foc:tree', 'foc:flat', 'del1', 'det', 'mon'].includes(p?.c)) {
+        const closeOnly = cards.isCardClose(card, peerId) || p?.c === 'dateless' && p.a === 'close';
+        if (!closeOnly) {
+            if (!card || card.chat !== peerId) return answerEvent(o.event_id || o.id, o.user_id, peerId, cards.STALE);
+            selected = deps.cardRecordByXref(peerId, card.kind, card.xref);
+            if (!selected || cards.fingerprint(selected) !== card.hash) {
+                await answerEvent(o.event_id || o.id, o.user_id, peerId, cards.STALE);
+                if (selected && card.kind === 'dateless') await deps.sendDatelessCard(peerId, selected, card.radius, 0, o.conversation_message_id);
+                else if (selected && card.kind === 'family') await deps.sendJubileeMsg(peerId, selected, '', 0, o.conversation_message_id, o.user_id);
+                else if (selected) await deps.sendFocus(peerId, pkey(selected), 0, o.conversation_message_id, o.user_id,
+                    selected.dd, selected.dabt, selected, card.radius);
+                return;
+            }
+        }
+        p = closeOnly ? { c: 'close' } : card.kind === 'dateless' ? { c: 'dateless', a: card.action.slice(9), r: card.target }
+            : { c: card.action, r: card.target || card.radius };
+    }
     const action = p && typeof p === "object" ? p.c : p;
-    if (action === 'voice:original') return deps.voiceLibrary?.sendOriginal(o, peerId, groupId, unpay);
+    if (action === 'voice:original') return deps.voiceLibrary?.sendOriginal(o, peerId, groupId, unpay, p.bound === true);
     if (action === 'voice:add') return deps.voiceLibrary?.confirm(o, p, peerId, ownerId);
     if (action === 'voice:cancel') return deps.voiceLibrary?.cancel(o, p, peerId, ownerId);
     if (action === 'voice:delete') return deps.voiceLibrary?.deleteAudio(o, peerId, p.reply === true);
@@ -29,9 +50,13 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     if (action === 'work:cancel') return deps.cancelWorkerIndicator(o, p.id);
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;
-        const panel = deps.datelessPanel(peerId, cmid, p.id);
+        const panel = card ? { xref: card.xref, name: selected.n, line: deps.datelessCardLine(peerId, selected), radius: card.radius } : deps.datelessPanel(peerId, cmid, p.id);
         const answer = text => answerEvent(o.event_id || o.id, o.user_id, peerId, text);
-        const current = () => !!panel && deps.datelessPanel(peerId, cmid, panel.id) === panel;
+        const current = () => {
+            if (!card) return !!panel && deps.datelessPanel(peerId, cmid, panel.id) === panel;
+            const rec = deps.cardRecordByXref(peerId, card.kind, card.xref);
+            return rec && cards.fingerprint(rec) === card.hash;
+        };
         if (!current()) return answer('панель устарела — повторите поиск');
         if (p.a === 'delete' && peerId >= 2000000000 && !(await isChatAdmin(peerId, o.user_id)))
             return answer('только владелец');
@@ -51,7 +76,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             peer_id: peerId, conversation_message_id: cmid, message, keyboard, attachment,
         });
         if (p.a === 'delete') {
-            if (!deps.deleteDatelessPerson(peerId, cmid, panel)) return answer('панель устарела — повторите поиск');
+            if (!deps.deleteDatelessPerson(peerId, cmid, panel, card)) return answer('панель устарела — повторите поиск');
             await answer('удалено');
             await job?.progressTail;
             await edit('🗑 Персона удалена: ' + panel.name, JSON.stringify({ inline: true, buttons: [] }));
@@ -110,9 +135,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         cancelDnaExport(peerId, o.conversation_message_id);
     // кнопки фокус-сообщения: радиус родни 1–5, 🔔/🧬 в радиусе, «-+=» ветвь
     if (p && typeof p === "object" && (p.c === "foc" || p.c === "foc:bell" || p.c === "foc:tree" || p.c === "foc:flat")) {
-        // герой — по сообщению (findRecordByCmid), не по payload-ключу:
-        // свадьба «Имя+Имя Д» и старый стиль/примерные даты по ключу мимоходили
-        const rec = await findRecordByCmid(peerId, o.conversation_message_id);
+        const rec = selected;
         if (!rec) {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "персона не найдена");
             return;
@@ -126,7 +149,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
                 : (p.c === "foc:bell" ? "список " : (p.c === "foc:flat" ? "пачка ветви " : "древо ")) + focusLabel(radius));
         if (p.c === "foc:tree") {
             const head = focusHead(key, radius, rec.dd, rec.dabt);
-            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
+            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
             try {
                 await exportFocused(o, head, key, radius, kb, undefined, rec.fx ?? rec.xref);
             } catch (e) {
@@ -139,7 +162,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         // первой строкой; реплай правленной росписью на цитату заменяет ветвь
         if (p.c === "foc:flat") {
             const head = focusHead(key, radius, rec.dd, rec.dabt);
-            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
+            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
             if (!deps.withWorkerUpdate || source !== 'long_poll') await vkApi("messages.edit", { peer_id: peerId, conversation_message_id: o.conversation_message_id,
                 message: head + "\n-+=⏳", keyboard: kb }).catch(e => console.error("flat loading:", e.message));
             try {
@@ -189,7 +212,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
         const byFull = false;
         const head = focusHead(key, radius, rec.dd, rec.dabt);
-        const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth);
+        const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
         if (p.c === "foc") {
             await editOrigin(o, head, kb);
             return;
@@ -214,16 +237,19 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     }
     // кнопки сообщения-юбилея: 👎 — удалить событие, 👀/🌙 — тоггл
     // детальности (как реакции 👀/снятие, но тапом; клавиатура едина с ТГ).
-    // Запись резолвим по сообщению — findRecordByCmid, как у реакций: payload
-    // несёт хранимый ключ (старый стиль/примерная дата), а свадьба «Имя+Имя Д»
-    // и вовсе не персона — по ключу были ложные «Событие не найдено»
     if (p && typeof p === "object" && (p.c === "del1" || p.c === "det" || p.c === "mon")) {
-        const rec = await findRecordByCmid(peerId, o.conversation_message_id);
+        const rec = selected;
         if (!rec) { await answerEvent(o.event_id || o.id, o.user_id, peerId, "Событие не найдено"); return; }
         const key = pkey(rec);
         if (p.c === "del1") {
             // связи персоны, свадьба пары «Имя+Имя», висячие кандидаты, семьи
-            deleteEventCascade(peerId, key);
+            const duplicates = deps.eventRows && eventConflicts.matches(deps.eventRows(peerId), key);
+            if (!rec.fx && duplicates?.length > 1) {
+                await answer('Сначала разделите совпадающие записи');
+                for (const part of splitText(eventConflicts.report(duplicates))) await messagesSend(peerId, part);
+                return;
+            }
+            deleteEventCascade(peerId, key, rec);
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено");
             console.log("кнопка 👎: удалено событие", rec.n, rec.d, "peer", peerId);
             await editOrigin(o, "🗑 Событие удалено: " + rec.n + " " + rec.d,
@@ -235,7 +261,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
         await answerEvent(o.event_id || o.id, o.user_id, peerId, detail ? "подробно" : "сжато");
         await editOrigin(o, jubileeText(rec, "", detail),
-            await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes("+")));
+             await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes("+"), rec, card.radius));
         return;
     }
     // нормализуем: {c} / {rel} либо строка "del" / "del:yes" / "rel:orth"
@@ -369,11 +395,11 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         } catch (err) { db.exec('ROLLBACK'); throw err; }
         console.log("deleted", n, "records peer", peerId);
         await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено событий: " + n);
-        await editOrigin(o, "Удалено событий: " + n + "\n" + helpText(getSettings(peerId)), await peerKeyboard(peerId, o.user_id));
+        await editOrigin(o, "Удалено событий: " + n + "\n" + helpText(getSettings(peerId)), deps.helpKeyboard(await peerKeyboard(peerId, o.user_id)));
     } else if (payload === "del:no") {
         deps.deleteRequests().consume(peerId, p.id);
         await answerEvent(o.event_id || o.id, o.user_id, peerId, "отмена удаления");
-        await editOrigin(o, helpText(getSettings(peerId)), await peerKeyboard(peerId, o.user_id));
+        await editOrigin(o, helpText(getSettings(peerId)), deps.helpKeyboard(await peerKeyboard(peerId, o.user_id)));
     } else if (payload === "bell") {
         // список событий (не родословная роспись -+=): всегда рендер по ММ-ДД,
         // без подписного переключения тапом; список начинается с сегодня —
@@ -384,8 +410,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             String(mo).padStart(2, "0") + "-" + String(dToday).padStart(2, "0"));
         if (!list) {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "событий нет");
-            const current = await cmidText(peerId, o.conversation_message_id);
-            if (current !== null && !isHelpText(current))
+            if (!p?.help)
                 await editOrigin(o, "Событий нет", await peerKeyboard(peerId, o.user_id));
             return;
         }
@@ -425,20 +450,19 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         }
     } else if (payload.startsWith("rel:")) {
         const key = payload.slice(4);
-        if (!REL_DEFS[key]) return;
+        if (!Object.hasOwn(REL_DEFS, key)) return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
         // календарь уже показан в этом сообщении (заголовок совпадает) — toggle,
         // иначе первый тап: показать календарь
-        const cur = await cmidText(peerId, o.conversation_message_id);
-        const shown = cur !== null && cur.split("\n", 1)[0] === head;
+        const shown = p?.shown === true;
         if (shown) {
                 const on = setChatSetting(peerId, key);
             // снекбар останавливает «вращение» на кнопке
             await answerEvent(o.event_id || o.id, o.user_id, peerId, on ? "🔔 включены" : "🔕 выключены");
-            await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId));
+            await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId, key));
         } else {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "календарь на год");
-            await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId));
+            await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId, key));
         }
     }
 };

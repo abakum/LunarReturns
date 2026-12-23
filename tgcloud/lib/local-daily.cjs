@@ -3,6 +3,7 @@
 const { TZ_MS, nowText } = require('./astro.cjs');
 const { REL_ORDER, religiousDigest } = require('./religion.cjs');
 const { isAnniversary } = require('./tree.cjs');
+const { conflicts, label, annualKey } = require('./event-conflicts.cjs');
 const { jubileeText } = require('./text.cjs');
 const { normalizeSettings } = require('./settings.cjs');
 
@@ -25,25 +26,30 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_c
     const getSent = db.prepare('SELECT last_year FROM sent WHERE chat=? AND key=?');
     const setSent = db.prepare('INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)');
     const jobs = [
-        ...db.prepare(`SELECT chat,name AS n,birt_d AS d,birt_h AS h,birt_m AS m,deat_d AS dd,
+        ...db.prepare(`SELECT chat,xref,name AS n,birt_d AS d,birt_h AS h,birt_m AS m,deat_d AS dd,
             birt_abt AS abt,deat_abt AS dabt FROM indi WHERE birt_d IS NOT NULL`).all(),
-        ...db.prepare(`SELECT f.chat,h.name||'+'||w.name AS n,f.marr_d AS d,f.marr_abt AS mabt,f.div_d AS dd,f.div_abt AS dabt
+        ...db.prepare(`SELECT f.chat,f.xref AS fx,h.name||'+'||w.name AS n,f.marr_d AS d,f.marr_abt AS mabt,f.div_d AS dd,f.div_abt AS dabt
             FROM fam f JOIN indi h ON h.chat=f.chat AND h.xref=f.husb
             JOIN indi w ON w.chat=f.chat AND w.xref=f.wife WHERE f.marr_d IS NOT NULL AND h.name<>'' AND w.name<>''`).all(),
-    ].filter(row => isAnniversary(row, mmdd));
+    ];
+    const ambiguous = new Set([...Map.groupBy(jobs, row => row.chat).values()].flatMap(conflicts));
     const anniversaryPeers = new Set();
-    for (const { chat, ...rec } of jobs) {
+    for (const row of jobs.filter(row => isAnniversary(row, mmdd))) {
+        const { chat, ...rec } = row;
         if (signal?.aborted) return;
         await serial(chat, async () => {
             if (signal?.aborted || !allowed(chat) || !settingsOf(chat).bell) return;
-            const key = rec.n + ' ' + rec.d;
-            const previous = getSent.get(chat, key)?.last_year ?? 0;
+            const textKey = rec.n + ' ' + rec.d;
+            const shared = ambiguous.has(row);
+            const key = shared || getSent.get(chat, annualKey(rec)) ? annualKey(rec) : textKey;
+            // An old ambiguous send cannot be assigned to a specific record safely.
+            const previous = Math.max(getSent.get(chat, key)?.last_year ?? 0, getSent.get(chat, textKey)?.last_year ?? 0);
             if (previous >= y) { anniversaryPeers.add(chat); return; }
             if (rec.h === null) { delete rec.h; delete rec.m; }
             setSent.run(chat, key, y);
             let confirmed;
             try {
-                confirmed = await send(chat, jubileeText(rec, ''));
+                confirmed = await send(chat, jubileeText(shared ? { ...rec, n: label(rec).slice(0, -11) } : rec, ''));
                 log.log('annual:', chat);
             } catch (err) {
                 setSent.run(chat, key, previous);
@@ -52,7 +58,7 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_c
             }
             if (confirmed) {
                 anniversaryPeers.add(chat);
-                await gift?.(chat, key, today);
+                if (!shared) await gift?.(chat, textKey, today);
             }
         });
     }

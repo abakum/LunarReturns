@@ -9,7 +9,7 @@ import { normalizeSettings, settingPatch } from './settings.cjs';
 import { jubileeText, approxOut } from './text.js';
 import { findShownRecord, REPLY_TARGET_ERROR } from './text.cjs';
 import { graftError } from './flat.cjs';
-import { localRecord, mskGedcom, DEAT_Y_ABT } from './event-time.cjs';
+import { localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } from './event-time.cjs';
 import { viewerAnnotations } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
@@ -51,9 +51,9 @@ export async function patchSetting(chatId, key, value) {
 // inline-клавиатура настроек (личка): 🗑 (удалить всё) + колокольчик (список) + религии (🔔/🔕) + ❌
 // раскладка как в VK relKeyboard: действия, затем пять подписок в два ряда и ❌;
 // колокольчик всегда 🔔: ручной список не зависит от подписки на годовщины.
-export function relMarkup(chatId, s) {
+export function relMarkup(chatId, s, panel) {
     const btn = (text, data) => ({ text, callback_data: data });
-    const rel = key => btn(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), "rel:" + key);
+    const rel = key => btn(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), "rel:" + key + (panel === key ? ':shown' : ''));
     return {
         inline_keyboard: [
             [btn("🗑", "del"), btn("🔔", "bell"), btn("🧬", "tree"), btn("-+=", "flat")],
@@ -168,7 +168,7 @@ export async function personRows(chatId) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в БД нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
-export async function weddingRows(chatId) {
+export async function weddingRows(chatId, includeDuplicates = false) {
     const fs = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
     const nameOf = new Map((await indiRows(chatId)).map(r => [r.xref, r.name]));
     const out = [], seen = new Set();
@@ -179,7 +179,7 @@ export async function weddingRows(chatId) {
         if (!hn && !wn) continue;
         const o = { n: (hn || "Муж") + "+" + (wn || "Жена"), d: f.marrD };
         if (f.marrAbt) o.mabt = f.marrAbt;
-        if (seen.has(pkey(o))) continue;
+        if (!includeDuplicates && seen.has(pkey(o))) continue;
         seen.add(pkey(o));
         if (f.marrPlac) o.plac = f.marrPlac;
         if (f.note) o.note = f.note;
@@ -208,11 +208,13 @@ export async function recordShownOf(chatId, key) {
 }
 
 // запись по xref (индивидуальный — даже без birt_d — либо fam-пара со свадьбой)
-export async function recordByXref(chatId, xref) {
-    const i = await getIndi(chatId, xref);
-    if (i && i.birtD != null) return recOfIndi(i);
+export async function recordByXref(chatId, xref, kind) {
+    const i = kind !== 'family' && await getIndi(chatId, xref);
+    if (i && i.birtD != null && kind !== 'dateless') return recOfIndi(i);
+    if (kind === 'dateless') return i && i.birtD == null ? { n: i.name, xref, d: null } : null;
+    if (kind === 'person') return null;
     const f = await getFam(chatId, xref);
-    if (f && f.marrD) return (await weddingRows(chatId)).find(w => w.fx === xref) || null;
+    if (f && f.marrD) return (await weddingRows(chatId, kind === 'family')).find(w => w.fx === xref) || null;
     return null;
 }
 
@@ -248,8 +250,8 @@ function familyView(f, parents, children) {
     return {
         xref: f.xref, adhoc: !!f.adhoc,
         parents: parents.filter(Boolean), children: children.filter(Boolean),
-        marr: f.marrD ? { d: f.marrD, ...(f.marrAbt ? { abt: f.marrAbt } : {}), ...(f.marrPlac ? { plac: f.marrPlac } : {}) } : null,
-        div: f.divD ? { d: f.divD, ...(f.divAbt ? { abt: f.divAbt } : {}), ...(f.divPlac ? { plac: f.divPlac } : {}) } : null,
+        marr: familyEvent(f.marrD, f.marrAbt, f.marrPlac),
+        div: familyEvent(f.divD, f.divAbt, f.divPlac, true),
     };
 }
 export async function famList(chatId, snapshot) {
@@ -414,7 +416,7 @@ export async function applyTree(chatId, tree) {
         if (rec.d === undefined && !rec.n.includes("+")) {
             const named = p.spouseLine ? (await indiRows(chatId)).filter(r => r.name === rec.n) : [];
             x = named.length === 1 ? named[0].xref : await stubOf(chatId, rec.n);
-            await db.update(indi).set({ sex: p.sex || null, ...(p.note ? { note: p.note } : {}) })
+            await db.update(indi).set({ sex: p.sex || null, ...(p.note ? { note: p.note } : {}), ...(rec.plac ? { plac: rec.plac } : {}) })
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, x))).run();
             if (rec.dd || rec.dabt === DEAT_Y_ABT) await db.update(indi).set({ deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
                 dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcM ?? null, deatPlac: rec.plac2 ?? null, deatAbt: rec.dabt ?? 0 })
@@ -569,7 +571,25 @@ async function rekeyPerson(chatId, oldKey, newKey) {
 // целы (ключи переименовываются). null — якорь не персона (правки нет);
 // новый ключ занят — не отказ, а суффикс «~xref» правимой персоны
 // (ВК-копия: lunarreturns.js, editTrigger)
-export async function editTrigger(chatId, anchorKey, rec) {
+export async function editTrigger(chatId, anchorKey, rec, target, conflicts) {
+    if (target) {
+        const current = await recordByXref(chatId, target.fx ?? target.xref, target.fx ? 'family' : 'person');
+        if (!current || pkey(current) !== anchorKey) return { error: 'Карточка устарела' };
+        const all = [...await personRows(chatId), ...await weddingRows(chatId, true)];
+        if (!rec.d || conflicts.keyTaken(all, current, rec)) return { error: 'Новый ключ уже занят или не содержит даты.' };
+        if (current.fx) {
+            if (rec.n !== current.n) return { error: 'При правке свадьбы состав пары не меняется.' };
+            await db.update(fam).set({ marrD: rec.d, marrAbt: rec.abt ?? 0, marrPlac: rec.plac ?? null,
+                divD: rec.dd ?? null, divAbt: rec.dabt ?? 0, divPlac: rec.plac2 ?? null, note: rec.note ?? null })
+                .where(and(eq(fam.chatId, chatId), eq(fam.xref, current.fx))).run();
+            return { rec: await recordByXref(chatId, current.fx, 'family') };
+        }
+        if (rec.n.includes('+')) return { error: 'Исправьте имя и дату персоны.' };
+        if (pkey(rec) !== anchorKey && all.filter(row => pkey(row) === anchorKey).length > 1
+            && (await edgeRows(chatId)).some(edge => edge.parent === anchorKey || edge.child === anchorKey || edge.pairCand?.includes(current.n)))
+            return { error: 'У общего ключа есть неоднозначные связи. Сначала проверьте их.' };
+        return { rec: await setPersonByXref(chatId, current.xref, rec, true) };
+    }
     const xref = await xrefOfKey(chatId, anchorKey);
     if (!xref) return null;
     if (rec.n + " " + rec.d !== anchorKey
@@ -928,13 +948,21 @@ function datelessLine(snapshot, key) {
     return line ? NOT_FOR_GRAFT + '\n' + (line.length > 3000 ? line.slice(0, 2999) + '…' : line) : null;
 }
 
-export async function sendDatelessView(chatId, person, snapshot, replyTo) {
-    const text = datelessLine(snapshot, person.key);
+export async function sendDatelessView(chatId, person, snapshot, replyTo, cards, radius = 1) {
+    let text = datelessLine(snapshot, person.key);
     if (!text || !Number.isSafeInteger(person.id)) return false;
     const scope = createFlatAnnotationScope(snapshot, await linkPairs(chatId), []);
+    radius = normalizeFocusRadius(radius, scope.depthOf(person.key));
+    let markup = datelessMarkup(radius, scope.depthOf(person.key));
+    if (cards) {
+        const card = cards.cardRecord(chatId, { n: person.name, xref: person.key, d: null }, radius);
+        markup = cards.pollingMarkup(markup, card);
+        if (!markup.inline_keyboard.length) text = cards.replyHint(card, `Без даты: ${person.name}\n${text}`);
+    }
     const sent = await api.sendMessage({ chat_id: chatId, text,
-        reply_markup: datelessMarkup(1, scope.depthOf(person.key)),
-        reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } });
+        reply_markup: markup,
+        ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) });
+    if (cards) return true;
     const now = Date.now();
     const rows = await db.select().from(focusView).where(eq(focusView.chatId, chatId)).all();
     const stale = rows.filter(r => r.ts < now - VIEW_AGE).map(r => r.id);
@@ -944,16 +972,16 @@ export async function sendDatelessView(chatId, person, snapshot, replyTo) {
     return true;
 }
 
-export async function loadDatelessView(chatId, messageId) {
-    const row = await db.select().from(focusView)
+export async function loadDatelessView(chatId, messageId, card) {
+    const row = card ? { radius: card.radius } : await db.select().from(focusView)
         .where(and(eq(focusView.chatId, chatId), eq(focusView.messageId, messageId))).get();
-    if (!isDatelessView(row) || row.ts < Date.now() - VIEW_AGE) return null;
-    let key;
-    try { [key] = JSON.parse(row.pkey.slice('dateless:'.length)); }
+    if (!card && (!isDatelessView(row) || row.ts < Date.now() - VIEW_AGE)) return null;
+    let key = card?.xref;
+    try { if (!card) [key] = JSON.parse(row.pkey.slice('dateless:'.length)); }
     catch { return null; }
     const snapshot = await flatRows(chatId);
     const person = snapshot[0].find(p => p.key === key);
-    if (!person || !Number.isSafeInteger(person.id) || person.d != null || datelessViewKey(person) !== row.pkey) return null;
+    if (!person || !Number.isSafeInteger(person.id) || person.d != null || !card && datelessViewKey(person) !== row.pkey) return null;
     const scope = createFlatAnnotationScope(snapshot, await linkPairs(chatId), []);
     return { row, person, scope, snapshot, text: datelessLine(snapshot, person.key) };
 }
@@ -981,9 +1009,14 @@ export async function deleteDatelessPerson(chatId, p) {
 
 // удалить событие с каскадом: связи персоны; у пары «Имя+Имя» — свадьба/развод
 // с семей; висячие кандидаты-свадьбы у оставшихся связей; пустые семьи чистятся
-export async function deleteEventCascade(chatId, key) {
+export async function deleteEventCascade(chatId, key, target) {
+    if (target?.fx) {
+        await db.update(fam).set({ marrD: null, marrAbt: 0, marrPlac: null, divD: null, divAbt: 0, divPlac: null })
+            .where(and(eq(fam.chatId, chatId), eq(fam.xref, target.fx))).run();
+        return;
+    }
     const name = key.slice(0, -11), d = key.slice(-10);
-    const person = (await indiRows(chatId)).find(r => r.name === name && r.birtD === d);
+    const person = target?.xref ? await getIndi(chatId, target.xref) : (await indiRows(chatId)).find(r => r.name === name && r.birtD === d);
     if (person) {
         const x = person.xref;
         const fams = new Set((await edgeRows(chatId))
@@ -1090,9 +1123,12 @@ export async function chatAdmin(chat, userId) {
 
 // клавиатура /start: личка — полная, админ группы — ownerMarkup, участник — bellMarkup
 // (паритет VK: relKeyboard/ownerKeyboard/bellMarkup); колокольчик всегда 🔔
-export function startMarkup(chat, isAdmin, chatId, s) {
-    if (chat.type === 'private') return relMarkup(chatId, s);
-    return isAdmin ? ownerMarkup() : bellMarkup();
+export function startMarkup(chat, isAdmin, chatId, s, help = false) {
+    const markup = chat.type === 'private' ? relMarkup(chatId, s) : isAdmin ? ownerMarkup() : bellMarkup();
+    if (help) for (const row of markup.inline_keyboard) for (const btn of row) {
+        if (btn.callback_data === 'bell') btn.callback_data = 'bell:help';
+    }
+    return markup;
 }
 
 // фокус-родня: чистая логика (focusKeys…focusListKeys, focusDepth,
@@ -1231,7 +1267,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
     // — каждая строка fam БД даёт ровно одну FAM (у двух жён одного мужа
     // остаются две FAM, а не один FAM с двумя WIFE)
     const fams = [], stubInfo = new Map();
-    const stubFrom = i => ({ xref: i.xref, name: i.name, sex: i.sex || null, deat: i.deatD || null, dp: i.deatPlac || null,
+    const stubFrom = i => ({ xref: i.xref, name: i.name, sex: i.sex || null, plac: i.plac, deat: i.deatD || null, dp: i.deatPlac || null,
         dh: i.deatH, dm: i.deatM, dsrcH: i.dsrcH, dsrcM: i.dsrcM,
         dabt: i.deatAbt || 0, note: i.note || null });
     if (selected) for (const i of selected) if (i.birtD == null) stubInfo.set(i.xref, stubFrom(i));
@@ -1260,8 +1296,8 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
                 if (st) kstubs.push(st);
             }
         }
-        const marr = f.marrD ? { d: f.marrD, ...(f.marrAbt ? { abt: f.marrAbt } : {}), ...(f.marrPlac ? { plac: f.marrPlac } : {}) } : null;
-        const div = f.divD ? { d: f.divD, ...(f.divAbt ? { abt: f.divAbt } : {}), ...(f.divPlac ? { plac: f.divPlac } : {}) } : null;
+        const marr = familyEvent(f.marrD, f.marrAbt, f.marrPlac);
+        const div = familyEvent(f.divD, f.divAbt, f.divPlac, true);
         const fnote = f.note || null;
         if (hasKeys) {
             // фрагмент: семья остаётся при ХОТЬ ОДНОЙ датированной половине
@@ -1330,6 +1366,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
         out.push("0 @" + stubId.get(x) + "@ INDI");
         out.push("1 NAME " + cleanName(st.name));
         if (st.sex) out.push("1 SEX " + st.sex);
+        if (st.plac) out.push('1 BIRT', '2 PLAC ' + st.plac);
         if (st.dabt === DEAT_Y_ABT) {
             out.push('1 DEAT Y');
             if (st.dp) out.push('2 PLAC ' + st.dp);
@@ -1360,11 +1397,13 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
         }
         for (const s of f.kstubs) out.push("1 CHIL @" + stubId.get(s.xref) + "@");
         if (f.marr) {
-            out.push("1 MARR", "2 DATE " + gdateAbt(f.marr.d, f.marr.abt));
+            out.push('1 MARR');
+            if (f.marr.d) out.push('2 DATE ' + gdateAbt(f.marr.d, f.marr.abt));
             if (f.marr.plac) out.push("2 PLAC " + f.marr.plac);
         }
         if (f.div) {
-            out.push("1 DIV", "2 DATE " + gdateAbt(f.div.d, f.div.abt));
+            if (f.div.d) out.push('1 DIV', '2 DATE ' + gdateAbt(f.div.d, f.div.abt));
+            else out.push('1 DIV Y');
             if (f.div.plac) out.push("2 PLAC " + f.div.plac);
         }
         out.push(...gedNoteLines(f.fnote, false, out, start));
@@ -1418,8 +1457,8 @@ export async function flatRows(chatId) {
             if (known.has(x)) F[slot] = x;
         }
         F.children = children.get(f.xref) || [];
-        F.marr = f.marrD ? { d: f.marrD, ...(f.marrAbt ? { abt: f.marrAbt } : {}), ...(f.marrPlac ? { plac: f.marrPlac } : {}) } : null;
-        F.div = f.divD ? { d: f.divD, ...(f.divAbt ? { abt: f.divAbt } : {}), ...(f.divPlac ? { plac: f.divPlac } : {}) } : null;
+        F.marr = familyEvent(f.marrD, f.marrAbt, f.marrPlac);
+        F.div = familyEvent(f.divD, f.divAbt, f.divPlac, true);
         fams.push(F);
     }
     // поколения до построения росписи: семьи родителей раньше семей детей
@@ -1931,6 +1970,8 @@ export { focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKey
 // дописывания нет. Для фиктивных дат (yearly) — прежний сдвиг +1 год
 // (ВК-копия: lunarreturns.js, uniqueKeyOf)
 export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
+    let attempt = 0;
+    const base = name.replace(/ ~\S+$/, '') + ' ~' + gedText(xref);
     while (true) {
         const same = await db.select({ id: indi.id }).from(indi)
             .where(and(eq(indi.chatId, chatId), eq(indi.name, name), eq(indi.birtD, birtD))).get();
@@ -1940,7 +1981,7 @@ export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
             const dt = new Date(birtD + "T00:00:00Z");
             dt.setUTCFullYear(dt.getUTCFullYear() + 1);
             birtD = dt.toISOString().slice(0, 10);
-        } else name = name.replace(/ ~\S+$/, "") + " ~" + gedText(xref);
+        } else name = ++attempt === 1 ? base : `${base}.${attempt}`;
         // суффикс всегда свободен: xref персоны уникален в чате (в импорте —
         // файловый, дубль xref парсер схлопывает Map'ом; в правке — её же)
     }
@@ -2058,10 +2099,10 @@ export async function importGedcom(chatId, g) {
             chatId, xref: f.__xref, adhoc: false, husb: h ?? null, wife: w ?? null,
             marrD: hasMarr ? f.marr.date : null,
             marrAbt: hasMarr && f.marr.abt || 0,
-            marrPlac: hasMarr && f.marr.plac ? f.marr.plac : null,
+            marrPlac: f.marr?.plac ?? null,
             note: f.note ?? null,
             divD: f.div && f.div.date ? f.div.date : null,
-            divAbt: (f.div && f.div.abt) || 0,
+            divAbt: f.div?.date ? f.div.abt ?? 0 : f.div?.yes ? DIV_Y_ABT : 0,
             divPlac: f.div && f.div.plac ? f.div.plac : null,
         }).run(); // тот же FAM zweimal — не бывает в валидном гедкоме
         famCount++;

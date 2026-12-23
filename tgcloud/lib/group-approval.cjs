@@ -19,7 +19,7 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
             [group.id, group.title || info.title].filter(Boolean).join(' '), '', 'Принять приглашение?',
         ].join('\n');
         const messageId = await send(ownerId, group.id, text, groupButtons);
-        if (positiveId(messageId)) savePrompt(group.id, messageId);
+        if (positiveId(messageId)) savePrompt(group.id, messageId, text);
     }
 
     return {
@@ -44,7 +44,7 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
             if (event.id) await answer(event, toast);
             if (changed) {
                 if (choice.approved) await welcome(choice.groupId, event);
-                await clear(event, choice.approved ? 'Да' : 'Нет', choice.groupId);
+                await clear({ ...event, text: get(choice.groupId)?.promptText ?? event.text }, choice.approved ? 'Да' : 'Нет', choice.groupId);
                 if (!choice.approved) await leave?.(choice.groupId);
             }
             return true;

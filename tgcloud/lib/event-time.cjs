@@ -3,8 +3,12 @@ const resolveZone = (place, date) => require('./parse.cjs').zoneDiff(place, date
 const { newStyleDate, oldStyleDate } = require('./religion.cjs');
 const LIFESPAN_YEARS = 100;
 const DEAT_Y_ABT = 20; // qualifier 6, year precision
-const DEAT_Y_MARK = 'Смерть:';
-const isUndatedDeathMark = text => /^(?:Смерть|Умер):(?:\s+Y)?$/iu.test(text.trim());
+const DIV_Y_ABT = 20; // Stored in div_abt when div_d is NULL.
+
+function familyEvent(d, abt, plac, divorce = false) {
+    if (!d && !(divorce ? abt === DIV_Y_ABT : plac)) return null;
+    return { ...(d && { d }), ...(abt && { abt }), ...(plac && { plac }) };
+}
 
 function undatedDeathBound(birth, abt, importYear = new Date(Date.now() + 180 * 60000).getUTCFullYear()) {
     const year = birth && (abt ?? 0) < 15 ? Number(birth.slice(0, 4)) : null;
@@ -71,4 +75,4 @@ function mskGedcom(g, importYear = new Date(Date.now() + 180 * 60000).getUTCFull
     }) };
 }
 
-module.exports = { eventToMsk, localEvent, localRecord, mskGedcom, LIFESPAN_YEARS, DEAT_Y_ABT, DEAT_Y_MARK, isUndatedDeathMark, undatedDeathBound };
+module.exports = { eventToMsk, localEvent, localRecord, mskGedcom, LIFESPAN_YEARS, DEAT_Y_ABT, DIV_Y_ABT, familyEvent, undatedDeathBound };

@@ -103,7 +103,7 @@ for (const platform of ['vk', 'tg']) {
 console.log('TG button + /links, both empty trees, CJS/ESM artifacts OK');
 console.log('VK/TG file contents identical; short/long reply branches OK');
 const roundPack = '-Иван 1950? (Родина) 2020-02= (Покой)\n+\n+\n==Мария 1980-03-04?\n--Пётр 1982=\n+1970-01? (Венчание) 1990= (Развод) ^семья\n==Анна 1992-04?\n+2000= 2005? (Разъезд)\n==Ева 2001-01-02=';
-const divorcePack = '-Отец 1940\n+ 1980 (Казань) ^развод без свадьбы\n--Сын 1960\n++ 2001-02? (Пермь) ^семья сына\nЖена 1962\n===Дочь 1985\n+1973 1980 (Казань)';
+const divorcePack = '-Отец 1940\n+* 1980 (Казань) ^развод без свадьбы\n--Сын 1960\n++* 2001-02? (Пермь) ^семья сына\nЖена 1962\n===Дочь 1985\n+1973 1980 (Казань)';
 for (const [name, source, canonical, count] of [
     ['roundtrip', roundPack, roundPack, /персон 5, семей 4, детей 4/],
     ['divorce', divorcePack, divorcePack, /персон 4, семей 3, детей 2/],

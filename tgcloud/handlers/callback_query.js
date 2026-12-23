@@ -17,20 +17,45 @@ import {
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
     applyTree, cutAndGraft, treeReport, chatFlatText, flatRows,
-    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, editWorkText, missingWorkMessage,
+    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage,
 } from '../lib/bot.js';
+import { sendFocus, sendJubilee } from './message.js';
 
 export default async function (cq, ctx) {
     const chatId = cq.message?.chat?.id;
     const localDelete = ctx?.local?.deletions;
     const deleteTap = localDelete && /^del:(yes|no)(?::([a-f0-9]{24}))?$/.exec(cq.data || '');
-    const data = deleteTap ? `del:${deleteTap[1]}` : cq.data || "";
+    const cards = ctx?.local?.cards;
+    const card = cards?.decodeCard(cq.data);
+    const closeOnly = cards && (cards.isCardClose(card, chatId) || cq.data === 'dateless:close');
+    const data = closeOnly ? 'close' : card ? cards.pollingAction(card) : deleteTap ? `del:${deleteTap[1]}` : cq.data || "";
     const exportTiming = () => ctx?.local?.exportTiming?.({ chat: chatId, message_id: cq.message?.message_id,
         callback: cq.id, scope: data === 'tree' ? 'chat' : 'focus' });
     const timed = (timing, stage, run) => timing ? timing.measure(stage, run) : run();
     const answer = (text, alert) =>
         api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert }).catch(() => {});
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
+    let selected;
+    if (cards && !closeOnly && (card || /^(?:~|det:|mon:|del1:|foc(?:[1-5]|bell|tree|flat)$|dateless:)/.test(cq.data || ''))) {
+        if (!card || card.chat !== chatId) { await answer(cards.STALE); return; }
+        selected = await recordByXref(chatId, card.xref, card.kind);
+        if (!selected || cards.fingerprint(selected) !== card.hash) {
+            await answer(cards.STALE);
+            if (selected && card.kind === 'dateless') {
+                const snapshot = await flatRows(chatId);
+                const person = snapshot[0].find(row => row.key === card.xref);
+                if (person) await sendDatelessView(chatId, person, snapshot, cq.message.message_id, cards, card.radius);
+            } else if (selected && card.kind === 'family') await sendJubilee(chatId, selected, '', cq.message.message_id, cards);
+            else if (selected) {
+                const key = selected.n + ' ' + selected.d;
+                const radius = normalizeFocusRadius(card.radius, focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
+                await sendFocus(cq.message.chat, chatId, key, radius, selected.dd, cq.message.message_id,
+                    '', false, card.xref, selected.dabt, cards, selected);
+            }
+            return;
+        }
+    }
+    const cardMarkup = (markup, radius = card?.radius) => card ? cards.pollingMarkup(markup, { ...card, radius }) : markup;
     const editMarkup = markup =>
         api.editMessageReplyMarkup({ chat_id: chatId, message_id: cq.message.message_id, reply_markup: markup }).catch(() => {});
     const removePanel = async () => {
@@ -90,28 +115,28 @@ export default async function (cq, ctx) {
     };
 
     if (data.startsWith("rel:")) {
-        const key = data.slice(4);
+        const key = cards ? data.slice(4).replace(/:shown$/, '') : data.slice(4);
         if (!Object.hasOwn(REL_DEFS, key)) { await answer(); return; }
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
         // календарь уже показан в этом сообщении (заголовок совпадает) — toggle,
         // иначе первый тап: показать календарь (как в VK-боте)
         const cur = cq.message?.text;
-        const shown = cur !== undefined && cur.split("\n", 1)[0] === head;
+        const shown = cards ? data === `rel:${key}:shown` : cur !== undefined && cur.split("\n", 1)[0] === head;
         if (shown) {
             const enabled = await patchSetting(chatId, key);
             await answer((enabled ? "🔔 " : "🔕 ") + key);
         } else {
             await answer("календарь на год");
         }
-        await editText(head + "\n" + religiousYear(key), relMarkup(chatId, await getSettings(chatId)));
+        await editText(head + "\n" + religiousYear(key), relMarkup(chatId, await getSettings(chatId), cards ? key : undefined));
         return;
     }
 
     // сообщение со справкой (/start) редактировать нельзя — только тост;
     // в остальных (со списком событий) при пустом списке стираем показанное
-    const isHelp = isHelpText(cq.message?.text);
+    const isHelp = data === 'bell:help' || isHelpText(cq.message?.text);
 
-    if (data === "bell") {
+    if (data === "bell" || cards && data === 'bell:help') {
         // список событий (.txt): всегда рендер по ММ-ДД, без подписного
         // переключения тапом; список начинается с сегодня — что не влезает
         // в сообщение, просто отрезаем
@@ -226,7 +251,7 @@ export default async function (cq, ctx) {
         const n = deleteTap ? await ctx.local.replaceTree(remove) : await remove();
         await editText("Удалено событий: " + n + "\n" + helpText(await getSettings(chatId), Boolean(ctx?.local)),
             await startMarkup(cq.message.chat, await chatAdmin(cq.message.chat, cq.from?.id),
-                chatId, await getSettings(chatId)));
+                 chatId, await getSettings(chatId), Boolean(cards)));
         await answer("🗑 События чата удалены");
         return;
     }
@@ -235,7 +260,7 @@ export default async function (cq, ctx) {
         if (deleteTap) localDelete.consume(chatId, deleteTap[2]);
         // вернуть справку и клавиатуру по чату/роли: религии — только в личке
         const isAdmin = await chatAdmin(cq.message.chat, cq.from?.id);
-        await editText(helpText(await getSettings(chatId), Boolean(ctx?.local)), startMarkup(cq.message.chat, isAdmin, chatId, await getSettings(chatId)));
+        await editText(helpText(await getSettings(chatId), Boolean(ctx?.local)), startMarkup(cq.message.chat, isAdmin, chatId, await getSettings(chatId), Boolean(cards)));
         await answer("Отменено");
         return;
     }
@@ -258,7 +283,7 @@ export default async function (cq, ctx) {
         const select = /^[1-5]$/.test(action);
         if (!select && !['close', 'delete', 'bell', 'tree', 'flat'].includes(action)) { await answer(); return; }
         const messageId = cq.message?.message_id;
-        const view = chatId != null && messageId && cq.message.date !== 0 ? await loadDatelessView(chatId, messageId) : null;
+        const view = chatId != null && messageId && (card || cq.message.date !== 0) ? await loadDatelessView(chatId, messageId, card) : null;
         const stale = 'сообщение устарело — найдите персону заново';
         if (!view?.text) { await answer(stale); return; }
         const { row, person, scope, snapshot, text } = view;
@@ -266,25 +291,32 @@ export default async function (cq, ctx) {
             eq(focusView.pkey, row.pkey));
         if (action === 'close') {
             if (await removePanel()) {
-                await db.delete(focusView).where(rowWhere).run();
+                if (!card) await db.delete(focusView).where(rowWhere).run();
                 await answer('закрыто');
             }
             return;
         }
         if (action === 'delete') {
             if (!(await chatAdmin(cq.message.chat, cq.from?.id))) { await answer('только владелец'); return; }
-            if (!(await db.select().from(focusView).where(rowWhere).get())) { await answer(stale); return; }
-            if (await deleteDatelessPerson(chatId, person)) {
+            if (!card && !(await db.select().from(focusView).where(rowWhere).get())) { await answer(stale); return; }
+            const remove = async () => {
+                if (card) {
+                    const current = await recordByXref(chatId, card.xref, card.kind);
+                    if (!current || cards.fingerprint(current) !== card.hash) return false;
+                }
+                return deleteDatelessPerson(chatId, person);
+            };
+            if (await (card ? ctx.local.replaceTree(remove) : remove())) {
                 await editText('🗑 Персона удалена: ' + person.name, { inline_keyboard: [] });
                 await answer();
-            } else await answer(stale);
+            } else await answer(card ? cards.STALE : stale);
             return;
         }
         const depth = scope.depthOf(person.key);
         const radius = normalizeFocusRadius(select ? Number(action) : row.radius, depth);
         const head = focusHead(person.name, radius);
         const label = text + '\n\n' + head;
-        const kb = datelessMarkup(radius, depth);
+        const kb = cardMarkup(datelessMarkup(radius, depth), radius);
         // The context belongs only to this message; never copy its keyboard to a fallback reply.
         const edit = (body, markup = kb) => api.editMessageText({ chat_id: chatId, message_id: messageId,
             text: body, reply_markup: markup }).catch(e => {
@@ -293,7 +325,7 @@ export default async function (cq, ctx) {
         try {
             if (select) {
                 if (Number(action) !== radius) { await answer('радиус недоступен'); return; }
-                await db.update(focusView).set({ radius }).where(rowWhere).run();
+                if (!card) await db.update(focusView).set({ radius }).where(rowWhere).run();
                 await answer(focusLabel(radius));
                 await edit(focusListMessage(text, head));
             } else if (action === 'bell') {
@@ -327,10 +359,27 @@ export default async function (cq, ctx) {
         // 👎 — удалить событие правкой сообщения (как реакция 👎 в VK-боте);
         // xref — персоны (INDI) либо fam-пары (свадьба/развод)
         const xref = data.slice(5);
-        const rec = await recordByXref(chatId, xref);
+        const rec = selected ?? await recordByXref(chatId, xref);
         if (!rec) { await answer("Событие не найдено"); return; }
         // связи персоны, свадьба пары «Имя+Имя», висячие кандидаты, семьи
-        await deleteEventCascade(chatId, rec.n + " " + rec.d);
+        if (card && !rec.fx && ctx.local.eventConflicts) {
+            const conflicts = ctx.local.eventConflicts;
+            const duplicates = conflicts.matches([...await personRows(chatId), ...await weddingRows(chatId, true)], rec.n + ' ' + rec.d);
+            if (duplicates.length > 1) {
+                await answer('Сначала разделите совпадающие записи');
+                for (const part of conflicts.reportParts(conflicts.report(duplicates))) await api.sendMessage({ chat_id: chatId, text: part });
+                return;
+            }
+        }
+        if (card) {
+            const deleted = await ctx.local.replaceTree(async () => {
+                const current = await recordByXref(chatId, xref, card.kind);
+                if (!current || cards.fingerprint(current) !== card.hash) return false;
+                await deleteEventCascade(chatId, current.n + ' ' + current.d, current);
+                return true;
+            });
+            if (!deleted) { await answer(cards.STALE); return; }
+        } else await deleteEventCascade(chatId, rec.n + " " + rec.d);
         await editText("🗑 Событие удалено: " + rec.n + " " + rec.d, { inline_keyboard: [] });
         await answer();
         console.log("deleted:", rec.n, rec.d, "xref", xref, "chat", chatId);
@@ -342,21 +391,23 @@ export default async function (cq, ctx) {
         // состояние: 👀 на сжатом, 🌙 на подробном); xref — персоны (INDI)
         // либо fam-пары (свадьба/развод)
         const xref = data.slice(4);
-        const rec = await recordByXref(chatId, xref);
+        const rec = selected ?? await recordByXref(chatId, xref);
         if (!rec) { await answer("Событие не найдено"); return; }
         const expand = data.startsWith("det:");
         const depth = focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), rec.n + " " + rec.d);
         // строка focusView по id сообщения — чтобы foc*/focbell/foctree
         // работали и на развёрнутом отчёте, и на сжатом юбилее (радиус 1)
+        if (!card) {
         await db.delete(focusView).where(and(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id))).run();
         await db.insert(focusView).values({
             chatId, messageId: cq.message.message_id, pkey: rec.n + " " + rec.d, radius: 1, ts: Date.now(),
         }).run();
+        }
         if (expand) { // детализировать + кнопки остаются (ряд 2 с 🌙)
-            await editText(jubileeText(rec, "", true),
-                jubileeMarkup(xref, depth, true, rec.n.includes("+")), 'HTML');
+             await editText(jubileeText(rec, "", true),
+                cardMarkup(jubileeMarkup(xref, depth, true, rec.n.includes("+"))), 'HTML');
         } else { // 🌙 сворачивает обратно (как снятие реакции в VK)
-            await editText(jubileeText(rec, "", false), jubileeMarkup(xref, depth, false, rec.n.includes("+")), 'HTML');
+            await editText(jubileeText(rec, "", false), cardMarkup(jubileeMarkup(xref, depth, false, rec.n.includes("+"))), 'HTML');
         }
         await answer(expand ? "подробно" : "сжато");
         return;
@@ -383,9 +434,9 @@ export default async function (cq, ctx) {
 
     // фокус-сообщение: радиус родни 1–5, 🔔/🧬 в радиусе; «-+=» — ветвь героя
     if (/^foc[1-5]$/.test(data) || data === "focbell" || data === "foctree" || data === "focflat") {
-        const row = await fvOf();
+        const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : await fvOf();
         if (!row || isDatelessView(row)) { await answer("сообщение устарело — ответьте «/» на триггер заново"); return; }
-        const rec = await recordOf(chatId, row.pkey);
+        const rec = selected ?? await recordOf(chatId, row.pkey);
         if (!rec) { await answer("персона не найдена"); return; }
         const selectRadius = /^foc[1-5]$/.test(data);
         const wantR = selectRadius ? Number(data.slice(3)) : row.radius;
@@ -394,13 +445,13 @@ export default async function (cq, ctx) {
         const fxref = rec.xref ?? rec.fx ?? null;
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
         const byFull = false;
-        if (selectRadius)
+        if (selectRadius && !card)
             await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
         if (data !== "foctree") await answer(data === "focbell" ? "список " + focusLabel(radius)
             : (data === "focflat" ? "пачка ветви " : "") + focusLabel(radius));
         const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
         if (selectRadius) {
-            await editText(head, focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref));
+            await editText(head, cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref), radius));
             return;
         }
         const loading = "🔔⏳";
@@ -415,7 +466,7 @@ export default async function (cq, ctx) {
                 const keys = focusListKeys(pairs, spPairs, row.pkey, radius, sex, true);
                 const body = focusListText(await items(), keys, row.pkey, pairs, spPairs, sex, byFull, mmddToday(), radius, s.fynny)
                     || "(в радиусе нет событий)";
-                kb = focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref);
+                kb = cardMarkup(focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), radius);
                 text = focusListMessage(head, body);
             } catch (e) {
                 console.error("focus list:", e);
@@ -437,7 +488,7 @@ export default async function (cq, ctx) {
                 await answer("древо " + focusLabel(radius));
                 const s = await getSettings(chatId);
                 status = await sendGedPdf(chatId, keys, head, row.pkey, pack, s, cq.message.message_id,
-                    kb ?? focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local);
+                    (card ? null : kb) ?? cardMarkup(focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), radius), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local);
             } catch (e) {
                 console.error("DNA export:", e);
                 await editWorkText(chatId, cq.message.message_id, head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
@@ -449,7 +500,7 @@ export default async function (cq, ctx) {
         if (data === "focflat") {
             const kb = cq.message.reply_markup;
             try {
-            const fKb0 = focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref);
+            const fKb0 = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref), radius);
             await sendFlatPack(chatId, row.pkey, head, null,
                 { edit: { message_id: cq.message.message_id, markup: fKb0 } });
             } catch (e) {

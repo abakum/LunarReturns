@@ -5,6 +5,8 @@ import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
+import cards from '../tgcloud/lib/card-buttons.cjs';
+import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 
 const exportPool = createExportPool();
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
@@ -20,7 +22,10 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
     const exports = new Map();
     const standalone = new Map();
     const panelKey = query => `${query.message?.chat?.id}:${query.message?.message_id}`;
-    const exportToClose = query => ['close', 'dateless:close'].includes(query?.data) && exports.get(panelKey(query));
+    const exportToClose = query => {
+        const card = cards.decodeCard(query?.data);
+        return (cards.isCardClose(card, query?.message?.chat?.id) || ['close', 'dateless:close'].includes(query?.data)) && exports.get(panelKey(query));
+    };
     if (state) state.cancelWork = async query => {
         const work = query?.data?.startsWith?.('work:cancel:') && standalone.get(panelKey(query));
         const exporting = exportToClose(query) || work;
@@ -44,7 +49,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             text: valid ? 'Замена отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
         return true;
     };
-    const local = { ...state, importTiming: context => createImportTiming({ platform, ...context }),
+    const local = { ...state, cards, eventConflicts, importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
     async function openExport(chat, settings, input, signal, onProgress) {
         signal.throwIfAborted();
@@ -119,7 +124,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         const cq = update.callback_query;
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
-        const dna = state && ['tree', 'foctree', 'dateless:tree'].includes(cq?.data) && cq.message?.message_id > 0
+        const card = cards.decodeCard(cq?.data);
+        const dna = state && ['tree', 'foctree', 'dateless:tree'].includes(card ? cards.pollingAction(card) : cq?.data) && cq.message?.message_id > 0
             ? { controller: new AbortController() } : null;
         let dnaProgress;
         const exportSignal = dna && (state.pollSignal ? AbortSignal.any([dna.controller.signal, state.pollSignal]) : dna.controller.signal);

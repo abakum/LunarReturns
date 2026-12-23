@@ -30,22 +30,24 @@ const people = [
     ...[0, 1, 2, 3, 6, 9, 12, 15].map((abt, i) => ({ n: 'Approx' + i, d: '2000-02-03', abt })),
     { n: 'Same', d: '1900-01-01' },
     { n: 'Same', d: '1900-01-13' },
-];
+].map((r, i) => ({ ...r, xref: 'I' + i }));
 const weddings = [{ n: 'A+B', d: '1900-01-01', mabt: 3 },
     { n: 'Pair', d: '1900-01-01' }, { n: 'Pair', d: '1900-01-13' },
-    { n: 'Same', d: '1900-01-13' }];
+    { n: 'Same', d: '1900-01-13' }].map((r, i) => ({ ...r, fx: 'F' + i }));
 const recordOf = vm.runInNewContext('(' + exactBody + ')', {
     pkey: r => r.n + ' ' + r.d,
+    eventRows: () => [...people, ...weddings],
     personRows: () => people, weddingRows: () => weddings,
 });
 const find = vm.runInNewContext('(' + body + ')', {
     approxOut, newStyleDate, findShownRecord,
     recordOf,
+    eventConflicts: require('../tgcloud/lib/event-conflicts.cjs'), eventRows: () => [...people, ...weddings],
     personRows: () => people, weddingRows: () => weddings,
 });
 assert.equal(find(1, 'Old 1900-01-01'), people[0]);
 assert.equal(find(1, 'Old 1900_01_13'), people[0]);
-assert.equal(find(1, 'Same 1900-01-13'), people.at(-1));
+assert.equal(find(1, 'Same 1900-01-13'), null);
 assert.equal(find(1, 'Same 1900_01_13'), people.at(-2));
 for (const [i, date] of ['2000-02-03', '2000-02', '2000', '2000-02-03?', '2000-02-03=', '2000-02-03<', '2000-02-03>', '2000-02-03~'].entries()) {
     assert.equal(find(1, 'Approx' + i + ' ' + date), people[i + 1]);
@@ -53,7 +55,7 @@ for (const [i, date] of ['2000-02-03', '2000-02', '2000', '2000-02-03?', '2000-0
 assert.equal(find(1, 'Pair 1900-01-13'), weddings[2]);
 assert.equal(find(1, 'Pair 1900_01_13'), weddings[1]);
 assert.equal(find(1, 'Pair 1900.01.13'), weddings[1]);
-assert.equal(recordOf(1, 'Same 1900-01-13'), people.at(-1));
+assert.equal(recordOf(1, 'Same 1900-01-13'), null);
 assert.equal(recordOf(1, 'Pair 1900_01_13'), null);
 assert.equal(recordOf(1, 'Missing 2000-02-03'), null);
 assert.equal(find(1, 'A+B 1900_01_13?'), weddings[0]);

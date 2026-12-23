@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { createPollingGroupApproval } from '../tgcloud/lib/group-approval.cjs';
 import { logPollingCallback } from '../tgcloud/lib/callback-log.cjs';
 import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
+import { reportStartup } from '../tgcloud/lib/event-conflicts.cjs';
 import { pollingInbox, drainInbox, drainWithBackupControl } from '../tgcloud/lib/local-inbox.cjs';
 
 const root = new URL('../', import.meta.url);
@@ -87,6 +88,8 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
         });
         const ownerAtStartup = state ? `; ownerId: ${state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}` : '';
         log.log(`Telegram local: polling started (bot ${bot.id})${ownerAtStartup}`);
+        if (state) await reportStartup(state.connection, chat => chat > 0 || state.get(chat)?.status === 'approved',
+            (chat_id, text) => call('sendMessage', { chat_id, text }, undefined, true), log);
         async function dispatchUpdate(update) {
                 logPollingCallback(log, 'tg', update.callback_query);
                 const dispatch = !groupApproval || await groupApproval(update);

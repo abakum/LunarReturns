@@ -14,6 +14,7 @@ const error = (status, parameters) => Response.json({ ok: false, error_code: sta
 const message = (update_id, text, is_bot = false) => ({ update_id, message: { text, message_id: 33,
     from: { id: 11, is_bot }, chat: { id: 55, type: 'private' }, date: 1797552000 } });
 const allowedUpdates = ['message', 'my_chat_member', 'callback_query'];
+import cards from '../tgcloud/lib/card-buttons.cjs';
 
 async function setup(t) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-wb-'));
@@ -55,6 +56,97 @@ async function setup(t) {
         } });
     } };
 }
+
+test('WB rejects every stale card action and supports exact reply deletion without buttons', async t => {
+    const s = await setup(t);
+    const sent = [];
+    const run = batch => s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (!batch.length && sent.some(([m, p]) => m === 'sendMessage' && p.text === '⏳')
+                && !sent.some(([m]) => m === 'editMessageMedia')) {
+                await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+                signal.throwIfAborted();
+            }
+            if (!batch.length) stop.abort();
+            return ok(batch.splice(0));
+        }
+        sent.push([method, params]);
+        if (method === 'editMessageMedia') return ok({ message_id: Number(params.get('message_id')) });
+        return ok({ message_id: 100 + sent.length });
+    });
+    await run([message(1, 'Анна 2000-01-07')]);
+    const original = sent.find(([m, p]) => m === 'sendMessage' && p.text.startsWith('Анна'))[1];
+    const oldButtons = original.reply_markup.inline_keyboard.flat();
+    assert.ok(oldButtons.length >= 6);
+    assert.ok(oldButtons.every(btn => cards.decodeCard(btn.callback_data)?.radius === 1));
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    db.prepare('UPDATE indi SET name=? WHERE chat=55').run('Мария');
+    const start = sent.length;
+    await run(oldButtons.map((btn, i) => ({ update_id: i + 2, callback_query: { id: String(i), data: btn.callback_data,
+        from: { id: 11 }, message: { message_id: 101, chat: { id: 55, type: 'private' } } } })));
+    const effects = sent.slice(start);
+    assert.equal(effects.filter(([m, p]) => m === 'answerCallbackQuery' && p.text === cards.STALE).length, oldButtons.length - 1);
+    assert.equal(effects.filter(([m, p]) => m === 'editMessageText' && p.text.startsWith('1 Мария')).length, oldButtons.length - 1);
+    assert.deepEqual(effects.filter(([m]) => m === 'deleteMessage').map(([, p]) => p.message_id), [101]);
+    assert.ok(!effects.some(([m, p]) => m === 'editMessageMedia' || m === 'editMessageText' && p.message_id === 101));
+    assert.equal(db.prepare('SELECT name FROM indi WHERE chat=55').get().name, 'Мария');
+    const xref = 'длинный-идентификатор-персоны';
+    db.prepare('UPDATE indi SET xref=? WHERE chat=55').run(xref);
+    let id = oldButtons.length + 2;
+    await run([message(id++, '/Мария 2000-01-07')]);
+    const fallback = sent.at(-1)[1];
+    assert.deepEqual(fallback.reply_markup, { inline_keyboard: [] });
+    assert.doesNotMatch(fallback.text, /LR:|длинный-идентификатор/);
+    assert.match(fallback.text, /\/rm.*\/htmlN/);
+    const exportCmd = message(id++, '/html1');
+    exportCmd.message.reply_to_message = { from: { id: 22, is_bot: true }, chat: { id: 55 }, text: fallback.text };
+    const exportStart = sent.length;
+    await run([exportCmd]);
+    const exported = sent.slice(exportStart).find(([m]) => m === 'editMessageMedia')?.[1];
+    assert.ok(exported instanceof FormData);
+    assert.match(exported.get('file').name, /\.html$/);
+    const remove = message(id++, '/rm');
+    remove.message.reply_to_message = { from: { id: 22, is_bot: true }, chat: { id: 55 }, text: fallback.text };
+    db.prepare('INSERT INTO indi(chat,xref,name,birt_d) VALUES (55,?,?,?)').run('I999', 'Мария', '2000-01-07');
+    await run([remove]);
+    assert.match(sent.at(-1)[1].text, /Найдено несколько записей.*\n.*\n\/Мария ~p:I999 2000-01-07/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 2);
+    db.prepare("DELETE FROM indi WHERE chat=55 AND xref='I999'").run();
+    await run([{ ...remove, update_id: id++ }]);
+    assert.match(sent.at(-1)[1].text, /Событие удалено: Мария/);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM focus_view').get().n, 0);
+});
+
+test('WB reports legacy duplicates at each startup and edits only the explicitly selected xref', async t => {
+    const s = await setup(t);
+    const sent = [];
+    const run = batch => s.run((method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (!batch.length) stop.abort();
+            return ok(batch.splice(0));
+        }
+        sent.push([method, params]);
+        return ok({ message_id: 100 + sent.length });
+    });
+    await run([message(1, 'Анна 2000-01-07')]);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    db.exec('UPDATE lr_poll_state SET ownerId=55');
+    db.exec("INSERT INTO indi(chat,xref,name,birt_d) VALUES (55,'I2','Анна','2000-01-07'),(-88,'I1','Анна','2000-01-07'),(-88,'I2','Анна','2000-01-07')");
+    await run([]);
+    await run([message(2, '/Анна 2000-01-07'), message(3, '/Анна ~p:I2 2000-01-07')]);
+    const lists = sent.filter(([m, p]) => m === 'sendMessage' && p.text.startsWith('Найдено несколько'));
+    assert.equal(lists.length, 3);
+    assert.ok(lists.every(([, p]) => p.chat_id === 55 && p.text.includes('/Анна ~p:P1 2000-01-07') && p.text.includes('/Анна ~p:I2 2000-01-07')));
+    const card = sent.find(([m, p]) => m === 'editMessageText' && p.text === '1 Анна ~p:I2 2000-01-07')?.[1];
+    assert.ok(card);
+    const edit = message(4, 'Мария 2000-01-07');
+    edit.message.reply_to_message = { from: { id: 22, is_bot: true }, chat: { id: 55 }, text: card.text };
+    await run([edit]);
+    assert.deepEqual(db.prepare('SELECT xref,name FROM indi WHERE chat=55 ORDER BY xref').all().map(Object.values), [['I2', 'Мария'], ['P1', 'Анна']]);
+});
 
 test('human slash and start use shared help; resumes the saved bot cursor', async t => {
     const s = await setup(t);
@@ -610,9 +702,7 @@ test('groups stay silent until the owner decides in private and decisions surviv
         return update;
     };
     const tap = (update_id, data, message_id, user = 11) => ({ update_id, callback_query: {
-        id: String(update_id), data, from: { id: user, is_bot: false }, message: { message_id,
-            text: requests.filter(([method, p]) => method === 'sendMessage' && p.text.endsWith('Принять приглашение?'))[message_id === 83 ? 1 : 0]?.[1].text,
-            chat: { id: 11, type: 'private' } },
+        id: String(update_id), data, from: { id: user, is_bot: false }, message: { message_id, chat: { id: 11, type: 'private' } },
     } });
     await run([join(1, -77), post(2, -77, 'blocked post'), post(3, -77, '/')]);
     assert.deepEqual(requests, []);

@@ -594,15 +594,15 @@ test('today without anniversaries does not look up circles; owner ls checks save
     assert.match(s.sent.at(-1)[1], /001 · #Видеозапись7 · 3$/);
 });
 
-test('headphones use the original attachment from the verified bot keyboard in either chat', async t => {
+test('headphones use the saved original selection without reading the bot post in either chat', async t => {
     const group = 2000000001;
-    let keyboard, destination = owner, author = -99, sourceAvailable = true, sourceLookups = 0;
+    let sourceAvailable = true, sourceLookups = 0;
     const s = setup(t, { lookup: ({ peer_id: peer, conversation_message_ids: ids }) => {
-        if (Number(ids) === 90) return { items: [{ peer_id: destination, from_id: author, conversation_message_id: 90, keyboard }] };
+        assert.ok(![50, 52, 53].includes(Number(ids)), 'do not read the button message');
         if (Number(ids) === 5) {
             sourceLookups++;
             return { items: sourceAvailable ? [{ peer_id: owner, conversation_message_id: 5,
-                text: 'private caption', attachments: [{ type: 'doc', doc: { owner_id: owner, id: 101, access_key: 'archive', ext: 'tgz' } }] }] : [] };
+                text: 'private caption', attachments: [{ type: 'doc', doc: { owner_id: owner, id: 101, access_key: 'archive', ext: 'tgz', title: 'Private caption.tgz' } }] }] : [] };
         }
         return present({ peer_id: peer, conversation_message_ids: ids });
     } });
@@ -611,29 +611,25 @@ test('headphones use the original attachment from the verified bot keyboard in e
     s.seed('audio_message:42:8', owner, 8, null, key, 0, 5);
     s.seed('audio_message:42:9', owner, 9, null, key);
     const sends = () => s.calls.filter(([method]) => method === 'messages.send').map(([, params]) => params);
-    const tap = { action: { payload: JSON.stringify({ c: 'voice:original', source_peer: 43, stereo_cmid: 666 }) } };
+    const tap = { action: { payload: JSON.stringify({ c: 'voice:original', bound: true }) } };
     await s.offer([], owner, owner, { text: '/ls #Звукозапись7' });
-    keyboard = sends().at(-1).keyboard;
+    const keyboard = sends().at(-1).keyboard;
     assert.equal(JSON.parse(keyboard).buttons[0][0].action.label, '🎧');
-    await s.tapAudioDelete(tap, 90);
+    await s.tapAudioDelete(tap, 50);
     assert.deepEqual([sends().at(-1).peer_id, sends().at(-1).attachment, sends().at(-1).message], [owner, 'doc42_101_archive', undefined]);
-    destination = group;
     sourceLookups = 0;
     const before = sends().length;
     await s.sendGift(group, key);
     const gifts = sends().slice(before);
     assert.equal(sourceLookups, 1);
     assert.deepEqual(gifts.map(gift => Boolean(gift.keyboard)), [true, true, false]);
-    keyboard = gifts[1].keyboard;
-    await s.tapAudioDelete(tap, 90, 43, group);
+    await s.tapAudioDelete(tap, 53, 43, group);
     assert.deepEqual([sends().at(-1).peer_id, sends().at(-1).attachment], [group, 'doc42_101_archive']);
     const delivered = sends().length;
-    await s.tapAudioDelete(tap, 90, owner, owner);
-    author = 43;
+    await s.tapAudioDelete(tap, 53, owner, owner);
     await s.tapAudioDelete(tap, 90, 43, group);
-    author = -99;
     sourceAvailable = false;
-    await s.tapAudioDelete(tap, 90, 43, group);
+    await s.tapAudioDelete(tap, 53, 43, group);
     assert.equal(sends().length, delivered);
     assert.deepEqual(s.metadata().map(row => row.sent_count), [1, 1, 1]);
 });
@@ -786,10 +782,12 @@ test('ls closes and refreshes new lists but does not act on legacy buttons', asy
     assert.equal(s.rows().length, 3);
 });
 
-test('ls closes exact parts in a fresh bot without shared SQLite state', async t => {
-    const listMessages = new Map();
+test('ls closes persisted exact parts after restart without reading the list post', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-vk-list-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const db = join(dir, 'list.db');
     let cmid = 59;
-    const s = setup(t, { listMessages, lookup: present, cmid: () => cmid += 2, splitText: text => text.split('\n') });
+    const s = setup(t, { db, lookup: present, cmid: () => cmid += 2, splitText: text => text.split('\n') });
     s.seed('audio_message:42:7', owner, 7);
     s.seed('audio_message:42:11', owner, 11);
     await s.offer([], owner, owner, { text: '/ls' });
@@ -797,7 +795,7 @@ test('ls closes exact parts in a fresh bot without shared SQLite state', async t
     assert.deepEqual(s.sent.map(args => args.slice(2, 4)), [[1, 2], [1, 2], [undefined, 61]]);
     s.close();
 
-    const restarted = setup(t, { listMessages });
+    const restarted = setup(t, { db, lookup: () => assert.fail('button must not read the list') });
     await restarted.tapAudioDelete(close, cmid, 43, 43);
     await restarted.tapAudioDelete(close, cmid - 1);
     assert.ok(restarted.calls.every(([method]) => method !== 'messages.delete'));

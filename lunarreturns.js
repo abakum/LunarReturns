@@ -51,7 +51,7 @@ const {
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     parseTrigger, decodeGedcom, parseGedcom, gedText, gedStats, gedFictiveDates, parseTreeLine, NOT_FOR_GRAFT, withGraftMark, parseTree, packToCsv, chatFlatArtifacts, trimImport } = reqLib("parse");
-const { mskGedcom, DEAT_Y_ABT } = reqLib("event-time");
+const { mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } = reqLib("event-time");
 
 
 // ============================== РЕЛИГИОЗНЫЕ ДНИ (общий модуль) ==============================
@@ -107,6 +107,33 @@ const DB_FILE = process.env.LR_DB || (TEST_MODE ? ":memory:" : path.join(__dirna
 const { sq, qa, q1, qr, close: closeStore } = createStore(DB_FILE);
 
 const pkey = r => r.n + " " + r.d;
+const cards = reqLib('card-buttons');
+const eventConflicts = reqLib('event-conflicts');
+const eventRows = peer => [...personRows(peer), ...weddingRows(peer, false, null, true)];
+
+function cardRecordByXref(peer, kind, xref) {
+    if (kind === 'family') return weddingRows(peer, false, xref)[0];
+    const row = indiOf(peer, xref);
+    if (!row) return;
+    if (kind === 'dateless') return row.birt_d == null ? { n: row.name, d: null, xref } : undefined;
+    if (row.birt_d != null) return { ...personFromRow(row), xref };
+}
+
+function cardKeyboard(peer, rec, radius, keyboard) {
+    const raw = JSON.parse(keyboard);
+    const card = cards.cardRecord(peer, rec, radius);
+    raw.buttons = cards.mapCardButtons(raw.buttons, card, button => {
+        const p = JSON.parse(button.action.payload);
+        return p.c === 'dateless' ? { action: 'dateless:' + p.a, target: p.r ?? 0 }
+            : { action: p.c, target: p.c === 'foc' ? p.r : 0 };
+    }, (button, data) => ({ ...button, action: { ...button.action, payload: JSON.stringify({ card: data }) } }));
+    return JSON.stringify(raw);
+}
+
+function cardText(peer, rec, radius, text, keyboard) {
+    if (JSON.parse(keyboard).buttons.length) return text;
+    return cards.replyHint(cards.cardRecord(peer, rec, radius), rec.d == null ? `Без даты: ${rec.n}\n${text}` : text);
+}
 const keyN = k => k.slice(0, -11); // имя из ключа
 const keyY = k => Number(k.slice(-10, -6)); // год рождения из ключа
 
@@ -124,8 +151,8 @@ function nextFamXref(peerId, pref) {
 }
 
 function recordOf(peerId, key) {
-    return personRows(peerId).find(r => pkey(r) === key)
-        || weddingRows(peerId).find(r => pkey(r) === key) || null;
+    const hits = eventRows(peerId).filter(r => pkey(r) === key);
+    return hits.length === 1 ? hits[0] : null;
 }
 
 // ключ из показанного текста (новый стиль + суффикс: юбилей/🔔 печатает
@@ -133,9 +160,8 @@ function recordOf(peerId, key) {
 // поиск по отображённой форме (имя ≃ и approxOut(newStyleDate) совпал)
 // `_` сохраняется до fallback, чтобы не совпасть с точной датой другой записи
 function recordShownOf(peerId, key) {
-    const exact = recordOf(peerId, key);
-    if (exact) return exact;
-    return findShownRecord([...personRows(peerId), ...weddingRows(peerId)], key);
+    const hits = eventConflicts.matches(eventRows(peerId), key);
+    return hits.length === 1 ? hits[0] : null;
 }
 
 // ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из дерева ----
@@ -149,17 +175,17 @@ function personRows(peerId) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в базе нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
-function weddingRows(peerId, withCompleteness = false) {
+function weddingRows(peerId, withCompleteness = false, xref = null, includeDuplicates = false) {
     const out = [], seen = new Set();
     for (const r of qa(`SELECT f.xref AS fx, f.marr_d AS d, f.marr_abt AS mabt, f.marr_plac AS plac, f.div_d AS dd, f.div_abt AS dabt, f.div_plac AS plac2, f.note AS note,
         (SELECT name FROM indi WHERE chat=f.chat AND xref=f.husb) AS hn,
         (SELECT name FROM indi WHERE chat=f.chat AND xref=f.wife) AS wn
-        FROM fam f WHERE f.chat=? AND f.marr_d IS NOT NULL ORDER BY f.rowid`, peerId)) {
+        FROM fam f WHERE f.chat=? AND f.marr_d IS NOT NULL AND (? IS NULL OR f.xref=?) ORDER BY f.rowid`, peerId, xref, xref)) {
         if (!r.hn && !r.wn) continue;
         const o = { n: (r.hn || "Муж") + "+" + (r.wn || "Жена"), d: r.d };
         if (withCompleteness && (!r.hn || !r.wn)) o.partialWedding = true;
         if (r.mabt) o.mabt = r.mabt;
-        if (seen.has(pkey(o))) continue;
+        if (!includeDuplicates && seen.has(pkey(o))) continue;
         seen.add(pkey(o));
         if (r.plac) o.plac = r.plac;
         if (r.note) o.note = r.note;
@@ -208,8 +234,8 @@ function famView(peerId, fx) {
         parents: [f.husb, f.wife].filter(Boolean).map(x => keyOfXref(peerId, x)).filter(Boolean),
         children: qa("SELECT indi FROM chil WHERE chat=? AND fam=? ORDER BY rowid", peerId, f.xref)
             .map(r => keyOfXref(peerId, r.indi)).filter(Boolean),
-        marr: f.marr_d ? { d: f.marr_d, ...(f.marr_abt ? { abt: f.marr_abt } : {}), ...(f.marr_plac ? { plac: f.marr_plac } : {}) } : null,
-        div: f.div_d ? { d: f.div_d, ...(f.div_abt ? { abt: f.div_abt } : {}), ...(f.div_plac ? { plac: f.div_plac } : {}) } : null,
+        marr: familyEvent(f.marr_d, f.marr_abt, f.marr_plac),
+        div: familyEvent(f.div_d, f.div_abt, f.div_plac, true),
     };
 }
 function famList(peerId) {
@@ -356,8 +382,8 @@ function applyTree(peerId, tree) {
         if (rec.d === undefined && !rec.n.includes("+")) {
             const named = p.spouseLine ? qa("SELECT xref FROM indi WHERE chat=? AND name=?", peerId, rec.n) : [];
             x = named.length === 1 ? named[0].xref : stubOf(peerId, rec.n);
-            qr("UPDATE indi SET sex=?, note=COALESCE(?, note) WHERE chat=? AND xref=?",
-                p.sex || null, p.note || null, peerId, x);
+            qr("UPDATE indi SET sex=?, note=COALESCE(?, note), plac=COALESCE(?, plac) WHERE chat=? AND xref=?",
+                p.sex || null, p.note || null, rec.plac ?? null, peerId, x);
             if (rec.dd || rec.dabt === DEAT_Y_ABT) qr('UPDATE indi SET deat_d=?,deat_h=?,deat_m=?,dsrc_h=?,dsrc_m=?,deat_plac=?,deat_abt=? WHERE chat=? AND xref=?',
                 rec.dd, rec.dh ?? null, rec.dm ?? null, rec.dsrcH ?? null, rec.dsrcM ?? null, rec.plac2 ?? null, rec.dabt ?? 0, peerId, x);
         } else {
@@ -501,7 +527,25 @@ function rekeyPerson(peerId, oldKey, newKey) {
 // целы (ключи переименовываются). null — якорь не персона (правки нет);
 // новый ключ занят — не отказ, а суффикс «~xref» правимой персоны
 // (ТГ-копия: tgcloud/lib/bot.js, editTrigger)
-function editTrigger(peerId, anchorKey, rec) {
+function editTrigger(peerId, anchorKey, rec, target) {
+    if (target) {
+        const current = cardRecordByXref(peerId, target.fx ? 'family' : 'person', target.fx ?? target.xref);
+        if (!current || pkey(current) !== anchorKey) return { error: cards.STALE };
+        if (!rec.d || eventConflicts.keyTaken(eventRows(peerId), current, rec)) return { error: 'Новый ключ уже занят или не содержит даты.' };
+        if (current.fx) {
+            if (rec.n !== current.n) return { error: 'При правке свадьбы состав пары не меняется.' };
+            qr('UPDATE fam SET marr_d=?,marr_abt=?,marr_plac=?,div_d=?,div_abt=?,div_plac=?,note=? WHERE chat=? AND xref=?',
+                rec.d, rec.abt ?? 0, rec.plac ?? null, rec.dd ?? null, rec.dabt ?? 0, rec.plac2 ?? null, rec.note ?? null, peerId, current.fx);
+            return { rec: cardRecordByXref(peerId, 'family', current.fx) };
+        }
+        if (rec.n.includes('+')) return { error: 'Исправьте имя и дату персоны.' };
+        if (pkey(rec) !== anchorKey && eventConflicts.matches(eventRows(peerId), anchorKey).length > 1
+            && (q1('SELECT 1 FROM links WHERE chat=? AND (p=? OR c=? OR instr(coalesce(pairCand,\'\'),?)>0)',
+                peerId, anchorKey, anchorKey, current.n)
+                || q1('SELECT 1 FROM voice_greetings WHERE person_key=?', anchorKey)))
+            return { error: 'У общего ключа есть неоднозначные связи или подарки. Сначала проверьте их.' };
+        return { rec: setPersonByXref(peerId, current.xref, rec, true) };
+    }
     const xref = xrefOfKey(peerId, anchorKey);
     if (!xref) return null;
     if (rec.n + " " + rec.d !== anchorKey
@@ -667,6 +711,8 @@ function restoreEdges(peerId) {
 // дописывания нет. Для фиктивных дат (yearly) — прежний сдвиг +1 год
 // (ТГ-копия: tgcloud/lib/bot.js, uniqueKeyOf)
 function uniqueKeyOf(peerId, name, birtD, approx, yearly, xref) {
+    let attempt = 0;
+    const base = name.replace(/ ~\S+$/, '') + ' ~' + gedText(xref);
     while (true) {
         const same = q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d=?", peerId, name, birtD);
         if (!same) return { name, birtD };
@@ -675,7 +721,7 @@ function uniqueKeyOf(peerId, name, birtD, approx, yearly, xref) {
             const dt = new Date(birtD + "T00:00:00Z");
             dt.setUTCFullYear(dt.getUTCFullYear() + 1);
             birtD = dt.toISOString().slice(0, 10);
-        } else name = name.replace(/ ~\S+$/, "") + " ~" + gedText(xref);
+        } else name = ++attempt === 1 ? base : `${base}.${attempt}`;
         // суффикс всегда свободен: xref персоны уникален в чате (в импорте —
         // файловый, дубль xref парсер схлопывает Map'ом; в правке — её же)
     }
@@ -837,8 +883,11 @@ function clearChatTree(peerId) {
     qr("DELETE FROM links WHERE chat=?", peerId);
 }
 
-function deleteDatelessPerson(peerId, cmid, panel) {
-    if (datelessPanel(peerId, cmid, panel.id) !== panel) return false;
+function deleteDatelessPerson(peerId, cmid, panel, card) {
+    if (card) {
+        const current = cardRecordByXref(peerId, 'dateless', card.xref);
+        if (!current || cards.fingerprint(current) !== card.hash || panel.xref !== card.xref) return false;
+    } else if (datelessPanel(peerId, cmid, panel.id) !== panel) return false;
     const x = panel.xref;
     sq().exec('BEGIN');
     try {
@@ -863,9 +912,13 @@ function deleteDatelessPerson(peerId, cmid, panel) {
 
 // удалить событие с каскадом: связи персоны; у пары «Имя+Имя» — свадьба/развод
 // с семей; висячие кандидаты-свадьбы у оставшихся связей; пустые семьи чистятся
-function deleteEventCascade(peerId, key) {
+function deleteEventCascade(peerId, key, target) {
+    if (target?.fx) {
+        qr('UPDATE fam SET marr_d=NULL,marr_abt=0,marr_plac=NULL,div_d=NULL,div_abt=0,div_plac=NULL WHERE chat=? AND xref=?', peerId, target.fx);
+        return;
+    }
     const name = key.slice(0, -11), d = key.slice(-10);
-    const person = q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d=?", peerId, name, d);
+    const person = target?.xref ? indiOf(peerId, target.xref) : q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d=?", peerId, name, d);
     if (person) {
         const x = person.xref;
         const fams = new Set(qa("SELECT fam AS f FROM links WHERE chat=? AND (p=? OR c=?)", peerId, key, key)
@@ -1007,9 +1060,9 @@ function importGedcom(peerId, g) {
         const hasMarr = f.marr && f.marr.date;
         const insF = qr(`INSERT OR IGNORE INTO fam(chat,xref,adhoc,husb,wife,marr_d,marr_abt,marr_plac,note,div_d,div_abt,div_plac) VALUES(?,?,0,?,?,?,?,?,?,?,?,?)`,
             peerId, f.__xref, h ?? null, w ?? null,
-            hasMarr ? f.marr.date : null, (hasMarr && f.marr.abt) || 0, hasMarr && f.marr.plac ? f.marr.plac : null,
+            hasMarr ? f.marr.date : null, (hasMarr && f.marr.abt) || 0, f.marr?.plac ?? null,
             f.note ?? null,
-            f.div && f.div.date ? f.div.date : null, (f.div && f.div.abt) || 0, f.div && f.div.plac ? f.div.plac : null);
+            f.div?.date ?? null, f.div?.date ? f.div.abt ?? 0 : f.div?.yes ? DIV_Y_ABT : 0, f.div?.plac ?? null);
         if (insF.changes) famCount++;
         for (const cx of childrenByFamily.get(f)) {
             const c = byId.get(cx);
@@ -1667,13 +1720,13 @@ function setChatSetting(peerId, key, value) {
 // клавиатура лички: действия, затем пять подписок в два ряда и ❌;
 // состояние — 🔔 (вкл) / 🔕 (выкл);
 // подпись колокольчика — подписка: 🔔 вкл (список по ММ-ДД) / 🔕 выкл (по ГГГГММДД)
-function relKeyboard(peerId) {
+function relKeyboard(peerId, shown) {
     const s = getSettings(peerId);
     const mk = (label, payload, color) => ({
         action: { type: "callback", label, payload: JSON.stringify(payload) },
         color
     });
-    const btn = key => mk(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), { rel: key }, "secondary");
+    const btn = key => mk(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), { rel: key, ...(shown === key ? { shown: true } : {}) }, "secondary");
     return JSON.stringify({
         inline: true,
         buttons: [
@@ -1682,6 +1735,14 @@ function relKeyboard(peerId) {
             [btn("cath"), btn("jud"), mk("❌", { c: "close" }, "secondary")]
         ]
     });
+}
+
+function helpKeyboard(keyboard) {
+    const kb = JSON.parse(keyboard);
+    for (const row of kb.buttons) for (const button of row) {
+        if (unpay(button.action.payload)?.c === 'bell') button.action.payload = JSON.stringify({ c: 'bell', help: true });
+    }
+    return JSON.stringify(kb);
 }
 
 // клавиатура владельца в групповом чате (колокольчик всегда 🔔)
@@ -1967,7 +2028,7 @@ const groupApproval = createGroupApproval({
     bot: () => ({ id: groupId, username: groupScreenName || `club${groupId}` }),
     get: id => approvalStore().get(id),
     pending: (group, joined) => approvalStore().pending(group, joined),
-    savePrompt: (id, cmid) => approvalStore().savePrompt(id, cmid),
+    savePrompt: (id, cmid, text) => approvalStore().savePrompt(id, cmid, text),
     decide: (id, status, cmid) => approvalStore().decide(id, status, cmid),
     async describe({ id, inviterId }) {
         const info = { inviterUsername: Number.isSafeInteger(inviterId) && inviterId > 0 ? `id${inviterId}` : undefined };
@@ -1997,7 +2058,7 @@ const groupApproval = createGroupApproval({
             const group = approvalStore().get(id);
             if (group?.status !== 'approved' || group.messageId !== event.messageId) return;
             try {
-                const sent = await messagesSend(id, helpText(getSettings(id)), undefined, undefined, bellKeyboard(), undefined, true);
+                const sent = await messagesSend(id, helpText(getSettings(id)), undefined, undefined, helpKeyboard(bellKeyboard()), undefined, true);
                 if (Array.isArray(sent) && sent.some(item => item.peer_id === id && !item.error
                     && Number.isSafeInteger(item.conversation_message_id) && item.conversation_message_id > 0)) return true;
                 vkProfileWarning('messages.send', id, 'welcome not confirmed');
@@ -2006,7 +2067,7 @@ const groupApproval = createGroupApproval({
     },
     async clear(event, decision, id) {
         try {
-            const message = await cmidText(event.chatId, event.messageId);
+            const message = event.text;
             if (!message) throw new Error('Original approval message is unavailable');
             await vkApi('messages.edit', { peer_id: event.chatId, conversation_message_id: event.messageId,
                 message: `${message}\n\n${decision}`, keyboard: JSON.stringify({ inline: true, buttons: [] }) });
@@ -2347,11 +2408,11 @@ function datelessView(peerId, panel, requested = panel.radius) {
         payload: JSON.stringify({ c: 'dateless', id: panel.id, a, r }) }, color: 'secondary' });
     const digits = [1, 2, 3, 4, 5].filter(n => n !== radius && n <= depth).map(n => mk(String(n), 'radius', n));
     const head = NOT_FOR_GRAFT + '\n' + panel.line + (radius === 1 ? '' : '\n' + focusLabel(radius));
-    const kb = JSON.stringify({ inline: true, buttons: [
+    const kb = cardKeyboard(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, JSON.stringify({ inline: true, buttons: [
         [...digits, mk('👎', 'delete')],
         [mk('🔔', 'bell'), mk('🧬', 'tree'), mk('-+=', 'branch'), mk('❌', 'close')],
-    ] });
-    return { radius, head, kb, scope };
+    ] }));
+    return { radius, head: cardText(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, head, kb), kb, scope };
 }
 
 async function sendExactSearchResult(peerId, hit, line, msgId, convMsgId, fromId) {
@@ -2364,23 +2425,19 @@ async function sendExactSearchResult(peerId, hit, line, msgId, convMsgId, fromId
         return true;
     }
     if (!line) return false;
-    const id = require('node:crypto').randomUUID();
-    const panel = { id, peerId, xref: rec.xref, name: rec.name, line: line.length > 3000 ? line.slice(0, 2999) + '…' : line, radius: 1 };
-    const { head, kb } = datelessView(peerId, panel);
-    if (datelessPanels.size >= 2048) datelessPanels.delete(datelessPanels.keys().next().value);
-    datelessPanels.set(id, panel);
-    try {
-        const items = await messagesSend(peerId, head, msgId, convMsgId, kb, undefined, true);
-        const sent = items?.[0];
-        if (sent?.peer_id !== peerId || !(sent.conversation_message_id > 0) || sent.error) {
-            datelessPanels.delete(id);
-            console.error('dateless panel: VK did not confirm conversation_message_id', peerId);
-        } else panel.cmid = sent.conversation_message_id;
-    } catch (e) {
-        datelessPanels.delete(id);
-        throw e;
-    }
+    await sendDatelessCard(peerId, { n: rec.name, xref: rec.xref }, 1, msgId, convMsgId, line);
     return true;
+}
+
+function datelessCardLine(peerId, rec) {
+    const line = reqLib('flat').datelessSearchLine(exportData(peerId).flatRows(), rec.xref) || rec.n;
+    return line.length > 3000 ? line.slice(0, 2999) + '…' : line;
+}
+
+async function sendDatelessCard(peerId, rec, radius, msgId, convMsgId, line = datelessCardLine(peerId, rec)) {
+    const panel = { peerId, xref: rec.xref, name: rec.n, line: line.length > 3000 ? line.slice(0, 2999) + '…' : line, radius };
+    const { head, kb } = datelessView(peerId, panel);
+    await messagesSend(peerId, head, msgId, convMsgId, kb);
 }
 
 function closeDatelessPanel(panel) {
@@ -2390,7 +2447,7 @@ function closeDatelessPanel(panel) {
 // клавиатура фокуса: как «/»-ответ по роли, но 🔔/🧬 действуют в радиусе,
 // а в ряд с ❌ добавлены неактивные цифры радиуса (активная скрыта;
 // цифра r выводится, если есть предки глубины r — глубина depth = focusDepth)
-async function focusKeyboard(peerId, userId, key, radius, depth) {
+async function focusKeyboard(peerId, userId, key, radius, depth, rec) {
     const mk = (label, payload) => ({
         action: { type: "callback", label, payload: JSON.stringify(payload) },
         color: "secondary"
@@ -2405,10 +2462,10 @@ async function focusKeyboard(peerId, userId, key, radius, depth) {
     // единая раскладка с юбилеем (jubileeKeyboard): ряд 1 [цифры 👎],
     // ряд 2 [👀 🔔 🧬 -+= ❌] — новые кнопки не отпадают после тапа по
     // 🔔/🧬/-+=/цифре на сообщении-юбилее
-    return JSON.stringify({ inline: true, buttons: [
+    return cardKeyboard(peerId, rec ?? recordOf(peerId, key) ?? { n: key }, radius, JSON.stringify({ inline: true, buttons: [
         [...digits, mk("👎", { c: "del1", k: key })],
         [mk("👀", { c: "det", k: key }), bell, tree, flat, mk("❌", { c: "close" })],
-    ] });
+    ] }));
 }
 
 // клавиатура сообщения-юбилея (ответ на триггер, поиск одного попадания,
@@ -2419,19 +2476,20 @@ async function focusKeyboard(peerId, userId, key, radius, depth) {
 // Раскладка единая с ТГ (jubileeMarkup): ряд 1 [2 3 4 5 👎], ряд 2 [👀 🔔 🧬 -+= ❌];
 // у свадьбы (wed, «Имя+Имя») цифры/🔔/🧬/-+= бессмысленны (пара-заглушка) —
 // один ряд [👀|🌙 👎 ❌]
-async function jubileeKeyboard(peerId, userId, key, depth, detail = false, wed = false) {
+async function jubileeKeyboard(peerId, userId, key, depth, detail = false, wed = false, rec, radius = 1) {
     const mk = (label, payload) => ({
         action: { type: "callback", label, payload: JSON.stringify(payload) },
         color: "secondary"
     });
-    if (wed) return JSON.stringify({ inline: true, buttons: [[
+    const wrap = raw => cardKeyboard(peerId, rec ?? recordOf(peerId, key) ?? { n: key }, radius, JSON.stringify(raw));
+    if (wed) return wrap({ inline: true, buttons: [[
         mk(detail ? "🌙" : "👀", { c: detail ? "mon" : "det", k: key }),
         mk("👎", { c: "del1", k: key }), mk("❌", { c: "close" }),
     ]] });
     const digits = [2, 3, 4, 5]
         .filter(n => n <= (depth === undefined ? 5 : depth))
         .map(n => mk(String(n), { c: "foc", k: key, r: n }));
-    return JSON.stringify({ inline: true, buttons: [
+    return wrap({ inline: true, buttons: [
         [...digits, mk("👎", { c: "del1", k: key })],
         [mk(detail ? "🌙" : "👀", { c: detail ? "mon" : "det", k: key }),
             mk("🔔", { c: "foc:bell", k: key, r: 1 }),
@@ -2461,11 +2519,12 @@ function focusText(peerId, key, radius, dd, byFull = false, indicator, dabt) {
         { weddings: weddingRows(peerId), mmdd, byFull }, indicator);
 }
 
-async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd, dabt) {
-    const txt = focusHead(key, 1, dd, dabt); // тело (список/гедком) — после тапа по кнопке
+async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd, dabt, rec = recordOf(peerId, key), requested = 1) {
     const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
-    const kb = await focusKeyboard(peerId, fromId, key, 1, depth);
-    await messagesSend(peerId, txt, msgId, convMsgId, kb);
+    const radius = normalizeFocusRadius(requested, depth);
+    const txt = focusHead(rec?.repairLabel ?? key, radius, dd, dabt);
+    const kb = await focusKeyboard(peerId, fromId, key, radius, depth, rec);
+    await messagesSend(peerId, rec ? cardText(peerId, rec, radius, txt, kb) : txt, msgId, convMsgId, kb);
     console.log("focus:", key, "peer", peerId);
 }
 
@@ -2474,8 +2533,14 @@ async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd, dabt) {
 async function sendJubileeMsg(peerId, rec, note, msgId, convMsgId, fromId = 0) {
     const key = rec.n + " " + rec.d;
     const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
-    await messagesSend(peerId, jubileeText(rec, note), msgId, convMsgId,
-        await jubileeKeyboard(peerId, fromId, key, depth, false, rec.n.includes("+")));
+    const target = rec.xref || rec.fx ? rec : recordOf(peerId, key);
+    if (!target) {
+        await messagesSend(peerId, jubileeText(rec, note), msgId, convMsgId, JSON.stringify({ inline: true, buttons: [] }));
+        return;
+    }
+    const kb = await jubileeKeyboard(peerId, fromId, key, depth, false, rec.n.includes('+'), target);
+    const txt = jubileeText(target, note);
+    await messagesSend(peerId, cardText(peerId, target, 1, txt, kb), msgId, convMsgId, kb);
     console.log("jubilee:", key, "peer", peerId);
 }
 
@@ -2507,12 +2572,49 @@ async function sendChatFlatArtifacts(peerId, pack, target, keyboard, log = "flat
 
 // ответ на «/» или «Начать»: справка + клавиатура по чату/роли;
 // replyMsg — msg.reply_message (ответ триггером на триггер = связь)
-function resolveReply(peerId, reply, withWeddingCompleteness = false) {
+function resolveReply(peerId, reply, withWeddingCompleteness = false, exactCard = false) {
     if (!reply || !Number.isInteger(reply.from_id) || reply.from_id === 0
         || (reply.peer_id != null && reply.peer_id !== peerId)) return null;
     const bot = reply.from_id < 0;
     if (bot && reply.from_id !== -groupId) return null;
-    return resolveReplyRecord([...personRows(peerId), ...weddingRows(peerId, withWeddingCompleteness)], reply.text, bot);
+    if (bot) {
+        const candidates = (unpay(reply.keyboard)?.buttons ?? []).flat().map(btn => unpay(btn.action?.payload)?.card).filter(v => v !== undefined);
+        const decoded = candidates.map(cards.decodeCard);
+        const target = decoded[0];
+        if (candidates.length) {
+            if (!target || decoded.some(v => v?.chat !== peerId || v.kind !== target.kind || v.xref !== target.xref
+                || v.radius !== target.radius || v.hash !== target.hash)) return null;
+            const rec = cardRecordByXref(peerId, target.kind, target.xref);
+            return rec && cards.fingerprint(rec) === target.hash ? { ...rec, cardRadius: target.radius, cardHash: target.hash } : null;
+        }
+    }
+    if (exactCard && !bot) return null;
+    const dateless = bot && /^Без даты: ([^\r\n]+)\r?\n/.exec(reply.text ?? '');
+    if (dateless) {
+        const rows = qa('SELECT name AS n, xref, birt_d AS d FROM indi WHERE chat=? AND name=? AND birt_d IS NULL', peerId, dateless[1]);
+        return rows.length === 1 ? { ...rows[0], cardHash: cards.fingerprint(rows[0]) } : null;
+    }
+    const rows = [...personRows(peerId), ...weddingRows(peerId, withWeddingCompleteness, null, true)];
+    const hits = eventConflicts.replyCandidates(rows, reply.text, bot);
+    if (hits.length > 1) return { conflicts: hits };
+    const rec = hits[0] ?? (/ ~(?:p|f):/.test(reply.text ?? '') ? null : resolveReplyRecord(rows, reply.text, bot, null, bot));
+    return rec && bot ? { ...rec, cardHash: cards.fingerprint(rec) } : rec;
+}
+
+async function removeQuotedCard(peer, message) {
+    const rec = resolveReply(peer, message.reply_message, false, true);
+    if (rec?.conflicts) return eventConflicts.report(rec.conflicts);
+    if (rec && eventConflicts.matches(eventRows(peer), pkey(rec)).length > 1)
+        return 'Сначала разделите совпадающие записи правкой имени или даты.';
+    if (!rec) return cards.STALE;
+    if (rec.d == null && peer >= 2000000000 && !(await isChatAdmin(peer, message.from_id))) return 'только владелец';
+    const kind = rec.fx ? 'family' : rec.d == null ? 'dateless' : 'person';
+    const current = cardRecordByXref(peer, kind, rec.fx ?? rec.xref);
+    if (!current || cards.fingerprint(current) !== rec.cardHash) return cards.STALE;
+    if (kind === 'dateless') {
+        if (!deleteDatelessPerson(peer, message.reply_message.conversation_message_id, { xref: rec.xref }, { xref: rec.xref, hash: rec.cardHash })) return cards.STALE;
+    } else deleteEventCascade(peer, pkey(current), current);
+    return 'Событие удалено: ' + current.n;
 }
 
 
@@ -2719,9 +2821,13 @@ function todayMessages(peerId) {
     const anniversaries = [];
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
-        for (const r of [...personRows(peerId), ...weddingRows(peerId, true)]) {
+        const rows = [...personRows(peerId), ...weddingRows(peerId, true, null, true)];
+        const ambiguous = new Set(eventConflicts.conflicts(rows));
+        for (const r of rows) {
             if (isAnniversary(r, mmdd)) {
-                anniversaries.push({ text: jubileeText(r, ""), giftKey: r.partialWedding ? null : pkey(r) });
+                const shared = ambiguous.has(r);
+                anniversaries.push({ text: jubileeText(shared ? { ...r, n: eventConflicts.label(r).slice(0, -11) } : r, ''),
+                    giftKey: r.partialWedding || shared ? null : pkey(r) });
             }
         }
     }
@@ -2854,6 +2960,9 @@ async function main() {
     await longPollInit();
     await initOwner();
     enforceGroupApproval = true;
+    await eventConflicts.reportStartup(sq(), groupAllowed, async (chat, text) => {
+        for (const part of splitText(text)) await messagesSend(chat, part);
+    });
     // догнать сообщения, накопившиеся за простой (как catchUp в pinguin)
     const startAt = Math.floor(Date.now() / 1000);
     const lastSeen = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
@@ -2896,16 +3005,17 @@ const updateRouter = createUpdateRouter({
     clearChatTree, cmidText, cutAndGraft, deleteByCmid, deleteEventCascade, editOrigin,
     editOriginDoc, editTrigger, findRecordByCmid, focusHead, focusLabel, focusKeyboard,
     focusSpousePairs, focusText, gedImports, deleteRequests: () => reqLib('local-state').importStore(sq(), true),
-    getSettings, handleGedDrop, handleTxtDrop, hasTree, sq,
+    getSettings, handleGedDrop, handleTxtDrop, hasTree, helpKeyboard, sq,
     holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, markSeen, messagesSend,
     mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
-    replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus, sendGedcom,
+    replaceWithGedcom, resolveReply, removeQuotedCard, sendChatFlatArtifacts, sendFocus, sendGedcom,
     sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText, todayMessages,
     unpay, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
     exportFocused, exportWhole, cancelDnaExport, computeExport, parseImport,
     hasDnaExport: (peer, cmid) => activeDnaExports.has(peer + ':' + cmid),
     cancelWorkerIndicator, isWorkerCancelled,
     datelessPanel, datelessView, closeDatelessPanel, deleteDatelessPerson, sendExactSearchResult,
+    sendDatelessCard, datelessCardLine, cardRecordByXref, eventRows,
     withWorkerUpdate: (peerId, run) => workerUpdates.run({ peerId }, run),
     get groupId() { return groupId; }, get ownerId() { return ownerId; },
 }, byPeer);

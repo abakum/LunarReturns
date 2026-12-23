@@ -909,7 +909,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         } finally { await rm(dir, { recursive: true, force: true }); }
     }
 
-    async function sendOriginal(o, peer, group, unpay) {
+    async function sendOriginal(o, peer, group, unpay, bound) {
         const cmid = o.conversation_message_id;
         if (!validCmid(cmid) || !validCmid(group) || !validCmid(peer) || !validCmid(o.user_id)
             || !(peer > 2000000000 || isPrivateUser(peer, o.user_id))) return;
@@ -922,27 +922,39 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         };
         await answerEvent(o.event_id || o.id, o.user_id, peer, 'Готовлю исходное вложение…');
         try {
-            const result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid });
-            const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid
-                && row.from_id === -group && !row.deleted);
-            const buttons = unpay(message?.keyboard)?.buttons;
-            const originals = Array.isArray(buttons) ? buttons.flat().flatMap(button => {
-                if (button?.action?.type !== 'callback') return [];
-                const payload = unpay(button.action.payload);
-                return payload?.c === 'voice:original' ? [payload] : [];
-            }) : [];
-            if (originals.length !== 1) return unavailable(message ? 'button-not-confirmed' : 'bot-message-not-confirmed');
-            const { source_peer, source_cmid, stereo_cmid } = originals[0];
+            const row = q1(`SELECT g.source_peer,g.source_cmid,g.stereo_cmid,g.person_key,c.original_pick FROM voice_gift_copies c
+                JOIN voice_greetings g USING(source_key) WHERE c.peer=? AND c.cmid=?`, peer, cmid);
+            let chosen, title;
+            if (row?.original_pick) {
+                const pick = JSON.parse(row.original_pick);
+                if (row.stereo_cmid !== pick.stereo_cmid || row.person_key !== pick.person_key) return unavailable('gift-changed');
+                chosen = row;
+                title = pick.title?.trim();
+            } else {
+                if (bound) return unavailable('button-not-confirmed');
+                const result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid });
+                const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid
+                    && row.from_id === -group && !row.deleted);
+                const buttons = unpay(message?.keyboard)?.buttons;
+                const originals = Array.isArray(buttons) ? buttons.flat().flatMap(button => {
+                    if (button?.action?.type !== 'callback') return [];
+                    const payload = unpay(button.action.payload);
+                    return payload?.c === 'voice:original' && !payload.bound ? [payload] : [];
+                }) : [];
+                if (originals.length !== 1) return unavailable(message ? 'button-not-confirmed' : 'bot-message-not-confirmed');
+                chosen = originals[0];
+                title = message.text?.trim();
+            }
+            const { source_peer, source_cmid, stereo_cmid } = chosen;
             if (!isPrivateUser(source_peer, source_peer) || !validCmid(source_cmid) || !validCmid(stereo_cmid)
                 || source_cmid === stereo_cmid || (peer < 2000000000 && peer !== source_peer)) return unavailable('invalid-source');
             ids = { source_peer, source_cmid, stereo_cmid };
-            const current = () => q1('SELECT 1 FROM voice_greetings WHERE source_peer=? AND source_cmid=? AND stereo_cmid=?',
-                source_peer, source_cmid, stereo_cmid);
+            const current = () => q1('SELECT 1 FROM voice_greetings WHERE source_peer=? AND source_cmid=? AND stereo_cmid=? AND (? IS NULL OR person_key=?)',
+                source_peer, source_cmid, stereo_cmid, chosen.person_key ?? null, chosen.person_key ?? null);
             if (!current()) return unavailable('gift-not-found');
             const original = await originalAttachment(source_peer, stereo_cmid);
             if (!original) return unavailable('original-document-not-confirmed');
             if (!current()) return unavailable('gift-changed');
-            const title = message.text?.trim();
             const name = original.doc.title?.trim() ?? '';
             let { attachment } = original;
             const archive = TGZ_EXT.test(original.doc.ext ?? '') || /\.(?:tgz|tar\.gz)$/i.test(name);
@@ -990,15 +1002,19 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
     async function sendGiftMessage(params, row, choiceId = null, originals = new Map()) {
         const peer = params.peer_id;
         const { source_peer, source_cmid, stereo_cmid } = row;
+        let originalPick;
         if (validCmid(stereo_cmid) && stereo_cmid !== source_cmid) {
             const key = `${source_peer}:${stereo_cmid}`;
             if (!originals.has(key)) originals.set(key, originalAttachment(source_peer, stereo_cmid));
-            if (await originals.get(key)) params.keyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary',
-                action: { type: 'callback', label: '🎧', payload: JSON.stringify({ c: 'voice:original', source_peer, source_cmid, stereo_cmid }) },
-            }]] });
+            if (await originals.get(key)) {
+                originalPick = JSON.stringify({ stereo_cmid, title: params.message ?? '', person_key: row.person_key ?? '' });
+                params.keyboard = JSON.stringify({ inline: true, buttons: [[{ color: 'secondary',
+                    action: { type: 'callback', label: '🎧', payload: JSON.stringify({ c: 'voice:original', bound: true }) },
+                }]] });
+            }
         }
         if (choiceId !== null && !q1('SELECT 1 FROM voice_gift_choices WHERE id=?', choiceId)) throw new Error('Gift choice expired');
-        if (!isPrivateUser(peer, peer)) {
+        if (!isPrivateUser(peer, peer) && !originalPick) {
             const sent = await queueSend(params);
             if (!Number.isSafeInteger(sent) || sent <= 0) throw new Error('Gift not confirmed');
             return;
@@ -1009,10 +1025,10 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const cmid = item?.conversation_message_id;
         if (!Number.isSafeInteger(cmid) || cmid <= 0) throw new Error('Gift not confirmed');
         // INSERT ... SELECT also handles deletion while the send was in flight.
-        qr(`INSERT OR IGNORE INTO voice_gift_copies(peer,cmid,source_key)
-            SELECT ?,?,source_key FROM voice_greetings WHERE source_key=? AND source_peer=? AND source_cmid=?
+        qr(`INSERT OR IGNORE INTO voice_gift_copies(peer,cmid,source_key,original_pick)
+            SELECT ?,?,source_key,? FROM voice_greetings WHERE source_key=? AND source_peer=? AND source_cmid=?
             AND (? IS NULL OR EXISTS (SELECT 1 FROM voice_gift_choices WHERE id=?))`,
-        peer, cmid, row.source_key, peer, row.source_cmid, choiceId, choiceId);
+        peer, cmid, originalPick ?? null, row.source_key, row.source_peer, row.source_cmid, choiceId, choiceId);
     }
 
     async function sendGift(peer, personKey, day) {
@@ -1161,7 +1177,11 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             const cmid = item?.conversation_message_id;
             if (!Number.isSafeInteger(cmid) || cmid <= 0) continue;
             if (i === 0) firstCmid = cmid;
-            if (blockEnd) ids.length = 0;
+            if (blockEnd) {
+                qr('INSERT OR REPLACE INTO lr_voice_list(peer,cmid,parts) VALUES (?,?,?)', peer, cmid, JSON.stringify(ids));
+                qr('DELETE FROM lr_voice_list WHERE peer=? AND cmid NOT IN (SELECT cmid FROM lr_voice_list WHERE peer=? ORDER BY cmid DESC LIMIT 64)', peer, peer);
+                ids.length = 0;
+            }
             else ids.push(cmid);
         }
     }
@@ -1172,21 +1192,15 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (!Number.isSafeInteger(cmid) || cmid <= 0) return;
         if (!Array.isArray(p.parts)) return answerEvent(o.event_id || o.id, o.user_id, peer, 'Откройте новый список командой /ls.');
         if (!validCmid(group)) return;
-        await answerEvent(o.event_id || o.id, o.user_id, peer, p.clear ? 'Обновляю список' : 'Закрываю список');
-        let result;
-        try { result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: cmid }); }
-        catch { return messagesSend(peer, 'Не удалось проверить список.'); }
-        const message = result?.items?.find(row => row.peer_id === peer && row.conversation_message_id === cmid
-            && row.from_id === -group && !row.deleted);
-        const buttons = unpay(message?.keyboard)?.buttons;
-        const parts = Array.isArray(buttons) && buttons.flat().flatMap(button => {
-            if (button?.action?.type !== 'callback') return [];
-            const data = unpay(button.action.payload);
-            return data?.c === 'voice:list' && data.clear === p.clear ? [data.parts] : [];
-        });
-        if (!parts || parts.length !== 1 || !Array.isArray(parts[0]) || !parts[0].every(id => validCmid(id) && id < cmid)) return;
+        const answer = text => answerEvent(o.event_id || o.id, o.user_id, peer, text);
+        const saved = q1('SELECT parts FROM lr_voice_list WHERE peer=? AND cmid=?', peer, cmid);
+        if (!saved) return answer('Откройте новый список командой /ls.');
+        const parts = JSON.parse(saved.parts);
+        if (!parts.every(id => validCmid(id) && id < cmid)) return;
+        qr('DELETE FROM lr_voice_list WHERE peer=? AND cmid=?', peer, cmid);
+        await answer(p.clear ? 'Обновляю список' : 'Закрываю список');
         let failed = false;
-        for (const id of [...new Set(parts[0]), cmid]) {
+        for (const id of [...new Set(parts), cmid]) {
             try { await deleteMessage(peer, id); }
             catch { failed = true; }
         }
@@ -1340,16 +1354,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (fromReply) {
             const saved = q1('SELECT source_cmid FROM voice_greetings WHERE source_peer=? AND anchor_cmid=?', peer, clicked);
             if (!saved) return answer('Запись не найдена в медиатеке');
-            try {
-                const result = await vkApi('messages.getByConversationMessageId', { peer_id: peer, conversation_message_ids: clicked });
-                const reply = result?.items?.find(row => row.conversation_message_id === clicked && row.peer_id === peer && !row.deleted)?.reply_message;
-                cmid = reply?.conversation_message_id;
-                if (cmid !== saved.source_cmid || (reply.peer_id != null && reply.peer_id !== peer))
-                    return answer('Не удалось подтвердить цитату');
-            } catch (err) {
-                console.error('VK voice library: delete lookup:', clicked, err.message);
-                return answer('Не удалось проверить реплику');
-            }
+            cmid = saved.source_cmid;
         }
         const rows = greetingRows(peer, cmid);
         if (!rows.some(row => fromReply ? row.anchor_cmid === clicked

@@ -2,7 +2,7 @@
 const reqLib = name => require('./' + name + '.cjs');
 const { famsByGenerations, focusKeys } = reqLib('tree');
 const { gedNoteLines, NOT_FOR_GRAFT } = reqLib('parse');
-const { localRecord, DEAT_Y_ABT } = reqLib('event-time');
+const { localRecord, DEAT_Y_ABT, familyEvent } = reqLib('event-time');
 const { flatTreeText, subsetBranch } = reqLib('flat');
 const { checkChartLimit, chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = reqLib('chart');
 const { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } = reqLib('annotations');
@@ -58,8 +58,8 @@ function createExportData({ people, families, children, pairs, settings }, publi
             parents: [f.husb, f.wife].filter(Boolean).map(x => keyOfXref(x)).filter(Boolean),
             children: childrenOf(f.xref)
                 .map(r => keyOfXref(r.indi)).filter(Boolean),
-            marr: f.marr_d ? { d: f.marr_d, ...(f.marr_abt ? { abt: f.marr_abt } : {}), ...(f.marr_plac ? { plac: f.marr_plac } : {}) } : null,
-            div: f.div_d ? { d: f.div_d, ...(f.div_abt ? { abt: f.div_abt } : {}), ...(f.div_plac ? { plac: f.div_plac } : {}) } : null,
+            marr: familyEvent(f.marr_d, f.marr_abt, f.marr_plac),
+            div: familyEvent(f.div_d, f.div_abt, f.div_plac, true),
         };
     }
 
@@ -99,7 +99,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
         const stubOf = x => {
             const i = indiOf(x);
             if (!i || !i.name) return null;
-            return { xref: x, name: i.name, sex: i.sex || null, deat: i.deat_d || null, dp: i.deat_plac || null,
+            return { xref: x, name: i.name, sex: i.sex || null, plac: i.plac, deat: i.deat_d || null, dp: i.deat_plac || null,
                 dh: i.deat_h, dm: i.deat_m, dsrcH: i.dsrc_h, dsrcM: i.dsrc_m,
                 dabt: i.deat_abt || 0, note: i.note || null };
         };
@@ -123,8 +123,8 @@ function createExportData({ people, families, children, pairs, settings }, publi
                     if (st) kstubs.push(st);
                 }
             }
-            let marr = f.marr_d ? { d: f.marr_d, ...(f.marr_abt ? { abt: f.marr_abt } : {}), ...(f.marr_plac ? { plac: f.marr_plac } : {}) } : null;
-            let div = f.div_d ? { d: f.div_d, ...(f.div_abt ? { abt: f.div_abt } : {}), ...(f.div_plac ? { plac: f.div_plac } : {}) } : null;
+            let marr = familyEvent(f.marr_d, f.marr_abt, f.marr_plac);
+            let div = familyEvent(f.div_d, f.div_abt, f.div_plac, true);
             const fnote = f.note || null;
             if (hasKeys) {
                 // фрагмент: семья остаётся при ХОТЬ ОДНОЙ датированной половине
@@ -198,6 +198,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
             out.push("0 @" + stubId.get(x) + "@ INDI");
             out.push("1 NAME " + cleanName(st.name));
             if (st.sex) out.push("1 SEX " + st.sex);
+            if (st.plac) out.push('1 BIRT', '2 PLAC ' + st.plac);
             if (st.dabt === DEAT_Y_ABT) {
                 out.push('1 DEAT Y');
                 if (st.dp) out.push('2 PLAC ' + st.dp);
@@ -228,11 +229,13 @@ function createExportData({ people, families, children, pairs, settings }, publi
             }
             for (const s of f.kstubs) out.push("1 CHIL @" + stubId.get(s.xref) + "@");
             if (f.marr) {
-                out.push("1 MARR", "2 DATE " + gdateAbt(f.marr.d, f.marr.abt));
+                out.push('1 MARR');
+                if (f.marr.d) out.push('2 DATE ' + gdateAbt(f.marr.d, f.marr.abt));
                 if (f.marr.plac) out.push("2 PLAC " + f.marr.plac);
             }
             if (f.div) {
-                out.push("1 DIV", "2 DATE " + gdateAbt(f.div.d, f.div.abt));
+                if (f.div.d) out.push('1 DIV', '2 DATE ' + gdateAbt(f.div.d, f.div.abt));
+                else out.push('1 DIV Y');
                 if (f.div.plac) out.push("2 PLAC " + f.div.plac);
             }
             out.push(...gedNoteLines(f.fnote, false, out, start));
@@ -267,8 +270,8 @@ function createExportData({ people, families, children, pairs, settings }, publi
             for (const r of childrenOf(f.xref)) {
                 if (indiOf(r.indi)) F.children.push(r.indi);
             }
-            F.marr = f.marr_d ? { d: f.marr_d, ...(f.marr_abt ? { abt: f.marr_abt } : {}), ...(f.marr_plac ? { plac: f.marr_plac } : {}) } : null;
-            F.div = f.div_d ? { d: f.div_d, ...(f.div_abt ? { abt: f.div_abt } : {}), ...(f.div_plac ? { plac: f.div_plac } : {}) } : null;
+            F.marr = familyEvent(f.marr_d, f.marr_abt, f.marr_plac);
+            F.div = familyEvent(f.div_d, f.div_abt, f.div_plac, true);
             fams.push(F);
         }
         // поколения до построения росписи: семьи родителей раньше семей детей

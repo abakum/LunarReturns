@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { eventToMsk, localEvent, localRecord, mskGedcom, DEAT_Y_ABT } = require('../tgcloud/lib/event-time.cjs');
+const { eventToMsk, localEvent, localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, undatedDeathBound } = require('../tgcloud/lib/event-time.cjs');
 const { parseTrigger, parseTreeLine, parseGedcom } = require('../tgcloud/lib/parse.cjs');
 const { flatTreeText } = require('../tgcloud/lib/flat.cjs');
 let checks = 0;
@@ -131,15 +131,67 @@ check('flat text preserves undated death and its place without printing the boun
     for (const r of [row, { ...row, d: undefined, nameOnly: true }]) {
         const text = flatTreeText([r], []);
         assert.doesNotMatch(text, /2000/);
-        assert.match(text, /\^Смерть:\^Смерть: \(Town\)/);
-        for (const marker of ['Смерть:', 'Смерть: Y', 'Умер:', 'Умер: Y']) {
-            const parsed = parseTreeLine(text.replace('^Смерть:', '^' + marker));
-            assert.deepEqual([parsed.rec.dabt, parsed.rec.plac2, parsed.note], [DEAT_Y_ABT, 'Town', row.note]);
-        }
+        assert.equal(text.trimEnd(), `-Person ${r.d ?? '*'} / (Town) ^${row.note}`);
+        const shorthand = parseTreeLine(text);
+        assert.deepEqual([shorthand.rec.d, shorthand.rec.dabt, shorthand.rec.plac2, shorthand.note],
+            [r.d, DEAT_Y_ABT, 'Town', row.note]);
+    }
+    for (const marker of ['Умер:', 'Смерть:', 'Смерть: Y']) {
+        const noteOnly = parseTreeLine(`-Имя ^${marker}`);
+        assert.equal(noteOnly.rec.dabt, undefined);
+        assert.equal(noteOnly.note, marker);
     }
     const text = flatTreeText([{ ...row, dabt: 11 }], []);
     assert.match(text, /2000< \(Town\)/);
     assert.equal(parseTreeLine(text).rec.dabt, 11);
+});
+
+check('flat shorthand marks undated death without inventing a birth date', () => {
+    for (const line of ['-Имя * /', '=Имя * /', '-Имя * / ^ Семейная запись']) {
+        const parsed = parseTreeLine(line);
+        assert.equal(parsed.k, 'p');
+        assert.equal(parsed.rec.n, 'Имя');
+        assert.equal(parsed.rec.d, undefined);
+        assert.equal(parsed.rec.dabt, DEAT_Y_ABT);
+        assert.equal(parsed.rec.dh, undefined);
+        assert.equal(parsed.note, line.includes('^') ? 'Семейная запись' : '');
+        assert.equal(parsed.rec.dd, undatedDeathBound());
+    }
+    assert.equal(parseTreeLine('-Имя * 2000-01-02').rec.dd, '2000-01-02');
+    const known = parseTreeLine('-Имя 1234-05-06 /');
+    assert.equal(known.rec.d, '1234-05-06');
+    assert.equal(known.rec.dabt, DEAT_Y_ABT);
+    assert.equal(parseTreeLine('-Имя * +').k, 'err');
+    assert.equal(parseTreeLine('-Имя 1234-05-06 +').rec.dabt, undefined);
+});
+
+check('flat family placeholders distinguish wedding and undated divorce', () => {
+    assert.deepEqual(parseTreeLine('+* 1980').rec, { dd: '1980-01-01', dabt: 2 });
+    assert.deepEqual(parseTreeLine('+1970 /').rec, { d: '1970-01-01', abt: 2, dabt: DIV_Y_ABT });
+    assert.deepEqual(parseTreeLine('+* (Казань) / (Пермь) ~F2 ^Запись'), {
+        k: 'wp', depth: 0, rec: { plac: 'Казань', dabt: DIV_Y_ABT, plac2: 'Пермь' }, note: 'Запись', xref: 'F2',
+    });
+    assert.equal(parseTreeLine('+ 1980').k, 'err');
+    assert.equal(parseTrigger('/'), null);
+    const ged = marker => parseGedcom(`0 HEAD\n0 @I1@ INDI\n1 NAME Person\n0 @F1@ FAM\n1 HUSB @I1@\n${marker}\n0 TRLR`).fams[0].div;
+    assert.deepEqual(ged('1 DIV\n2 PLAC Town'), ged('1 DIV Y\n2 PLAC Town'));
+    assert.deepEqual(ged('1 DIV Y\n2 PLAC Town'), { yes: true, plac: 'Town' });
+    assert.equal(ged('1 DIV\n2 DATE 1 JAN 2000').date, '2000-01-01');
+    assert.equal(ged(''), null);
+});
+
+check('flat birth placeholder keeps place separately from death', () => {
+    for (const [suffix, date, abt] of [['', undefined, undefined], [' / (Пермь)', undefined, DEAT_Y_ABT], [' 2000-01-02 (Пермь)', '2000-01-02', undefined]]) {
+        const line = `-Имя * (Казань)${suffix} ^Запись`;
+        const p = parseTreeLine(line);
+        assert.equal(p.rec.n, 'Имя');
+        assert.equal(p.rec.d, undefined);
+        assert.equal(p.rec.plac, 'Казань');
+        assert.equal(p.rec.plac2, suffix ? 'Пермь' : undefined);
+        assert.equal(p.rec.dabt, abt);
+        if (!abt) assert.equal(p.rec.dd, date);
+        assert.equal(flatTreeText([{ ...p.rec, name: p.rec.n, key: 'S1', sex: 'M', dp: p.rec.plac2, note: p.note }], []).trim(), line);
+    }
 });
 
 check('assumed noon restores local date without becoming explicit birth/death time', () => {

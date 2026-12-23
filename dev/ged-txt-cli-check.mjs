@@ -95,7 +95,7 @@ try {
             assert.equal(txt.split('\n').filter(l => l === '+').length, 3);
         }
         if (name === 'divorce-without-wedding') {
-            assert.match(txt, /\+ 1980-02\? \(Kazan\) \^Separation/);
+            assert.match(txt, /\+\* 1980-02\? \(Kazan\) \^Separation/);
             assert.equal(ged.fams[0].div.plac, 'Kazan');
             assert.equal(ged.fams[0].marr, null);
         }

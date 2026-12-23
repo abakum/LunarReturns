@@ -44,9 +44,7 @@ test('VK preserves existing groups and gates new groups, replay and daily delive
             promptText.set(String(nextPrompt), params.message);
             return Response.json({ response: [{ peer_id: Number(params.peer_ids), conversation_message_id: nextPrompt++ }] });
         }
-        if (method === 'messages.getByConversationMessageId') return Response.json({ response: { items: [
-            { text: promptText.get(params.conversation_message_ids) },
-        ] } });
+        assert.notEqual(method, 'messages.getByConversationMessageId', 'approval must use persisted prompt text');
         return Response.json({ response: 1 });
     });
     const previous = process.env.LR_DB;

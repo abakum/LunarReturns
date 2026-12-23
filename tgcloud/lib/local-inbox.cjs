@@ -8,7 +8,8 @@ function pollingInbox(db) {
     const readCancels = db.prepare(`SELECT payload FROM lr_inbox
         WHERE json_extract(payload, '$.callback_query.data') GLOB 'backup:cancel:*'
         OR json_extract(payload, '$.callback_query.data') GLOB 'work:cancel:*'
-        OR json_extract(payload, '$.callback_query.data') IN ('close', 'dateless:close') ORDER BY update_id`);
+        OR json_extract(payload, '$.callback_query.data') IN ('close', 'dateless:close')
+        OR json_extract(payload, '$.callback_query.data') GLOB '~*' ORDER BY update_id`);
     const has = db.prepare('SELECT 1 FROM lr_inbox WHERE update_id=?');
     const remove = db.prepare('DELETE FROM lr_inbox WHERE update_id=?');
     return {
@@ -125,6 +126,11 @@ async function drainWithBackupControl({ state, inbox, drain, receive, logCancel,
     if (failure) throw failure;
 }
 
-const isWorkCancel = update => /^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+|close|dateless:close)$/.test(update.callback_query?.data ?? '');
+const isWorkCancel = update => {
+    const data = update.callback_query?.data;
+    if (/^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+|close|dateless:close)$/.test(data ?? '')) return true;
+    if (!data?.startsWith('~')) return false;
+    return ['close', 'dateless:close'].includes(require('./card-buttons.cjs').decodeCard(data)?.action);
+};
 
 module.exports = { pollingInbox, drainInbox, drainWithBackupControl };
