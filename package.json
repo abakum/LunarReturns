@@ -11,7 +11,7 @@
   "scripts": {
     "build:viewer": "node dev/build-viewer.mjs",
     "test:viewer": "node dev/viewer-check.mjs && node dev/viewer-repl-check.mjs",
-    "test:parity": "node --test dev/card-button-check.mjs dev/local-schema-check.mjs dev/local-daily-check.mjs dev/vk-group-approval-check.mjs dev/tg-local-check.mjs dev/wb-check.mjs && node --test dev/repl-parity-check.mjs && node dev/sync-check.mjs",
+    "test:parity": "node --test dev/card-button-check.mjs dev/local-schema-check.mjs dev/local-daily-check.mjs dev/vk-group-approval-check.mjs dev/tg-local-check.mjs dev/wb-check.mjs && node --test --test-concurrency=1 dev/repl-parity-check.mjs dev/command-interface-check.mjs && node dev/sync-check.mjs",
     "start": "node lunarreturns.js",
     "deploy": "tgcloud push"
   },

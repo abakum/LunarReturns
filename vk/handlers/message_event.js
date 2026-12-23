@@ -126,9 +126,11 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     }
     if (action === 'close') {
         const job = cancelDnaExport(peerId, o.conversation_message_id);
+        await answerEvent(o.event_id || o.id, o.user_id, peerId, job ? 'Отменяю' : 'Закрываю');
         await job?.progressTail;
-        await deleteByCmid(peerId, o.conversation_message_id);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, job ? 'экспорт отменён' : 'закрыто');
+        const result = await deleteByCmid(peerId, o.conversation_message_id);
+        if (result === 'keyboard_removed' || result === 'failed') await messagesSend(peerId, result === 'keyboard_removed'
+            ? 'Клавиатура убрана, но сообщение удалить не удалось.' : 'Не удалось удалить сообщение.');
         return;
     }
     if (['foc', 'foc:bell', 'foc:flat', 'bell', 'flat', 'det', 'mon', 'del1'].includes(action))
@@ -310,7 +312,8 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             if (getSettings(peerId).trim) trimImport(tree);
             const backupError = await measure('backup_total', () => sendTreeBackup(peerId, origin, measure), error => !error);
             if (backupError) return await measure('report', () => editOrigin(o, backupError, emptyKeyboard));
-            const rep = await measure('transaction', () => {
+            let rep;
+            try { rep = await measure('transaction', () => {
             const db = sq();
             db.exec('BEGIN');
             try {
@@ -318,13 +321,17 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
                 clearChatTree(peerId); const result = applyTree(peerId, tree); db.exec('COMMIT'); return result;
             }
             catch (err) { db.exec('ROLLBACK'); throw err; }
-            });
+            }); } catch (error) {
+                console.error('flat replacement:', error.message);
+                await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее дерево сохранено.', emptyKeyboard));
+                return;
+            }
+            status = 'ok';
             const parts = splitText(treeReport(rep));
             await measure('report', async () => {
                 await editOrigin(o, parts[0], emptyKeyboard);
                 for (const part of parts.slice(1)) await messagesSend(peerId, part);
             });
-            status = 'ok';
             console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, peer", peerId);
             return;
         }
@@ -333,13 +340,19 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             await editOrigin(o, "Файл не добавлен: " + pend.name + " (ждём GEDCOM в UTF-8)", emptyKeyboard);
             return;
         }
-        const r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, origin, p.id, measure);
+        let r;
+        try { r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, origin, p.id, measure); }
+        catch (error) {
+            console.error('GEDCOM replacement:', error.message);
+            await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее дерево сохранено.', emptyKeyboard));
+            return;
+        }
+        status = r.ok ? 'ok' : 'error';
         const parts = splitText(r.head);
         await measure('report', async () => {
             await editOrigin(o, parts[0], emptyKeyboard);
             for (const part of parts.slice(1)) await messagesSend(peerId, part);
         });
-        status = r.ok ? 'ok' : 'error';
         console.log("ged replace:", r.head, "peer", peerId);
         } finally { finish(status); }
         return;
@@ -376,13 +389,13 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         // в это же сообщение (как «-+=» и .ged/.pdf), потом ⏳ снят (✂️ остаётся)
         if ((head + "\n" + list).length >= 4000) {
             const head0 = (head + "\n" + list).split("\n")[0];
-            await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️⏳", kb);
+            if (!await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️⏳", kb, true)) { deletions.consume(peerId, id); return; }
             await editOriginDoc(o, fileBaseOf(head0) + ".txt",
                 "\uFEFF" + withGraftMark(head + "\n" + list), kb);
-            try { await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️", kb); } catch {}
+            try { if (!await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️", kb, true)) deletions.consume(peerId, id); } catch {}
             return;
         }
-        await editOrigin(o, head + "\n" + list, kb);
+        if (!await editOrigin(o, head + "\n" + list, kb, true)) deletions.consume(peerId, id);
     } else if (payload === "del:yes") {
         // глобальное удаление: дерево чата (персоны/свадьбы/связи/семьи) целиком
         const n = personRows(peerId).length + weddingRows(peerId).length;
@@ -426,15 +439,14 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         // (kb0) остаётся на сообщении; провал — правка «💥». Метка
         // NOT_FOR_GRAFT — первой строкой файла
         const kb0 = await peerKeyboard(peerId, o.user_id);
+        await answerEvent(o.event_id || o.id, o.user_id, peerId, "пачка древа чата");
+        try {
         const flat = await computeExport(peerId, 'flat', {}, undefined,
             { cmid: o.conversation_message_id, text: '-+=⏳', keyboard: kb0 });
         if (!flat) {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, "древо пусто");
             if (source === 'long_poll') await editOrigin(o, 'Древо пусто', kb0);
             return;
         }
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "пачка древа чата");
-        try {
             await editOrigin(o, "-+=⏳", kb0);
             await sendChatFlatArtifacts(peerId, flat,
                 { conversation_message_id: o.conversation_message_id }, kb0);

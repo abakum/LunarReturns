@@ -1,6 +1,7 @@
 import { withBotApi, BotApiError, InputFile } from 'sdk';
 import message from '../tgcloud/handlers/message.js';
 import callback from '../tgcloud/handlers/callback_query.js';
+import { missingWorkMessage } from '../tgcloud/lib/bot.js';
 import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib/import-timing.cjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
@@ -35,7 +36,15 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             if (valid) exporting.controller.abort();
             await call('answerCallbackQuery', { callback_query_id: query.id,
                 text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
-            if (valid) await call('deleteMessage', { chat_id: query.message.chat.id, message_id: query.message.message_id }, undefined, true).catch(() => {});
+            if (valid) {
+                const chat_id = query.message.chat.id;
+                try {
+                    if (await call('deleteMessage', { chat_id, message_id: query.message.message_id }, undefined, true) !== true)
+                        throw new Error('deleteMessage not confirmed');
+                } catch (err) {
+                    if (!missingWorkMessage(err)) await call('sendMessage', { chat_id, text: 'Не удалось удалить сообщение.' }).catch(() => {});
+                }
+            }
             return true;
         }
         const id = typeof query?.data === 'string' && /^backup:cancel:([a-f0-9]{24})$/.exec(query.data)?.[1];
@@ -195,6 +204,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             const markup = { inline_keyboard: [[{ text: '❌', callback_data: `backup:cancel:${id}` }]] };
             const prompt = await call('sendMessage', { chat_id: chat, text: `${caption} ⏳`,
                 ...(thread > 0 ? { message_thread_id: thread } : {}),
+                ...(incoming.message_id > 0 ? { reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } } : {}),
                 reply_markup: markup });
             if (!Number.isSafeInteger(prompt?.message_id) || prompt.message_id <= 0) return false;
             const job = { controller, chat, user: cq.from?.id, message: prompt.message_id };

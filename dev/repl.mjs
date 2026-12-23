@@ -87,6 +87,12 @@ function tgRender(text) {
 globalThis.__tgdev = {
     role: ADMIN ? 'administrator' : 'member',
     onApi(method, params) {
+        if (process.env.LR_DEV_TRACE) {
+            const { document, media, ...rest } = params;
+            fs.appendFileSync(process.env.LR_DEV_TRACE, JSON.stringify({ method, params: rest,
+                file: (document ?? media?.media)?.filename, caption: media?.caption }) + '\n');
+        }
+        if (method === 'deleteMessage' && process.env.LR_PARITY_DELETE_FAIL) throw new BotApiError('injected delete rejection', 403);
         if (process.env.LR_BACKUP_FAIL && (
             method === 'sendDocument' && /-old\.ged$/.test(params.document?.filename || '')
             || process.env.LR_BACKUP_FAIL === 'all' && method === 'sendMessage'
@@ -105,6 +111,8 @@ globalThis.__tgdev = {
                 updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } };
             m.flat = flatButtons(m.markup);
             messages.push(m);
+            if (process.env.LR_DEV_TRACE) fs.appendFileSync(process.env.LR_DEV_TRACE,
+                JSON.stringify({ method: 'sent', message_id: n, text: params.text }) + '\n');
             console.log(`[${m.n}] sendMessage:${target ? ` (в ответ №${target.n})` : ''}`);
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             showButtons(m);
@@ -156,7 +164,8 @@ globalThis.__tgdev = {
             const n = replacing ? m.n : ++counter;
             const doc = (replacing ? params.media?.media : params.document) || {};
             const size = doc.bytes ? doc.bytes.length : 0;
-            const content = { text: `[файл ${doc.filename || '?'} (${size} байт)]`, entities: [], markup: params.reply_markup,
+            const caption = replacing ? params.media.caption : params.caption;
+            const content = { text: `[файл ${doc.filename || '?'} (${size} байт)]`, caption, entities: [], markup: params.reply_markup,
                 flat: flatButtons(params.reply_markup), document: doc };
             if (m) Object.assign(m, content);
             else messages.push({ n, ...content, updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } });
@@ -170,7 +179,6 @@ globalThis.__tgdev = {
                 fs.writeFileSync(p, doc.bytes);
                 console.log(`    → ${p}`);
             }
-            const caption = replacing ? params.media.caption : params.caption;
             if (caption) console.log('    caption: ' + caption);
             return { message_id: n, chat: { id: CHAT, type: CHAT_TYPE } };
         } else if (method === 'sendMediaGroup') {
@@ -336,7 +344,7 @@ const handle = async raw => {
         return {
             ...m.updateMsg,        // chat + автор (бот или пользователь)
             message_id: m.n,
-            text: m.text,
+            ...(m.document ? { caption: m.caption, document: { file_name: m.document.filename } } : { text: m.text }),
             entities: m.entities || [],
             reply_markup: m.markup,
         };

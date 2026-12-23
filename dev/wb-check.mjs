@@ -330,7 +330,7 @@ test('WB saves a plain event, searches without writing and routes replies to the
             return ok([]);
         }
         afterRestart.push([method, params]);
-        return ok({ message_id: 100 });
+        return ok(method === 'deleteMessage' ? true : { message_id: 100 });
     });
     assert.ok(afterRestart.some(([method, p]) => method === 'sendMessage' && /Имя 1963-09-27/.test(p.text)));
     assert.ok(afterRestart.some(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === 'tap' && p.text));
@@ -488,13 +488,13 @@ test('WB closes an active DNA export from the next poll and stops publishing fil
         }
         if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
         if (method === 'deleteMessage') { removed.push(params.message_id); if (params.message_id === 91) { closed = true; closedSignal.resolve(); } }
-        return ok({ message_id: 100 });
+        return ok(method === 'deleteMessage' ? true : { message_id: 100 });
     });
     assert.ok(abortedUpload);
     assert.equal(files.length, 1);
     assert.match(files[0], /\.ged$/);
     assert.deepEqual(removed.sort((a, b) => a - b), [90, 91, 100]);
-    assert.deepEqual(toasts.slice(-2), [['6', 'Выгрузка отменена'], ['5', 'закрыто']]);
+    assert.deepEqual(toasts.slice(-2), [['6', 'Выгрузка отменена'], ['5', 'Закрываю']]);
     assert.equal((await s.cursor()).offset, 7);
 });
 

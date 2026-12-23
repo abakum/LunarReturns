@@ -62,12 +62,15 @@ export default async function (cq, ctx) {
     const removePanel = async () => {
         if (!cq.message?.message_id || chatId == null) return false;
         try {
-            await api.deleteMessage({ chat_id: chatId, message_id: cq.message.message_id });
+            const result = await api.deleteMessage({ chat_id: chatId, message_id: cq.message.message_id });
+            if (ctx?.local && result !== true) throw new Error('deleteMessage not confirmed');
             return true;
         } catch (e) {
             if (missingWorkMessage(e)) return true;
             console.error('close panel:', e.message);
-            await answer('Не удалось удалить сообщение');
+            if (ctx?.local) {
+                await api.sendMessage({ chat_id: chatId, text: 'Не удалось удалить сообщение.' }).catch(() => {});
+            } else await answer('Не удалось удалить сообщение');
             return false;
         }
     };
@@ -162,9 +165,10 @@ export default async function (cq, ctx) {
         // «-+=» — родословная роспись -+= древа чата: ВСЕГДА файлом .ged.txt — правка
         // этого сообщения «⏳», файл ответом на него, потом ⏳ → невидимый
         // символ (sendFlatPack с key=null; клавиатура остаётся на сообщении)
+        if (ctx?.local) await answer('пачка древа чата');
         const markup = await startMarkup(cq.message.chat, await chatAdmin(cq.message.chat, cq.from?.id),
             chatId, await getSettings(chatId));
-        await answer("пачка древа чата");
+        if (!ctx?.local) await answer("пачка древа чата");
         await sendFlatPack(chatId, null, "", null,
             { edit: { message_id: cq.message.message_id, markup } }, ctx?.local);
         return;
@@ -272,9 +276,10 @@ export default async function (cq, ctx) {
             await answer('Только инициатор операции');
             return;
         }
+        if (ctx?.local) await answer(work ? 'Отменяю' : 'Закрываю');
         if (await removePanel()) {
             if (!work) await db.delete(focusView).where(and(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id))).run();
-            await answer(work ? 'работа отменена' : 'закрыто');
+            if (!ctx?.local) await answer(work ? 'работа отменена' : 'закрыто');
         }
         return;
     }
@@ -417,18 +422,26 @@ export default async function (cq, ctx) {
 
     // 🧬 — роспись всего чата, включая персоны без связей.
     if (data === "tree") {
-        const kb = cq.message.reply_markup;
+        if (ctx?.local) await answer('роспись древа чата');
+        const kb = cq.message.reply_markup ?? (ctx?.local ? startMarkup(cq.message.chat,
+            await chatAdmin(cq.message.chat, cq.from?.id), chatId, await getSettings(chatId)) : undefined);
         const timing = exportTiming();
         let status = 'error';
         try {
             const snapshot = await timed(timing, 'snapshot', () => flatRows(chatId));
             const pack = await timed(timing, 'pack', () => ctx?.local?.buildFlat
                 ? ctx.local.buildFlat(chatId, null) : chatFlatText(chatId, null, snapshot));
-            if (!pack.trim()) { status = 'empty'; await answer("древо пусто"); return; }
-            await answer("древо чата");
+            if (!pack.trim()) {
+                status = 'empty';
+                if (ctx?.local) await editText('Древо чата\n(древо пусто)', kb);
+                else await answer('древо пусто');
+                return;
+            }
+            if (!ctx?.local) await answer("древо чата");
             status = await sendGedPdf(chatId, undefined, "Древо чата", null, pack,
                 await getSettings(chatId), cq.message.message_id, kb, snapshot, undefined, timing, ctx?.local?.exportSignal, ctx?.local);
         } catch (e) {
+            if (ctx?.local?.exportSignal?.aborted) { status = 'closed'; return; }
             console.error("DNA export:", e);
             await editWorkText(chatId, cq.message.message_id, "💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
         } finally { timing?.finish(status); }

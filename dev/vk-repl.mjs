@@ -67,6 +67,7 @@ let attachmentEdits = 0;
 const trace = entry => {
     if (process.env.LR_VK_TRACE) fs.appendFileSync(process.env.LR_VK_TRACE, JSON.stringify(entry) + '\n');
 };
+let rejectedConfirmation = false;
 let cursor = 1, pollReply, bot, botClosed, closing = false;
 const updates = [], awaiting = new Map(), posted = new Set();
 const showTimings = process.env.LOG_VK_TIMINGS === '1';
@@ -158,10 +159,15 @@ const srv = http.createServer((req, res) => {
                 if (p.forward) { try { m.reply = 'д №' + JSON.parse(p.forward).conversation_message_ids[0]; } catch { /* — */ } }
                 if (p.reply_to) m.reply = 'д №' + p.reply_to;
                 msgs.push(m);
+                trace({ method: 'sent', message_id: m.cmid, global_id: m.mid, text: m.text });
                 showBot(m);
                 return json({ response: p.peer_ids ? [{ peer_id: m.peer, message_id: m.mid, conversation_message_id: m.cmid }] : m.mid });
             }
             if (method === 'messages.edit') {
+                if (process.env.LR_PARITY_CONFIRM_FAIL && !rejectedConfirmation && String(p.message).startsWith('Удалить все события чата?')) {
+                    rejectedConfirmation = true;
+                    return json({ error: { error_code: 100, error_msg: 'injected confirmation edit failure' } });
+                }
                 if (p.attachment && ++attachmentEdits === 1 && process.env.LR_EDIT_FAIL1)
                     return json({ error: { error_code: 100, error_msg: 'injected edit failure' } });
                 const cmid = Number(p.conversation_message_id);
@@ -190,6 +196,8 @@ const srv = http.createServer((req, res) => {
             if (method === 'messages.delete' && p.conversation_message_ids) {
                 const peer_id = Number(p.peer_id);
                 return json({ response: String(p.conversation_message_ids).split(',').map(Number).map(conversation_message_id => {
+                    if (process.env.LR_PARITY_DELETE_FAIL) return { peer_id, conversation_message_id,
+                        error: { code: 15, description: 'injected delete rejection' } };
                     const m = msgs.find(m => m.peer === peer_id && m.cmid === conversation_message_id && !m.deleted);
                     if (m) m.deleted = true;
                     return { peer_id, conversation_message_id, response: m ? 1 : 0 };
@@ -498,7 +506,9 @@ async function exec(line) {
         if (!msg) { console.log('ERROR: нет сообщения ' + m[1]); return; }
         if (LONG_POLL && msg.peer !== CHAT) return fail('Сообщение в другом чате');
         // цитата бота — from_id < 0 (реплай на бота связей не создаёт)
-        const replyMsg = { from_id: msg.fromBot ? -99 : USER, text: msg.text };
+        const replyMsg = { from_id: msg.fromBot ? -99 : USER, text: msg.text,
+            peer_id: msg.peer, conversation_message_id: msg.cmid, keyboard: msg.kb,
+            ...(msg.attachment ? { attachments: [{ type: 'doc', doc: {} }] } : {}) };
         await handleMessageText(m[2], replyMsg);
         return;
     }

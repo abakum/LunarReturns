@@ -1509,6 +1509,7 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
     try {
         const trace = { peer: peerId, cmid: o.conversation_message_id, event_id: o.event_id || o.id };
         const started = performance.now();
+        if (!focused) await answerEvent(o.event_id || o.id, o.user_id, peerId, 'роспись древа чата');
         await timing.measure('progress', () => showProgress());
         if (!isCurrent()) {
             if (activeDnaExports.get(id) === control) activeDnaExports.delete(id);
@@ -1519,7 +1520,6 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         const pack = await timing.measure('pack', () => lease.step(heroKey ? 'focus' : 'flat'));
         if (control.signal.aborted) { lease.release(); return; }
         if (!focused) {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, pack.trim() ? 'роспись древа чата' : 'древо пусто');
             if (!pack.trim()) {
                 status = 'empty';
                 await editProgress(head + '\n(древо пусто)');
@@ -1790,45 +1790,34 @@ async function answerEvent(eventId, userId, peerId, text) {
 async function deleteByCmid(peerId, cmid) {
     if (!cmid) {
         console.log("deleteByCmid: нет cmid");
-        return false;
+        return 'failed';
     }
+    let wiped = false;
     if (peerId >= 2000000000) {
-        let wiped = false;
         try {
-            await vkApi("messages.edit", {
+            const result = await vkApi("messages.edit", {
                 peer_id: peerId, conversation_message_id: cmid,
                 message: helpText(getSettings(peerId)), keyboard: JSON.stringify({ inline: true, buttons: [] })
             });
-            console.log("message edit: затёрто", cmid);
-            wiped = true;
+            wiped = result === 1 || result === true;
+            if (wiped) console.log("message edit: затёрто", cmid);
         } catch (e) {
             console.error("message edit:", e.message); // уже удалено — ок
         }
-        try {
-            const res = await vkApi("messages.delete", {
-                peer_id: peerId, conversation_message_ids: cmid, delete_for_all: 1
-            });
-            console.log("message delete", cmid, "->", JSON.stringify(res).slice(0, 200));
-        } catch (e) {
-            console.error("message delete:", e.message);
-        }
-        return wiped;
     }
     try {
         const res = await vkApi("messages.delete", {
             peer_id: peerId, conversation_message_ids: cmid, delete_for_all: 1
         });
-        const item = Array.isArray(res) ? res[0] : null;
-        if (item && item.error) {
-            console.log("message delete", cmid, "->", item.error.code, item.error.description);
-            return false;
-        }
+        const item = Array.isArray(res) ? res.find(row => row.peer_id === peerId && row.conversation_message_id === cmid) : null;
         console.log("message delete", cmid, "->", JSON.stringify(res).slice(0, 200));
-        return true;
+        if (res === 1 || res === true || !item?.error && (item?.response === 1 || item?.response === true)) return 'deleted';
+        if (/already deleted|message (?:is )?not found|message does not exist/i.test(item?.error?.description ?? '')) return 'missing';
     } catch (e) {
         console.error("message delete:", e.message);
-        return false;
+        if (/already deleted|message (?:is )?not found|message does not exist/i.test(e.message)) return 'missing';
     }
+    return wiped ? 'keyboard_removed' : 'failed';
 }
 
 // ---- очередь отправки: flood control (ошибка 9) при массовом импорте ----
@@ -2666,10 +2655,10 @@ async function replaceWithGedcom(peerId, g, origin, importId, measure = (_stage,
     sq().exec("BEGIN");
     try {
         if (importId && !gedImports().consume(peerId, importId)) throw new Error('Import request superseded');
-        const r = importGedcom(peerId, g);
+        const head = treeReport(importGedcom(peerId, g));
         sq().exec("COMMIT");
         status = 'ok';
-        return { ok: true, head: treeReport(r) };
+        return { ok: true, head };
     } catch (e) {
         sq().exec("ROLLBACK");
         throw e;
@@ -2729,7 +2718,7 @@ function splitText(text) {
 }
 
 // ответ на кнопку — правка исходного «/»-сообщения, при ошибке — новое сообщение
-async function editOrigin(o, text, kb) {
+async function editOrigin(o, text, kb, bound = false) {
     try {
         await vkApi("messages.edit", {
             peer_id: o.peer_id, conversation_message_id: o.conversation_message_id,
@@ -2737,8 +2726,11 @@ async function editOrigin(o, text, kb) {
         });
     } catch (e) {
         console.error("editOrigin:", e.message, "— отправляю сообщением");
-        await messagesSend(o.peer_id, text, 0, 0, kb);
+        await messagesSend(o.peer_id, bound ? 'Не удалось открыть подтверждение. Повторите команду.' : text,
+            0, o.conversation_message_id, bound ? undefined : kb);
+        return false;
     }
+    return true;
 }
 
 // правка исходного сообщения с вложением-файлом (текст не меняется):
