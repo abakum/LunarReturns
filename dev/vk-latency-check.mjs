@@ -306,7 +306,10 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
     const published = await s.wait('backup_publish', e => e.publish === 'lost', 60000);
     assert.deepEqual(s.people(A), ['Old Person']);
     await s.push();
-    await s.wait('backup_publish', e => e.publish === 'unchanged', 15000);
+    const retryProgress = await s.wait('text_edit', e => e.index > published.index && e.cmid === m.cmid && /⏳\.+$/.test(e.text));
+    assert.ok(retryProgress.keyboard.buttons.flat().some(button => button.action.label === '❌'));
+    await s.wait('attachment_edit', e => e.index > retryProgress.index && e.cmid === m.cmid
+        && e.attachments.includes(published.attachment), 15000);
     await s.handler('handler_done', A, 2);
     assert.deepEqual(s.people(A), ['New Person']);
     const uploads = s.log.filter(e => e.kind === 'upload' && upload(e));
@@ -317,9 +320,11 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
     }
     assert.deepEqual(s.log.filter(e => e.kind === 'backup_save').map(e => e.file), [uploads[3].file, uploads[3].file]);
     const edits = s.log.filter(e => e.kind === 'text_edit' && e.attachment === published.attachment);
-    assert.equal(edits.length, 1);
-    assert.equal(edits[0].cmid, m.cmid);
-    assert.deepEqual(edits[0].keyboard.buttons, []);
+    assert.equal(edits.length, 2);
+    for (const edit of edits) {
+        assert.equal(edit.cmid, m.cmid);
+        assert.deepEqual(edit.keyboard.buttons, []);
+    }
     await tap(m, 'stale');
     assert.equal((await s.wait('toast', e => e.event_id === 'stale')).text, 'работа уже завершена');
 

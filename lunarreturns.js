@@ -2629,6 +2629,7 @@ async function sendTreeBackup(peerId, origin, measure = (_stage, run) => run()) 
                     signal.throwIfAborted();
                     if (lostWorkerIndicator(e)) throw e;
                     console.error('backup publish:', e.message);
+                    await progress?.(true);
                     await delay(10000, undefined, { signal });
                 }
             }

@@ -354,6 +354,9 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             for (const part of parts.slice(1)) await messagesSend(peerId, part);
         });
         console.log("ged replace:", r.head, "peer", peerId);
+        } catch (error) {
+            if (status !== 'ok') throw error;
+            console.error('Импорт завершён, но не удалось отправить итог:', error.message);
         } finally { finish(status); }
         return;
     }

@@ -84,15 +84,26 @@ function tgRender(text) {
     return { text: plain, entities };
 }
 
+let backupRetried = false;
 globalThis.__tgdev = {
     role: ADMIN ? 'administrator' : 'member',
     onApi(method, params) {
         if (process.env.LR_DEV_TRACE) {
             const { document, media, ...rest } = params;
             fs.appendFileSync(process.env.LR_DEV_TRACE, JSON.stringify({ method, params: rest,
-                file: (document ?? media?.media)?.filename, caption: media?.caption }) + '\n');
+                file: (document ?? media?.media)?.filename, caption: media?.caption,
+                base64: (document ?? media?.media)?.bytes && Buffer.from((document ?? media?.media).bytes).toString('base64') }) + '\n');
         }
         if (method === 'deleteMessage' && process.env.LR_PARITY_DELETE_FAIL) throw new BotApiError('injected delete rejection', 403);
+        if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_REJECT
+            && params.media?.media?.filename?.endsWith('-old.ged')) throw new BotApiError('injected backup rejection', 403);
+        if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_RETRY && !backupRetried
+            && params.media?.media?.filename?.endsWith('-old.ged')) {
+            backupRetried = true;
+            throw new BotApiError('injected temporary backup failure', 502);
+        }
+        if (process.env.LR_PARITY_REPORT_FAIL && ['editMessageText', 'sendMessage'].includes(method)
+            && /^✅ древо:/.test(params.text)) throw new BotApiError('injected report rejection', 403);
         if (process.env.LR_BACKUP_FAIL && (
             method === 'sendDocument' && /-old\.ged$/.test(params.document?.filename || '')
             || process.env.LR_BACKUP_FAIL === 'all' && method === 'sendMessage'
@@ -205,6 +216,7 @@ globalThis.__tgdev = {
 const messageHandler = (await import(path.join(ROOT, 'tgcloud/handlers/message.js'))).default;
 const callbackHandler = (await import(path.join(ROOT, 'tgcloud/handlers/callback_query.js'))).default;
 const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPollingHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs, platform: WB ? 'wb' : 'tg',
+    ...(process.env.LR_PARITY_BACKUP_RETRY ? { wait: async () => {} } : {}),
     async call(method, body) {
         let params = body;
         if (body instanceof FormData) {
@@ -249,16 +261,17 @@ const dump = () => {
     }
 };
 
-const press = async (n, m, uid) => {
+let lastTap;
+const press = async (n, m, uid, replay) => {
     const msg = messages.find(x => x.n === n);
     const btn = msg && msg.flat[m - 1];
-    if (!btn) { console.log(`ERROR: нет кнопки [${n}.${m}]`); return; }
-    const cq = {
-        id: String(++updSeq),
+    if (replay ? !lastTap : !btn) { console.log(`ERROR: нет кнопки [${n}.${m}]`); return; }
+    const cq = { ...(replay ? lastTap : {
         from: { id: uid || 1, first_name: 'dev' },
         data: btn.data,
         message: { chat: { id: CHAT, type: CHAT_TYPE }, message_id: n, text: msg.text, entities: msg.entities || [], reply_markup: msg.markup },
-    };
+    }), id: String(++updSeq) };
+    lastTap = cq;
     try {
         await dispatch({ update_id: updSeq, callback_query: cq });
     } catch (e) {
@@ -274,6 +287,7 @@ console.log(`${WB ? 'wbdev' : 'tgdev'}: chat=${CHAT} (${role}), db=${path.relati
 console.log('Ввод: текст | /N M [uID] — кнопка (можно от другого участника) | >N текст — ответ на сообщение N (бота или твой) | !ged путь — дроп .ged-файла | !txt путь [>N] — дроп пачки (можно ответом на N) | !dump — база | Ctrl-C — выход\n');
 
 const handle = async raw => {
+    if (raw === '!wait-dna') return; // Local TG/WB dispatch already waits for the export.
     const input = String(raw || '').replace(/\\n/g, '\n').trim();
     if (!input) return;
     if (input === '!dump') { dump(); return; }
@@ -332,6 +346,7 @@ const handle = async raw => {
         catch (e) { console.log('ERROR:', e.message); }
         return;
     }
+    if (input === '!retap') return press(0, 0, undefined, true);
     const bm = input.match(/^\/(\d+)\s+(\d+)(?:\s+u(\d+))?$/);
     if (bm) {
         await press(Number(bm[1]), Number(bm[2]), bm[3] ? Number(bm[3]) : 0);

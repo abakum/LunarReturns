@@ -68,6 +68,8 @@ const trace = entry => {
     if (process.env.LR_VK_TRACE) fs.appendFileSync(process.env.LR_VK_TRACE, JSON.stringify(entry) + '\n');
 };
 let rejectedConfirmation = false;
+let backupRetried = false;
+let lastDna;
 let cursor = 1, pollReply, bot, botClosed, closing = false;
 const updates = [], awaiting = new Map(), posted = new Set();
 const showTimings = process.env.LOG_VK_TIMINGS === '1';
@@ -136,6 +138,8 @@ const srv = http.createServer((req, res) => {
         trace({ method, params: p });
         if (RAW) console.log('>> vk', method, JSON.stringify(p).slice(0, 160));
         try {
+            if (process.env.LR_PARITY_REPORT_FAIL && ['messages.edit', 'messages.send'].includes(method)
+                && /^✅ древо:/.test(p.message)) return json({ error: { error_code: 15, error_msg: 'injected report rejection' } });
             if (process.env.LR_BACKUP_FAIL === 'all' && method === 'messages.send'
                 && String(p.message).startsWith('🧬 Резерв прежнего дерева'))
                 return json({ error: { error_code: 100, error_msg: 'injected backup text failure' } });
@@ -164,6 +168,12 @@ const srv = http.createServer((req, res) => {
                 return json({ response: p.peer_ids ? [{ peer_id: m.peer, message_id: m.mid, conversation_message_id: m.cmid }] : m.mid });
             }
             if (method === 'messages.edit') {
+                if (process.env.LR_PARITY_BACKUP_RETRY && !backupRetried && p.attachment && p.message === '🧬 Резерв прежнего дерева') {
+                    backupRetried = true;
+                    return json({ error: { error_code: 10, error_msg: 'injected temporary backup failure' } });
+                }
+                if (process.env.LR_PARITY_BACKUP_REJECT && p.attachment && p.message === '🧬 Резерв прежнего дерева')
+                    return json({ error: { error_code: 909, error_msg: 'Cannot edit this message' } });
                 if (process.env.LR_PARITY_CONFIRM_FAIL && !rejectedConfirmation && String(p.message).startsWith('Удалить все события чата?')) {
                     rejectedConfirmation = true;
                     return json({ error: { error_code: 100, error_msg: 'injected confirmation edit failure' } });
@@ -270,6 +280,10 @@ if (LONG_POLL) {
     bot.on('error', fail);
     bot.stderr.pipe(process.stderr, { end: false });
     readline.createInterface({ input: bot.stdout }).on('line', line => {
+        if (line.startsWith('DNA export timing: ')) {
+            const entry = JSON.parse(line.slice('DNA export timing: '.length));
+            if (lastDna && entry.stage === 'total' && entry.status !== 'start' && entry.callback === lastDna.id) lastDna.resolve();
+        }
         if (!line.startsWith('vk timing ') || showTimings) console.log(line);
         if (!line.startsWith('vk timing ')) return;
         const e = JSON.parse(line.slice('vk timing '.length));
@@ -337,15 +351,20 @@ async function handleMessageText(text, replyMsg = null, attachments) {
     } catch (e) { fail(e); }
 }
 
-async function tap(m, btn, uid) {
+let lastTap;
+async function tap(m, btn, uid, replay) {
     const flat = [];
-    try { JSON.parse(m.kb).buttons.forEach(r => r.forEach(b => flat.push(b))); } catch { return fail('нет клавиатуры'); }
+    if (!replay) {
+        try { JSON.parse(m.kb).buttons.forEach(r => r.forEach(b => flat.push(b))); } catch { return fail('нет клавиатуры'); }
+    }
     const b = flat[btn - 1];
-    if (!b) return fail(`нет кнопки [${num(m)}.${btn}]`);
-    console.log(`--- тап [${num(m)}.${btn}]`, b.action.label, uid && uid !== USER ? '(u' + uid + ')' : '');
+    if (replay ? !lastTap : !b) return fail('нет кнопки для нажатия');
+    if (!replay) console.log(`--- тап [${num(m)}.${btn}]`, b.action.label, uid && uid !== USER ? '(u' + uid + ')' : '');
     try {
-        const event = { peer_id: CHAT, user_id: uid || USER, event_id: 'e' + Math.random(),
-            conversation_message_id: m.cmid, payload: b.action.payload };
+        const event = { ...(replay ? lastTap : { peer_id: CHAT, user_id: uid || USER,
+            conversation_message_id: m.cmid, payload: b.action.payload }), event_id: 'e' + Math.random() };
+        lastTap = event;
+        if (LONG_POLL && b?.action.label === '🧬') lastDna = { id: event.event_id, ...Promise.withResolvers() };
         if (LONG_POLL) return await enqueue('message_event', event);
         await Promise.race([
             T.dispatch('message_event', event),
@@ -387,7 +406,8 @@ async function dropFile(kind, file, replyNum) {
     } catch (e) { fail(e); }
 }
 
-const hang = () => new Promise((_, rj) => setTimeout(() => rj(new Error('обработчик не завершился за 10с')), 10000).unref());
+const hang = () => new Promise((_, rj) => setTimeout(() => rj(new Error('обработчик не завершился')),
+    process.env.LR_PARITY_BACKUP_RETRY ? 20000 : 10000).unref());
 
 console.log('vk-repl: chat=' + CHAT + (ADMIN ? ' (админ)' : ' (участник)'), 'user=' + USER, 'db=' + DB_FILE);
 console.log('Ввод: текст | /N M [uID] — кнопка | >N текст — ответ | !ged путь | !txt путь [>N] | !dump | !daily | !date ГГГГ-ММ-ДД [hh] | Ctrl-C — выход');
@@ -451,6 +471,10 @@ async function exec(line) {
     // !wait N — пауза N мс: досидеть fire-and-forget хвосты (sendGedArtifacts
     // строит файлы асинхронно, пайп-скрипт без паузы закрывает сервер раньше
     // выгрузки — ECONNREFUSED 127.0.0.1:PORT в логе)
+    if (line === '!wait-dna') {
+        if (lastDna) await Promise.race([lastDna.promise, hang()]);
+        return;
+    }
     if (m = line.match(/^!wait\s+(\d+)$/)) {
         await new Promise(r => setTimeout(r, Number(m[1])));
         return;
@@ -491,6 +515,7 @@ async function exec(line) {
         return;
     }
     if (!m) {}
+    if (line === '!retap') return tap(null, 0, undefined, true);
     // /N M [uID] — тап
     if (m = line.match(/^\/(\d+)\s+(\d+)(?:\s+(\d+))?$/)) {
         const msg = msgs[Number(m[1]) - 1];

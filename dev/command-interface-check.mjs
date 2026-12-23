@@ -5,16 +5,22 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { createStore } from '../tgcloud/lib/local-sqlite.cjs';
 
 const platforms = { vk: ['dev/vk-repl.mjs', '--long-poll'],
     tg: ['dev/repl.mjs', '--local', '--private'], wb: ['dev/repl.mjs', '--wb', '--private'] };
 
-async function run(t, platform, input, options = {}) {
+async function run(t, platform, input, options = {}, group) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-command-interface-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const file = join(dir, 'trace.jsonl'), dbPath = join(dir, 'bot.db');
-    const output = execFileSync(process.execPath, [...platforms[platform], '--fresh'], {
-        cwd: new URL('../', import.meta.url), input, encoding: 'utf8', timeout: 20000,
+    if (group) {
+        const store = createStore(dbPath);
+        try { store.qr("INSERT INTO lr_group_access(chat_id,status) VALUES (?,'approved')", group); }
+        finally { store.close(); }
+    }
+    const output = execFileSync(process.execPath, [...platforms[platform], ...(group ? ['--chat', String(group)] : ['--fresh'])], {
+        cwd: new URL('../', import.meta.url), input, encoding: 'utf8', timeout: 30000,
         env: { ...process.env, LR_DB: dbPath, LR_TG_LOCAL_DEV_DB: dbPath, LR_WB_DEV_DB: dbPath,
             LR_VK_TRACE: file, LR_DEV_TRACE: file, LR_VKOFF: '742', ...options },
     });
@@ -38,10 +44,19 @@ test('VK does not move an ID-bound confirmation onto a fallback message', async 
     } finally { db.close(); }
 });
 
+test('VK reports a failed delete even when the group keyboard was removed', async t => {
+    const { sent, call } = await run(t, 'vk', '/\n/2 4\n', { LR_PARITY_DELETE_FAIL: '1' }, 2000000001);
+    const toast = call(['messages.sendMessageEventAnswer'], ({ params }) => /Закрываю/.test(params.event_data));
+    const edit = call(['messages.edit'], ({ params }) => JSON.parse(params.keyboard ?? '{}').buttons?.length === 0);
+    const deletion = call(['messages.delete'], () => true);
+    assert.ok(toast >= 0 && toast < edit && edit < deletion);
+    assert.ok(sent('Клавиатура убрана, но сообщение удалить не удалось.'));
+});
+
 for (const platform of Object.keys(platforms)) {
     test(`${platform}: quoted import, backup before result, bell and unsuccessful search`, async t => {
         const { trace, sent, call, dbPath } = await run(t, platform,
-            '/bell\nАнна 1970-01-07\n!txt dev/fixtures/Romanov_family.ged.txt\n/6 2\n/bell\n/НетТакойЗаписи\n');
+            '/bell\nАнна 1970-01-07\n!txt dev/fixtures/Romanov_family.ged.txt\n/6 2\n!retap\n/bell\n/НетТакойЗаписи\n');
         const prompt = sent('📄 Файл '), backup = sent('🧬 Резерв прежнего дерева ⏳');
         const send = text => call(['messages.send', 'sendMessage'], ({ params }) => (params.message ?? params.text).startsWith(text));
         const quote = ({ params }) => params.reply_parameters?.message_id ?? Number(params.reply_to ?? JSON.parse(params.forward ?? '{}').conversation_message_ids?.[0]);
@@ -55,6 +70,10 @@ for (const platform of Object.keys(platforms)) {
             params.attachment && /^🧬 Резерв/.test(params.message) || /-old\.ged$/.test(file ?? ''));
         const result = edit(prompt.message_id, /древо: персон 57, семей 13, детей 43/);
         assert.ok(toast >= 0 && toast < progress && progress < published && published < result);
+        assert.ok(call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) =>
+            /запрос устарел или недоступен/i.test(params.event_data ?? params.text)) > result);
+        assert.equal(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method)
+            && /^Идёт замена/.test(row.params.message ?? row.params.text)).length, 1);
         const markup = trace[result].params.reply_markup ?? JSON.parse(trace[result].params.keyboard ?? '{}');
         assert.deepEqual(markup.inline_keyboard ?? markup.buttons, []);
         const bell = trace.filter(row => row.method === 'sent' && row.text.startsWith('🔔⏳')).at(-1);
@@ -68,6 +87,83 @@ for (const platform of Object.keys(platforms)) {
             assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 57);
             assert.equal(db.prepare('SELECT count(*) AS n FROM lr_import').get().n, 0);
         } finally { db.close(); }
+    });
+
+    test(`${platform}: rejected backup leaves the original tree intact`, async t => {
+        const { trace, sent, dbPath } = await run(t, platform,
+            'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n', { LR_PARITY_BACKUP_REJECT: '1' });
+        const prompt = sent('🧬 Файл ');
+        assert.ok(trace.some(({ method, params }) => ['messages.edit', 'editMessageText'].includes(method)
+            && Number(params.conversation_message_id ?? params.message_id) === prompt.message_id
+            && /прежнее дерево цело/.test(params.message ?? params.text)));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try { assert.deepEqual(db.prepare('SELECT name FROM indi').all().map(row => row.name), ['Анна']); }
+        finally { db.close(); }
+    });
+
+    test(`${platform}: lost import report cannot cause the same import to run twice`, async t => {
+        const { trace, dbPath } = await run(t, platform,
+            'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n!retap\n', { LR_PARITY_REPORT_FAIL: '1' });
+        const text = row => row.params?.message ?? row.params?.text ?? '';
+        assert.equal(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method) && /^Идёт замена/.test(text(row))).length, 1);
+        assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method) && /^✅ древо:/.test(text(row))));
+        assert.ok(trace.some(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
+            && /запрос устарел или недоступен/i.test(row.params.event_data ?? row.params.text)));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 7);
+            assert.equal(db.prepare('SELECT count(*) AS n FROM lr_import').get().n, 0);
+        } finally { db.close(); }
+    });
+
+    test(`${platform}: a temporary backup refusal retries in the same panel before replacement`, async t => {
+        const { trace, sent, dbPath } = await run(t, platform, 'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n',
+            { LR_PARITY_BACKUP_RETRY: '1' });
+        const backup = sent('🧬 Резерв прежнего дерева ⏳');
+        const publish = trace.map((row, i) => ({ ...row, i })).filter(row =>
+            row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего дерева'
+            || row.method === 'editMessageMedia' && row.file?.endsWith('-old.ged'));
+        assert.equal(publish.length, 2);
+        assert.ok(publish.every(row => [backup.message_id, backup.global_id].includes(Number(row.params.conversation_message_id ?? row.params.message_id))));
+        const resultIndex = trace.findIndex(row => /^✅ древо:/.test(row.params?.text ?? row.params?.message ?? ''));
+        assert.ok(resultIndex > publish.at(-1).i);
+        const points = trace.slice(0, publish.at(-1).i).filter(({ method, params }) => ['messages.edit', 'editMessageText'].includes(method)
+            && [backup.message_id, backup.global_id].includes(Number(params.conversation_message_id ?? params.message_id))
+            && /⏳\.+$/.test(params.message ?? params.text));
+        assert.ok(points.length > 0, 'retry or worker must show actual progress on the backup panel');
+        for (const { params } of points) {
+            const kb = params.reply_markup ?? JSON.parse(params.keyboard ?? '{}');
+            assert.ok((kb.inline_keyboard ?? kb.buttons).flat().some(button => (button.text ?? button.action.label) === '❌'));
+        }
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 7); }
+        finally { db.close(); }
+    });
+
+    test(`${platform}: ambiguous search and unresolved export reply never change or export the tree`, async t => {
+        const { trace, dbPath } = await run(t, platform,
+            'Анна 1970-01-07\nАнна 1980-01-07\n/Анна\n/\n>8 /html1\n');
+        assert.ok(trace.some(row => ['messages.send', 'sendMessage'].includes(row.method)
+            && /Не удалось найти цитируемую запись/.test(row.params.message ?? row.params.text)));
+        assert.ok(trace.some(row => ['messages.send', 'sendMessage'].includes(row.method)
+            && /Анна 1970-01-07[^]*Анна 1980-01-07|Анна 1980-01-07[^]*Анна 1970-01-07/.test(row.params.message ?? row.params.text)));
+        assert.ok(!trace.some(row => row.file || row.method === 'upload'));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try { assert.deepEqual(db.prepare('SELECT birt_d FROM indi ORDER BY birt_d').all().map(row => row.birt_d), ['1970-01-07', '1980-01-07']); }
+        finally { db.close(); }
+    });
+
+    test(`${platform}: empty bell keeps the help panel and does not change settings`, async t => {
+        const { sent, trace, dbPath } = await run(t, platform, '/\n/2 2\n');
+        const panel = sent('Отправьте событие');
+        const callbacks = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method));
+        assert.equal(callbacks.length, 1);
+        assert.match(callbacks[0].params.event_data ?? callbacks[0].params.text, /событий нет/i);
+        assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
+            && [panel.message_id, panel.global_id].includes(Number(row.params.message_id ?? row.params.conversation_message_id))));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try { assert.equal(db.prepare('SELECT count(*) AS n FROM settings').get().n, 0); }
+        finally { db.close(); }
     });
 
     test(`${platform}: close acknowledges before deletion and reports API refusal`, async t => {
@@ -122,6 +218,25 @@ for (const platform of Object.keys(platforms)) {
         assert.ok(edits.some(({ params }) => /^1 Анна 1970-01-07\nАнна 1970-01-07/.test(params.text ?? params.message)));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try { assert.deepEqual(db.prepare('SELECT name FROM indi').all().map(row => row.name), ['Анна']); }
+        finally { db.close(); }
+    });
+
+    test(`${platform}: DNA exports distinguish chat scope from focus and flat branch`, async t => {
+        const { trace, dbPath } = await run(t, platform,
+            '-Анна 1970-01-07\\n--Борис 2000-01-07\nПосторонний 1960-01-07\n/gedcom1\n/\n/8 3\n!wait-dna\n/Анна\n/11 4\n!wait-dna\n/11 5\n');
+        const ged = trace.filter(row => row.base64 && /\.ged(?:"|$)/.test(row.file ?? row.body ?? ''))
+            .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
+        assert.equal(ged.length, 2);
+        assert.match(ged[0], /1 NAME Посторонний/);
+        assert.match(ged[1], /1 NAME Анна/);
+        assert.doesNotMatch(ged[1], /1 NAME Посторонний/);
+        const branch = trace.filter(row => row.base64 && /\.ged\.txt(?:"|$)/.test(row.file ?? row.body ?? ''))
+            .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
+        assert.ok([...branch, ...trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method))
+            .map(row => row.params.text ?? row.params.message ?? '')].some(text =>
+            /^-Анна/m.test(text) && /^--Борис/m.test(text) && !text.includes('Посторонний')));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 3); }
         finally { db.close(); }
     });
 }
