@@ -80,7 +80,7 @@ async function reportStartup(db, allowed, send, log = console) {
             LEFT JOIN indi w ON w.chat=f.chat AND w.xref=f.wife
             WHERE f.marr_d IS NOT NULL AND (h.name IS NOT NULL OR w.name IS NOT NULL)`).all();
         for (const [chat, records] of Map.groupBy(rows, row => row.chat)) {
-            if (!allowed(chat)) continue;
+            if (!await allowed(chat)) continue;
             const duplicates = conflicts(records);
             if (!duplicates.length) continue;
             try { for (const part of reportParts(report(duplicates))) await send(chat, part); }

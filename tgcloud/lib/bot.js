@@ -1913,7 +1913,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             return measure('viewer_build', () => exportViewer(chatId, g, publicKey, anchor, radius, s, model, options));
         };
         if (overflow) await send('роспись', async () => {
-            const filePack = privacy ? await chatFlatText(chatId, keys, snapshot, privacy) : pack;
+            const filePack = privacy ? await (local?.buildFlat ? local.buildFlat(chatId, keys, false, true) : chatFlatText(chatId, keys, snapshot, privacy)) : pack;
             return new InputFile(enc.encode('\uFEFF' + filePack), base + '.ged.txt', { type: 'text/plain' });
         });
         if (s.gedcom) await send('GEDCOM', async () => new InputFile(enc.encode(await getGed()), base + '.ged', { type: 'text/plain' }));
@@ -2143,10 +2143,12 @@ export async function importGedcom(chatId, g) {
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
 export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish) {
     if (!(await indiRows(chatId)).length) return true;
-    const g = await measure('backup_build', () => gedcomText(chatId));
     const base = fileBaseOf("Гедком-древо чата");
-    const document = new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
-    if (publish) return measure('backup_upload_publish', () => publish(chatId, document, '🧬 Резерв прежнего дерева'), result => result === true);
+    const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
+    if (publish) return measure('backup_panel', () => publish(chatId, async build => asFile(await measure('backup_build', async () =>
+        build(await getSettings(chatId)))), '🧬 Резерв прежнего дерева', measure), result => result === true);
+    const g = await measure('backup_build', () => gedcomText(chatId));
+    const document = asFile(g);
     try {
         const sent = await measure('backup_upload_publish', () => api.sendDocument({
             chat_id: chatId,
@@ -2211,7 +2213,7 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
 // (>4000) — файлом «.ged.txt» (как tailDoc). Роспись радиуса — ВСЕГДА файлом:
 // ⏳ на панели (origin.edit) либо на отдельном сообщении команды.
 // Файлы — строгими ответами на эту цель; после выдачи сохраняется метка для цитаты.
-export async function sendFlatPack(chatId, key, head, message, origin = null) {
+export async function sendFlatPack(chatId, key, head, message, origin = null, local) {
     const prefix = head ? head + "\n" : "";
     const loading = prefix + "-+=⏳";
     const work = origin?.edit ? null : await startWork(chatId, message, loading);
@@ -2220,7 +2222,8 @@ export async function sendFlatPack(chatId, key, head, message, origin = null) {
     if (!work && !(await edit(loading))) return;
     const reply_parameters = { message_id: holdId, allow_sending_without_reply: false };
     try {
-    const pack = key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
+    const pack = local?.buildFlat ? await local.buildFlat(chatId, key, key !== null)
+        : key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
     if (!pack) { await edit(prefix + (key === null ? "связей пока нет" : "ветвь пуста")); return; }
     if (key === null) {
         const artifacts = chatFlatArtifacts(pack);

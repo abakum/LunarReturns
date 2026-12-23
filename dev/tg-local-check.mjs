@@ -29,27 +29,36 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
     const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
         message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
-    const run = async ({ updates = [], botId = 123, webhook = '', database = file } = {}) => {
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document } = {}) => {
         const stop = new AbortController();
         let batch = updates;
         const mock = async (url, options) => {
+            if (document && url.includes('/file/')) return new Response(document);
             const method = url.split('/').at(-1);
             const body = options.body instanceof FormData ? Object.fromEntries(options.body) : JSON.parse(options.body);
             if (method === 'getMe') return ok({ id: botId, username: 'test_bot' });
             if (method === 'getWebhookInfo') return ok({ url: webhook });
+            if (method === 'getFile') return ok({ file_path: 'import.ged' });
             if (method === 'getUpdates') {
                 offsets.push(body.offset);
-                if (!batch.length && updates.some(update => update.message?.text === '/gedcom')
-                    && !replies.some(([method]) => method === 'editMessageMedia')) {
-                    await new Promise(resolve => options.signal.aborted ? resolve() : options.signal.addEventListener('abort', resolve, { once: true }));
-                    options.signal.throwIfAborted();
+                if (!batch.length && next) {
+                    const later = await next(body.offset);
+                    if (later) return ok(later);
                 }
-                if (!batch.length) stop.abort();
+                if (!batch.length) {
+                    const reader = new DatabaseSync(database, { readOnly: true });
+                    try {
+                        const pending = reader.prepare('SELECT count(*) AS n FROM lr_inbox');
+                        while (!options.signal.aborted && pending.get().n) await new Promise(resolve => setTimeout(resolve, 5));
+                    } finally { reader.close(); }
+                    if (!options.signal.aborted) stop.abort();
+                }
                 const result = batch;
                 batch = [];
                 return ok(result);
             }
             replies.push([method, body]);
+            await onReply?.(method, body);
             return ok({ message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
         };
         t.mock.method(globalThis, 'fetch', mock);
@@ -157,4 +166,23 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     assert.equal(doc?.chat_id, '11');
     assert.equal(JSON.parse(doc.media).media, 'attach://file');
     assert.match(await doc.file.text(), /0 HEAD/);
+
+    const prompt = Promise.withResolvers(), publishing = Promise.withResolvers(), other = Promise.withResolvers();
+    const order = [];
+    await run({ updates: [{ update_id: 28, message: { ...message(28, 11, undefined).message,
+        document: { file_id: 'file', file_name: 'tree.ged' } } }],
+    document: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR',
+    async next(offset) {
+        if (offset === 29) return [{ update_id: 29, callback_query: await prompt.promise }];
+        if (offset === 30) { await publishing.promise; return [message(30, 11, 'После 2000-01-07'), message(31, 22, '/')]; }
+    }, async onReply(method, body) {
+        if (method === 'sendMessage' && body.text.startsWith('🧬 Файл')) prompt.resolve({ id: 'replace', from: { id: 11 },
+            data: body.reply_markup.inline_keyboard[0][1].callback_data,
+            message: { message_id: 100 + replies.length, chat: { id: 11, type: 'private' } } });
+        if (method === 'editMessageMedia') { publishing.resolve(); await other.promise; }
+        if (method === 'sendMessage' && body.chat_id === 22) { order.push('other chat'); other.resolve(); }
+        if (method === 'editMessageText' && body.text.startsWith('✅')) order.push('replacement');
+        if (method === 'sendMessage' && body.text.startsWith('После')) order.push('same chat');
+    } });
+    assert.deepEqual(order, ['other chat', 'replacement', 'same chat']);
 });

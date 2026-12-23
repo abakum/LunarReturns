@@ -56,6 +56,7 @@ export default async function (cq, ctx) {
         }
     }
     const cardMarkup = (markup, radius = card?.radius) => card ? cards.pollingMarkup(markup, { ...card, radius }) : markup;
+    ctx?.local?.activateExport?.();
     const editMarkup = markup =>
         api.editMessageReplyMarkup({ chat_id: chatId, message_id: cq.message.message_id, reply_markup: markup }).catch(() => {});
     const removePanel = async () => {
@@ -165,7 +166,7 @@ export default async function (cq, ctx) {
             chatId, await getSettings(chatId));
         await answer("пачка древа чата");
         await sendFlatPack(chatId, null, "", null,
-            { edit: { message_id: cq.message.message_id, markup } });
+            { edit: { message_id: cq.message.message_id, markup } }, ctx?.local);
         return;
     }
 
@@ -177,7 +178,7 @@ export default async function (cq, ctx) {
             return;
         }
     }
-    if (deleteTap && (!deleteTap[2] || !localDelete.match(chatId, deleteTap[2], cq.message.message_id, cq.from?.id, GED_TTL))) {
+    if (deleteTap && (!deleteTap[2] || !await localDelete.match(chatId, deleteTap[2], cq.message.message_id, cq.from?.id, GED_TTL))) {
         console.log('кнопка: запрос устарел или недоступен', data, 'chat', chatId);
         await answer('Запрос устарел или недоступен');
         return;
@@ -216,8 +217,8 @@ export default async function (cq, ctx) {
         // как в VK: подтверждение с показом списка событий; длинный — весь
         // список одним файлом <имя>.ged.txt (правка исходного — короткая пометка)
         const full = head + "\n" + list;
-        const id = localDelete?.offer(chatId, cq.from?.id, '', '');
-        if (id) localDelete.bind(chatId, id, cq.message.message_id);
+        const id = await localDelete?.offer(chatId, cq.from?.id, '', '');
+        if (id) await localDelete.bind(chatId, id, cq.message.message_id);
         const suffix = id ? `:${id}` : '';
         const delKb = {
             inline_keyboard: [[
@@ -243,7 +244,7 @@ export default async function (cq, ctx) {
         // глобальное удаление: дерево чата (персоны/свадьбы/связи/семьи) целиком,
         // настройки остаются; как в VK: HELP и клавиатура возвращаются
         const remove = async () => {
-            if (deleteTap && !localDelete.consume(chatId, deleteTap[2])) throw new Error('Delete request superseded');
+            if (deleteTap && !await localDelete.consume(chatId, deleteTap[2])) throw new Error('Delete request superseded');
             const count = (await items()).length;
             await clearChatTree(chatId);
             return count;
@@ -257,7 +258,7 @@ export default async function (cq, ctx) {
     }
 
     if (data === "del:no") {
-        if (deleteTap) localDelete.consume(chatId, deleteTap[2]);
+        if (deleteTap) await localDelete.consume(chatId, deleteTap[2]);
         // вернуть справку и клавиатуру по чату/роли: религии — только в личке
         const isAdmin = await chatAdmin(cq.message.chat, cq.from?.id);
         await editText(helpText(await getSettings(chatId), Boolean(ctx?.local)), startMarkup(cq.message.chat, isAdmin, chatId, await getSettings(chatId), Boolean(cards)));
@@ -337,7 +338,8 @@ export default async function (cq, ctx) {
                 let status = 'error';
                 try {
                 const keys = { xrefs: [...scope.keysOf(person.key, radius)], heroXref: person.key, snapshot, text: label };
-                const pack = await timed(timing, 'pack', () => chatFlatText(chatId, keys, snapshot));
+                const pack = await timed(timing, 'pack', () => ctx?.local?.buildFlat
+                    ? ctx.local.buildFlat(chatId, keys) : chatFlatText(chatId, keys, snapshot));
                 if (!pack) { status = 'empty'; await answer('древо пусто'); return; }
                 await answer('древо ' + focusLabel(radius));
                 status = await sendGedPdf(chatId, keys, head, person.name, pack, await getSettings(chatId), messageId, kb, snapshot, person.key,
@@ -346,7 +348,7 @@ export default async function (cq, ctx) {
             } else {
                 await answer('пачка ветви');
                 await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
-                    { edit: { message_id: messageId, markup: kb }, name: head });
+                     { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local);
             }
         } catch (e) {
             console.error('dateless focus:', e);
@@ -420,7 +422,8 @@ export default async function (cq, ctx) {
         let status = 'error';
         try {
             const snapshot = await timed(timing, 'snapshot', () => flatRows(chatId));
-            const pack = await timed(timing, 'pack', () => chatFlatText(chatId, null, snapshot));
+            const pack = await timed(timing, 'pack', () => ctx?.local?.buildFlat
+                ? ctx.local.buildFlat(chatId, null) : chatFlatText(chatId, null, snapshot));
             if (!pack.trim()) { status = 'empty'; await answer("древо пусто"); return; }
             await answer("древо чата");
             status = await sendGedPdf(chatId, undefined, "Древо чата", null, pack,
@@ -483,7 +486,8 @@ export default async function (cq, ctx) {
             try {
                 const keys = focusListKeys(pairs, spPairs, row.pkey, radius, await sexOf(), false);
                 const snapshot = keys.length ? await timed(timing, 'snapshot', () => flatRows(chatId)) : null;
-                const pack = snapshot ? await timed(timing, 'pack', () => chatFlatText(chatId, keys, snapshot)) : '';
+                const pack = snapshot ? await timed(timing, 'pack', () => ctx?.local?.buildFlat
+                    ? ctx.local.buildFlat(chatId, keys) : chatFlatText(chatId, keys, snapshot)) : '';
                 if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) { status = 'empty'; await answer("древо пусто"); return; }
                 await answer("древо " + focusLabel(radius));
                 const s = await getSettings(chatId);
@@ -502,7 +506,7 @@ export default async function (cq, ctx) {
             try {
             const fKb0 = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref), radius);
             await sendFlatPack(chatId, row.pkey, head, null,
-                { edit: { message_id: cq.message.message_id, markup: fKb0 } });
+                 { edit: { message_id: cq.message.message_id, markup: fKb0 } }, ctx?.local);
             } catch (e) {
                 console.error("flat export:", e);
                 await editWorkText(chatId, cq.message.message_id, head + "\n💥 Не удалось подготовить ветвь. Попробуйте ещё раз.", kb);
@@ -521,7 +525,7 @@ export default async function (cq, ctx) {
         const local = ctx?.local;
         let row;
         if (local) {
-            const pending = id && local.imports.match(chatId, id, cq.message.message_id, cq.from?.id, GED_TTL);
+            const pending = id && await local.imports.match(chatId, id, cq.message.message_id, cq.from?.id, GED_TTL);
             if (!pending) {
                 console.log('кнопка: запрос устарел или недоступен', JSON.stringify({ action: `ged:${action}`,
                     request: id ?? null, prompt_message_id: cq.message.message_id ?? null, chat: chatId }));
@@ -547,7 +551,7 @@ export default async function (cq, ctx) {
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке
         if (action === "ign") {
             await answer('не добавлено');
-            local?.imports.consume(chatId, id);
+            await local?.imports.consume(chatId, id);
             await editText("Файл не добавлен: " + row.fileName, emptyMarkup);
             return;
         }
@@ -557,8 +561,8 @@ export default async function (cq, ctx) {
         try {
         await measure('ack', () => answer('идёт замена древа…'));
         await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
-        const commit = local && (run => local.replaceTree(() => {
-            if (!local.imports.consume(chatId, id)) throw new Error('Import request superseded');
+        const commit = local && (run => local.replaceTree(async () => {
+            if (!await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
         }));
         const replaceLocal = async run => {
@@ -577,7 +581,9 @@ export default async function (cq, ctx) {
                     : '💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело', emptyMarkup));
                 return;
             }
-            const tree = await measure('parse', () => parseTree(row.content));
+            const tree = await measure('parse', () => local?.parseImport
+                ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
+            if (!tree) { await editText('Замена отменена, прежнее дерево цело', emptyMarkup); return; }
             if ((await getSettings(chatId)).trim) trimImport(tree);
             const replace = async () => { await clearChatTree(chatId); return applyTree(chatId, tree); };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
@@ -591,7 +597,9 @@ export default async function (cq, ctx) {
             console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, chat", chatId);
             return;
         }
-        const g = await measure('parse', () => parseGedcom(row.content), Boolean);
+        const g = await measure('parse', () => local?.parseImport
+            ? local.parseImport('parse_gedcom', row.content, parseGedcom) : parseGedcom(row.content), Boolean);
+        if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее дерево цело', emptyMarkup); return; }
         const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, true, commit || undefined, measure, local?.publishBackup));
         if (!r) return;
         const parts = splitText(r.head);

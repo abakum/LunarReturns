@@ -1,136 +1,175 @@
 'use strict';
 
-// Store the provider checkpoint and the updates together before dispatching either chat.
+const { decodeCard } = require('./card-buttons.cjs');
+
+function route(update) {
+    const cq = update.callback_query;
+    const approval = typeof cq?.data === 'string' && /^group:(?:yes|no):(-?[1-9]\d*)$/.exec(cq.data);
+    const chat = approval ? Number(approval[1]) : update.my_chat_member?.chat?.id ?? update.message?.chat?.id ?? cq?.message?.chat?.id;
+    return Number.isSafeInteger(chat) ? chat : 0;
+}
+
+function isWorkCancel(update) {
+    const data = update.callback_query?.data;
+    return typeof data === 'string' && (/^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+|close|dateless:close)$/.test(data)
+        || ['close', 'dateless:close'].includes(decodeCard(data)?.action));
+}
+
 function pollingInbox(db) {
-    const insert = db.prepare('INSERT OR IGNORE INTO lr_inbox(update_id,payload) VALUES (?,?)');
+    if (!db.prepare('PRAGMA table_info(lr_inbox)').all().some(col => col.name === 'route')) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            db.exec('ALTER TABLE lr_inbox ADD COLUMN route INTEGER NOT NULL DEFAULT 0; ALTER TABLE lr_inbox ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
+            const read = db.prepare('SELECT update_id,payload FROM lr_inbox WHERE update_id>? ORDER BY update_id LIMIT 100');
+            const write = db.prepare('UPDATE lr_inbox SET route=?,urgent=? WHERE update_id=?');
+            let last = -1, batch;
+            while ((batch = read.all(last)).length) for (const row of batch) {
+                const update = JSON.parse(row.payload);
+                write.run(route(update), Number(isWorkCancel(update)), row.update_id);
+                last = row.update_id;
+            }
+            db.exec('COMMIT');
+        } catch (err) { db.exec('ROLLBACK'); throw err; }
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS lr_inbox_route ON lr_inbox(route,update_id); CREATE INDEX IF NOT EXISTS lr_inbox_urgent ON lr_inbox(urgent,update_id)');
+    const insert = db.prepare('INSERT OR IGNORE INTO lr_inbox(update_id,payload,route,urgent) VALUES (?,?,?,?)');
     const checkpoint = db.prepare('UPDATE lr_poll_state SET offset=max(offset,?) WHERE id=1');
-    const read = db.prepare('SELECT payload FROM lr_inbox ORDER BY update_id');
-    const readCancels = db.prepare(`SELECT payload FROM lr_inbox
-        WHERE json_extract(payload, '$.callback_query.data') GLOB 'backup:cancel:*'
-        OR json_extract(payload, '$.callback_query.data') GLOB 'work:cancel:*'
-        OR json_extract(payload, '$.callback_query.data') IN ('close', 'dateless:close')
-        OR json_extract(payload, '$.callback_query.data') GLOB '~*' ORDER BY update_id`);
-    const has = db.prepare('SELECT 1 FROM lr_inbox WHERE update_id=?');
+    const readOffset = db.prepare('SELECT offset FROM lr_poll_state WHERE id=1');
+    const read = db.prepare(`SELECT i.update_id,i.route FROM lr_inbox i
+        WHERE (i.update_id>? OR (i.update_id=? AND i.route>?))
+        AND i.update_id=(SELECT first.update_id FROM lr_inbox first WHERE first.route=i.route ORDER BY first.update_id LIMIT 1)
+        ORDER BY i.update_id,i.route LIMIT 32`);
+    const cancels = db.prepare('SELECT update_id,payload FROM lr_inbox WHERE urgent=1 AND update_id>? ORDER BY update_id LIMIT 32');
     const remove = db.prepare('DELETE FROM lr_inbox WHERE update_id=?');
+    const payload = db.prepare('SELECT payload FROM lr_inbox WHERE update_id=?');
+    const count = db.prepare('SELECT count(*) AS n FROM lr_inbox');
     return {
         receive(updates, offset) {
             db.exec('BEGIN IMMEDIATE');
             try {
+                let next = offset;
                 for (const update of updates) {
                     if (update.update_id < offset) continue;
-                    insert.run(update.update_id, JSON.stringify(update));
-                    checkpoint.run(update.update_id + 1);
+                    insert.run(update.update_id, JSON.stringify(update), route(update), Number(isWorkCancel(update)));
+                    next = Math.max(next, update.update_id + 1);
                 }
+                checkpoint.run(next);
                 db.exec('COMMIT');
-                return db.prepare('SELECT offset FROM lr_poll_state WHERE id=1').get().offset;
+                return readOffset.get().offset;
             } catch (err) { db.exec('ROLLBACK'); throw err; }
         },
-        pending: () => read.all().map(row => JSON.parse(row.payload)),
-        cancellations: () => readCancels.all().map(row => JSON.parse(row.payload)).filter(isWorkCancel),
-        has: id => Boolean(has.get(id)),
+        ready: (id, chat) => read.all(id, id, chat),
+        update: id => JSON.parse(payload.get(id).payload),
+        cancellations: id => cancels.all(id),
+        count: () => count.get().n,
         complete: id => remove.run(id),
     };
 }
 
-async function drainInbox({ inbox, dispatch, signal, quiet, concurrency = 4 }) {
-    const pending = inbox.pending();
-    // Drain each segment before an ownership/membership barrier.
-    const control = update => update.my_chat_member || update.message?.text === '/start'
-        || typeof update.callback_query?.data === 'string' && update.callback_query.data.startsWith('group:');
-    let queues = new Map();
-    async function handle(update) {
-        await quiet?.();
-        if (signal.aborted || !inbox.has(update.update_id)) return;
-        await dispatch(update);
-        await quiet?.();
-        inbox.complete(update.update_id);
-    }
-    async function drain() {
-        const work = queues.values();
-        let failure;
-        async function worker() {
-            try {
-                for (const queue of work) for (const update of queue) {
-                    if (failure || signal.aborted) return;
-                    await handle(update);
-                }
-            } catch (err) { failure ??= err; }
-        }
-        await Promise.all(Array.from({ length: Math.min(concurrency, queues.size) }, worker));
-        if (failure) throw failure;
-        queues = new Map();
-    }
-    for (const update of pending) {
-        if (signal.aborted) return;
-        if (isWorkCancel(update)) {
-            await drain();
-            if (inbox.has(update.update_id)) await handle(update);
-            continue;
-        }
-        if (control(update)) {
-            await drain();
-            await handle(update);
-            continue;
-        }
-        const callback = update.callback_query;
-        const chat = update.message?.chat?.id ?? callback?.message?.chat?.id;
-        if (!queues.has(chat)) queues.set(chat, []);
-        queues.get(chat).push(update);
-    }
-    await drain();
-}
-
-async function drainWithBackupControl({ state, inbox, drain, receive, logCancel, signal }) {
-    const watcher = new AbortController();
-    const watching = AbortSignal.any([signal, watcher.signal]);
-    let reader;
-    let poll;
-    let active = 0;
-    let failure;
-    state.pollSignal = watching;
+async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCancel, startDaily,
+    concurrency = 4, buffer = 500, reserve = 100 }) {
+    const stop = new AbortController();
+    const running = AbortSignal.any([signal, stop.signal]);
+    const active = new Map(), timers = new Map(), urgent = new Set();
+    let changed = Promise.withResolvers(), failure, daily;
+    const wake = () => { const previous = changed; changed = Promise.withResolvers(); previous.resolve(); };
+    const fail = err => { if (!running.aborted) { failure = err; stop.abort(); } };
+    const complete = id => state.isolated(() => inbox.complete(id));
+    running.addEventListener('abort', wake, { once: true });
+    state.pollSignal = running;
+    let watched = 0;
     state.watchWork = () => {
-        active++;
-        reader ??= (async () => {
-            // Let an immediately successful upload finish without another long poll.
-            await new Promise(resolve => setTimeout(resolve, 50));
-            if (watching.aborted) return;
-            const cancelPending = async () => {
-                for (const update of inbox.cancellations()) {
-                    const query = update.callback_query;
-                    if (!(await state.cancelWork(query))) continue;
-                    logCancel(query);
-                    await state.quiet();
-                    inbox.complete(update.update_id);
-                }
-            };
-            await cancelPending();
-            while (active && !watching.aborted) {
-                poll = new AbortController();
-                try { await receive(AbortSignal.any([watching, poll.signal])); }
-                catch (err) { if (!poll.signal.aborted) throw err; }
-                finally { poll = undefined; }
-                if (!watching.aborted) await cancelPending();
-            }
-        })().catch(err => {
-            if (!watching.aborted) { failure = err; watcher.abort(); }
-        }).finally(() => { reader = undefined; });
-        return () => { if (--active === 0) poll?.abort(); };
+        watched++;
+        wake();
+        return () => { watched--; wake(); };
     };
-    try { await drain(); }
+    function serial(chat, action) {
+        if (running.aborted) return;
+        return new Promise((resolve, reject) => {
+            timers.set(chat, { action, resolve, reject });
+            wake();
+        });
+    }
+    async function dispatchUrgent() {
+        if (!watched || running.aborted) return;
+        let last = -1, page;
+        while (watched && !running.aborted && (page = await state.isolated(() => inbox.cancellations(last))).length) {
+            for (const row of page) {
+                last = row.update_id;
+                if (running.aborted) return;
+                if (urgent.has(last) || [...active.values()].includes(last)) continue;
+                urgent.add(last);
+                const query = JSON.parse(row.payload).callback_query;
+                try {
+                    if (await state.cancelWork(query, true)) { logCancel(query); await complete(last); }
+                } finally { urgent.delete(last); }
+            }
+        }
+    }
+    function launch(chat, id, action) {
+        active.set(chat, id);
+        Promise.resolve().then(action).catch(fail).finally(() => { active.delete(chat); wake(); });
+    }
+    async function worker() {
+        while (!running.aborted) {
+            const waiting = changed.promise;
+            await dispatchUrgent();
+            let checkpoint = -1, checkpointChat = 0;
+            const waitingChats = new Set();
+            while (!running.aborted && active.size < concurrency) {
+                const page = await state.isolated(() => inbox.ready(checkpoint, checkpointChat));
+                if (running.aborted || !page.length) break;
+                for (const row of page) {
+                    checkpoint = row.update_id;
+                    checkpointChat = row.route;
+                    waitingChats.add(row.route);
+                    if (active.has(row.route) || urgent.has(row.update_id)) continue;
+                    launch(row.route, row.update_id, async () => {
+                        if (running.aborted) return;
+                        const update = await state.isolated(() => inbox.update(row.update_id));
+                        if (running.aborted) return;
+                        await dispatch(update);
+                        if (!running.aborted) await complete(row.update_id);
+                    });
+                    if (active.size >= concurrency) break;
+                }
+            }
+            for (const [chat, job] of timers) {
+                if (running.aborted || active.size >= concurrency) break;
+                if (active.has(chat) || waitingChats.has(chat)) continue;
+                timers.delete(chat);
+                launch(chat, null, async () => {
+                    try { job.resolve(await job.action()); }
+                    catch (err) { job.reject(err); }
+                });
+            }
+            if (startDaily && !daily && !active.size && !running.aborted && !await state.isolated(inbox.count) && !running.aborted)
+                daily = startDaily?.(serial, running);
+            await waiting;
+        }
+    }
+    const dispatcher = worker().catch(fail);
+    try {
+        while (!running.aborted) {
+            const waiting = changed.promise;
+            const count = await state.isolated(inbox.count);
+            const limit = Math.min(100, buffer + (watched ? reserve : 0) - count);
+            if (limit <= 0) { await waiting; continue; }
+            await receive(running, limit);
+            wake();
+        }
+    } catch (err) { fail(err); }
     finally {
-        watcher.abort();
-        await reader;
+        stop.abort();
+        await dispatcher;
+        for (const job of timers.values()) job.resolve();
+        await daily?.();
+        while (active.size) await changed.promise;
         delete state.watchWork;
         delete state.pollSignal;
+        running.removeEventListener('abort', wake);
     }
     if (failure) throw failure;
 }
 
-const isWorkCancel = update => {
-    const data = update.callback_query?.data;
-    if (/^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+|close|dateless:close)$/.test(data ?? '')) return true;
-    if (!data?.startsWith('~')) return false;
-    return ['close', 'dateless:close'].includes(require('./card-buttons.cjs').decodeCard(data)?.action);
-};
-
-module.exports = { pollingInbox, drainInbox, drainWithBackupControl };
+module.exports = { pollingInbox, runPollingInbox };

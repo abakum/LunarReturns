@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { createStore } from '../tgcloud/lib/local-sqlite.cjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const A = 2000000001, B = 2000000002;
@@ -119,6 +120,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         const result = response => json({ response });
         switch (method) {
         case 'groups.getLongPollServer': return result({ server: origin + '/poll', key: 'k', ts: String(ts) });
+        case 'groups.getById': return result({ groups: [{ id: 99, screen_name: 'test_bot' }] });
         case 'groups.getMembers': return result({ items: [{ id: 123, role: 'creator' }] });
         case 'messages.getConversationMembers': return result({ items: [{ member_id: 123, is_admin: true }] });
         case 'messages.sendMessageEventAnswer':
@@ -128,10 +130,10 @@ async function bench(name, run, logging = true, large = false, dual = false) {
             add('delete', { peer: Number(p.get('peer_id')), id: Number(p.get('message_ids') || p.get('conversation_message_ids')) });
             return result(1);
         case 'messages.send': {
-            const peer = Number(p.get('peer_id'));
+            const peer = Number(p.get('peer_id') ?? p.get('peer_ids'));
             const sent = { cmid: ++cmid, peer, text: p.get('message'), keyboard: JSON.parse(p.get('keyboard')) };
             messages.set(`${peer}:${cmid}`, { ...sent });
-            const send = () => result(sent.cmid);
+            const send = () => result(p.has('peer_ids') ? [{ peer_id: peer, conversation_message_id: sent.cmid }] : sent.cmid);
             if (peer === A && heldSend === true) heldSend = send;
             else send();
             add('send', sent);
@@ -215,6 +217,11 @@ async function bench(name, run, logging = true, large = false, dual = false) {
     try {
         if (large) seedLargeTree(join(tmp, 'bench.db'));
         if (dual) seedLargeTree(join(tmp, 'bench.db'), B, 'Second Hero');
+        // These benchmarks exercise ordinary traffic in already approved chats.
+        const store = createStore(join(tmp, 'bench.db'));
+        try {
+            store.qr("INSERT OR REPLACE INTO lr_group_access(chat_id,status) VALUES (?,'approved'),(?,'approved')", A, B);
+        } finally { store.close(); }
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
         origin = 'http://127.0.0.1:' + server.address().port;

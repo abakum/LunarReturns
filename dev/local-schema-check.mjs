@@ -3,6 +3,59 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createStore, ensureSchema } from '../tgcloud/lib/local-sqlite.cjs';
 import { importStore } from '../tgcloud/lib/local-state.cjs';
+import { pollingInbox, runPollingInbox } from '../tgcloud/lib/local-inbox.cjs';
+
+test('polling leaves room for urgent updates and does not lose accepted work at capacity', { timeout: 2000 }, async () => {
+    const store = createStore(':memory:');
+    try {
+        store.qr('INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,99,0)');
+        const inbox = pollingInbox(store.sq());
+        const first = { update_id: 1, message: { chat: { id: 11 } } };
+        const second = { update_id: 2, message: { chat: { id: 11 } } };
+        const cancel = { update_id: 3, callback_query: { data: 'work:cancel:9', message: { chat: { id: 11 } } } };
+        const stop = new AbortController(), release = Promise.withResolvers();
+        const limits = [], handled = [];
+        const state = { isolated: fn => fn(), async cancelWork() { handled.push('cancel'); release.resolve(); return true; } };
+        await runPollingInbox({ state, inbox, signal: stop.signal, buffer: 2, reserve: 1, logCancel() {},
+            async receive(signal, limit) {
+                limits.push(limit);
+                if (limits.length === 1) inbox.receive([first, second], 0);
+                else if (limits.length === 2) inbox.receive([cancel], 3);
+                else if (limits.length === 3) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+                else assert.fail('poller requested more than available');
+            },
+            async dispatch(update) {
+                handled.push(update.update_id);
+                if (update.update_id === 1) {
+                    const end = state.watchWork();
+                    await release.promise;
+                    end();
+                } else stop.abort();
+            },
+        });
+        assert.equal(limits[0], 2);
+        assert.equal(limits[1], 1);
+        assert.deepEqual(handled, [1, 'cancel', 2]);
+        assert.equal(inbox.count(), 1);
+        assert.deepEqual(inbox.update(2), second);
+        assert.equal(store.q1('SELECT offset FROM lr_poll_state').offset, 4);
+    } finally { store.close(); }
+});
+
+test('legacy inbox keeps pending updates and the cursor while indexing group decisions', () => {
+    const store = createStore(':memory:');
+    try {
+        const db = store.sq();
+        db.exec('INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,99,12)');
+        const decision = { update_id: 11, callback_query: { data: 'group:yes:-44', message: { chat: { id: 7 } } } };
+        db.prepare('INSERT INTO lr_inbox(update_id,payload) VALUES (?,?)').run(11, JSON.stringify(decision));
+        const inbox = pollingInbox(db);
+        assert.equal(inbox.receive([], 12), 12);
+        assert.deepEqual(inbox.update(11), decision);
+        assert.deepEqual(inbox.ready(-1, 0).map(Object.values), [[11, -44]]);
+        assert.equal(pollingInbox(db).count(), 1);
+    } finally { store.close(); }
+});
 
 const schema = db => db.prepare("SELECT name,type,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all();
 

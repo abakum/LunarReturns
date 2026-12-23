@@ -130,10 +130,10 @@ async function downloadDoc(doc, ged = false) {
 
 async function promptImport(chatId, vals, text, local, messageId) {
     if (local) {
-        const id = local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
+        const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
         const sent = await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb(id),
             reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
-        local.imports.bind(chatId, id, sent?.message_id);
+        await local.imports.bind(chatId, id, sent?.message_id);
         console.log(/\.ged\.txt$/i.test(vals.fileName) ? 'txt drop:' : 'ged drop:',
             JSON.stringify({ request: id, file: vals.fileName, prompt_message_id: sent?.message_id ?? null, chat: chatId }));
         return;
@@ -154,7 +154,8 @@ async function gedDrop(chatId, doc, fromId, local, messageId) {
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + " (трижды; повторите отправку файла в чат)" });
         return;
     }
-    const g = parseGedcom(content);
+    const g = local?.parseImport ? await local.parseImport('parse_gedcom', content, parseGedcom) : parseGedcom(content);
+    if (g === undefined && local?.parseImport) return;
     if (!g) {
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось разобрать GEDCOM-файл " + name });
         return;
@@ -182,7 +183,8 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + " (трижды; повторите отправку файла в чат)" });
         return;
     }
-    const tree = parseTree(content);
+    const tree = local?.parseImport ? await local.parseImport('parse_flat', content, parseTree) : parseTree(content);
+    if (!tree) return;
     if (replyTo && (await resolveReply(chatId, replyTo))?.xref !== resolved?.xref) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
@@ -556,7 +558,7 @@ export default async function (message, ctx) {
             const rec = resolved;
             if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
         }
-        await sendFlatPack(chatId, key, head, message);
+        await sendFlatPack(chatId, key, head, message, null, local);
         console.log("links flat pack:", key || "chat", "chat", chatId);
         return;
     }

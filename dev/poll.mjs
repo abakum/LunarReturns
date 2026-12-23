@@ -8,7 +8,7 @@ import { createPollingGroupApproval } from '../tgcloud/lib/group-approval.cjs';
 import { logPollingCallback } from '../tgcloud/lib/callback-log.cjs';
 import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
 import { reportStartup } from '../tgcloud/lib/event-conflicts.cjs';
-import { pollingInbox, drainInbox, drainWithBackupControl } from '../tgcloud/lib/local-inbox.cjs';
+import { pollingInbox, runPollingInbox } from '../tgcloud/lib/local-inbox.cjs';
 
 const root = new URL('../', import.meta.url);
 const validOffset = n => Number.isSafeInteger(n) && n >= 0;
@@ -17,6 +17,7 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
     if (!token) throw new Error('Set TG_TOKEN before starting local Telegram');
     const base = `https://api.telegram.org/bot${token}/`;
     async function call(method, params = {}, signal = stopSignal, single = false) {
+        if (handlers?.state?.pollSignal) signal = AbortSignal.any([signal, handlers.state.pollSignal]);
         const toast = method === 'answerCallbackQuery';
         const send = /^send[A-Z]/.test(method);
         for (let attempt = 1, delay = 1000;; attempt++, delay = Math.min(delay * 2, 30000)) {
@@ -48,7 +49,7 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
     }
 
     const stopSignal = signal;
-    let handlers, stopDaily;
+    let handlers;
     try {
         const bot = await call('getMe');
         if (!Number.isSafeInteger(bot?.id) || bot.id <= 0) throw new Error('Invalid Telegram getMe response');
@@ -86,9 +87,9 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
             leave: chat_id => groupCall('leaveChat', { chat_id }),
             joinedLog: event => log.log(`Telegram local: group joined ${JSON.stringify(event)}`),
         });
-        const ownerAtStartup = state ? `; ownerId: ${state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}` : '';
+        const ownerAtStartup = state ? `; ownerId: ${await state.ownerId() ?? 'не задан. Чтобы назначить себя владельцем, отправьте боту /start в личке'}` : '';
         log.log(`Telegram local: polling started (bot ${bot.id})${ownerAtStartup}`);
-        if (state) await reportStartup(state.connection, chat => chat > 0 || state.get(chat)?.status === 'approved',
+        if (state) await reportStartup(state.connection, async chat => chat > 0 || (await state.get(chat))?.status === 'approved',
             (chat_id, text) => call('sendMessage', { chat_id, text }, undefined, true), log);
         async function dispatchUpdate(update) {
                 logPollingCallback(log, 'tg', update.callback_query);
@@ -100,29 +101,28 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
                         else await handlers.callback(update.callback_query, { update });
                     }
                 } catch (err) {
-                    if (signal.aborted || [401, 409].includes(err?.code)) throw err;
+                    if (signal.aborted || state?.pollSignal?.aborted || [401, 409].includes(err?.code)) throw err;
                     const code = Number.isSafeInteger(err?.code) ? ` (${err.code})` : '';
                     log.warn(`Telegram local: handler failed${code} for update ${update.update_id}; skipping`);
                 }
         }
-        async function read(pollSignal = signal) {
+        async function read(pollSignal = signal, limit) {
             const updates = await call('getUpdates', { offset, timeout: 25,
+                ...(limit && { limit }),
                 allowed_updates: state ? ['message', 'callback_query', 'my_chat_member'] : ['message', 'callback_query'] }, pollSignal);
             if (!Array.isArray(updates) || updates.some(u => !validOffset(u?.update_id) || !validOffset(u.update_id + 1)))
                 throw new Error('Invalid Telegram getUpdates response');
             return updates;
         }
+        if (inbox) return await runPollingInbox({ state, inbox, signal, logCancel: query => logPollingCallback(log, 'tg', query),
+            dispatch: dispatchUpdate, startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial }) : null,
+            async receive(pollSignal, limit) {
+                const updates = await read(pollSignal, limit);
+                offset = await state.isolated(() => inbox.receive(updates, offset));
+            },
+        });
         while (!signal.aborted) {
-            if (inbox) {
-                await drainWithBackupControl({ state, inbox, signal, logCancel: query => logPollingCallback(log, 'tg', query),
-                    async receive(pollSignal) {
-                        const updates = await read(pollSignal);
-                        await state.quiet();
-                        offset = inbox.receive(updates, offset);
-                    }, drain: () => drainInbox({ inbox, dispatch: dispatchUpdate, signal, quiet: state.quiet }) });
-                if (daily && !stopDaily && !signal.aborted) stopDaily = startPollingDaily({ state, call, signal, log });
-                if (!signal.aborted && !inbox.pending().length) offset = inbox.receive(await read(), offset);
-            } else for (const update of (await read()).sort((a, b) => a.update_id - b.update_id)) {
+            for (const update of (await read()).sort((a, b) => a.update_id - b.update_id)) {
                 if (signal.aborted) break;
                 if (update.update_id < offset) continue;
                 await dispatchUpdate(update);
@@ -132,7 +132,6 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
     } catch (err) {
         if (!signal.aborted || err !== signal.reason && err?.name !== 'AbortError') throw err;
     } finally {
-        await stopDaily?.();
         handlers?.state?.close();
     }
 }

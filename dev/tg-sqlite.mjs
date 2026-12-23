@@ -110,10 +110,14 @@ export function openState(file, botId, loadSnapshot) {
         }
         connection.exec('COMMIT');
         sqlite = connection;
-        return { ...state, ...groupStore(connection), connection, imports: importStore(connection), deletions: importStore(connection, true),
+        const guard = methods => Object.fromEntries(Object.entries(methods).map(([key, fn]) => [key, (...args) => isolated(() => fn(...args))]));
+        return { ...state, ...guard(groupStore(connection)), ownerId: () => isolated(state.ownerId),
+            claimOwner: id => isolated(() => state.claimOwner(id)), connection, imports: guard(importStore(connection)), deletions: guard(importStore(connection, true)),
+            isolated,
             quiet,
             async replaceTree(run) {
                 while (writing) await writing;
+                this?.pollSignal?.throwIfAborted();
                 connection.exec('BEGIN IMMEDIATE');
                 let release;
                 writing = new Promise(resolve => { release = resolve; });

@@ -6,9 +6,14 @@ const identityLine = (id, name) => `${id}${typeof name === 'string' && /^@?[\w.]
     ? ' @' + name.replace(/^@/, '') : ''}`;
 
 function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, send, answer, clear, welcome, leave, describe, joinedLog }) {
+    const asking = new Set();
     async function ask(group) {
-        const ownerId = owner();
-        if (!positiveId(ownerId) || group.status !== 'pending' || group.messageId != null) return;
+        if (asking.has(group.id)) return;
+        asking.add(group.id);
+        try {
+        const ownerId = await owner();
+        const current = await get(group.id);
+        if (!positiveId(ownerId) || current?.status !== 'pending' || current.messageId != null) return;
         const identity = bot();
         const info = await describe?.(group) ?? {};
         const hasInviter = positiveId(group.inviterId) && group.inviterId !== identity.id;
@@ -19,23 +24,27 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
             [group.id, group.title || info.title].filter(Boolean).join(' '), '', 'Принять приглашение?',
         ].join('\n');
         const messageId = await send(ownerId, group.id, text, groupButtons);
-        if (positiveId(messageId)) savePrompt(group.id, messageId, text);
+        if (positiveId(messageId)) await savePrompt(group.id, messageId, text);
+        } finally { asking.delete(group.id); }
     }
 
     return {
-        allowed: id => get(id)?.status === 'approved',
+        allowed: id => {
+            const saved = get(id);
+            return saved?.then ? saved.then(row => row?.status === 'approved') : saved?.status === 'approved';
+        },
         ask,
         async observe(group, joined, metadata) {
-            if (joined || !get(group.id)) pending(group, joined);
+            if (joined || !await get(group.id)) await pending(group, joined);
             if (joined) joinedLog?.({ ...metadata, chat_id: group.id, title: group.title, inviter_id: group.inviterId });
-            const current = get(group.id);
+            const current = await get(group.id);
             await ask({ ...current,
                 inviterUsername: current.inviterId === group.inviterId ? group.inviterUsername : undefined });
             return !joined && current.status === 'approved';
         },
         async tap(event, choice, blocked = false) {
             if (!choice && !blocked) return false;
-            const ownerId = owner();
+            const ownerId = await owner();
             const changed = event.id && choice && Number.isSafeInteger(choice.groupId) && typeof choice.approved === 'boolean'
                 && positiveId(ownerId) && event.chatId === ownerId && event.userId === ownerId && positiveId(event.messageId)
                 && await decide(choice.groupId, choice.approved ? 'approved' : 'denied', event.messageId);
@@ -44,7 +53,7 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
             if (event.id) await answer(event, toast);
             if (changed) {
                 if (choice.approved) await welcome(choice.groupId, event);
-                await clear({ ...event, text: get(choice.groupId)?.promptText ?? event.text }, choice.approved ? 'Да' : 'Нет', choice.groupId);
+                await clear({ ...event, text: (await get(choice.groupId))?.promptText ?? event.text }, choice.approved ? 'Да' : 'Нет', choice.groupId);
                 if (!choice.approved) await leave?.(choice.groupId);
             }
             return true;
@@ -79,14 +88,14 @@ function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, 
         const user = message?.from;
         if (message?.text === '/start' && message.chat?.type === 'private' && user?.is_bot === false
             && positiveId(user.id) && user.id !== bot.id && message.chat.id === user.id) {
-            claimOwner(user.id);
-            if (owner() === user.id) for (const group of pendingGroups()) await approval.ask(group);
+            await claimOwner(user.id);
+            if (await owner() === user.id) for (const group of await pendingGroups()) await approval.ask(group);
         }
         const joined = isGroup(change?.chat) && change.new_chat_member?.user?.id === bot.id
             && member(change.new_chat_member) && !member(change.old_chat_member);
         if (isGroup(change?.chat) && change.new_chat_member?.user?.id === bot.id
             && ['left', 'kicked'].includes(change.new_chat_member.status)) {
-            storage.departed?.(change.chat.id);
+            await storage.departed?.(change.chat.id);
             return false;
         }
         const chat = joined ? change.chat : message?.chat ?? callback?.message?.chat;
@@ -94,7 +103,7 @@ function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, 
             ? await approval.observe({ id: chat.id, title: chat.title,
                 inviterId: joined ? change.from?.id : undefined, inviterUsername: joined ? change.from?.username : undefined }, joined,
                 joined ? { update_id, old_status: change.old_chat_member?.status, new_status: change.new_chat_member.status } : undefined)
-            : approval.allowed(chat.id));
+            : await approval.allowed(chat.id));
         if (!callback) return dispatch;
         const data = callback.data;
         const match = typeof data === 'string' && /^group:(yes|no):(-?[1-9]\d*)$/.exec(data);
