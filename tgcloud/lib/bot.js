@@ -427,15 +427,10 @@ export async function applyTree(chatId, tree, journal) {
         }
         xr.push(x);
         if (x != null && !seen.has(x)) { seen.add(x); rep.persons++; }
-        if (journal && (i + 1) % 250 === 0 && i + 1 < tree.persons.length) {
+        if (journal && (i + 1) % 250 === 0 && i + 1 < tree.persons.length)
             journal.step('import.apply.persons.' + (i + 1));
-            await journal.progress(`Обработано записей персон: ${i + 1} из ${tree.persons.length}.`);
-        }
     }
-    if (journal) {
-        journal.step('import.apply.families');
-        await journal.progress(`Записано персон: ${rep.persons}. Записываю семьи и связи…`);
-    }
+    if (journal) journal.step(`import.apply.families persons=${rep.persons}`);
     for (const ch of tree.children) {
         if (ch.w != null || implicitXrefs.has(ch.o)) continue;
         const parent = tree.persons[ch.m ?? ch.f]?.rec, child = tree.persons[ch.c].rec;
@@ -489,10 +484,7 @@ export async function applyTree(chatId, tree, journal) {
     }
     // роспись без гедкома тоже восстанавливает интерактивные связи (edges) — иначе
     // /gedcom после импорта росписи .txt не видит связей
-    if (journal) {
-        journal.step('import.apply.edges');
-        await journal.progress('Семьи и связи записаны. Восстанавливаю связи для поиска…');
-    }
+    journal?.step('import.apply.edges');
     await restoreEdges(chatId);
     rep.chartWarnings = await importChartWarnings(chatId);
     return rep;

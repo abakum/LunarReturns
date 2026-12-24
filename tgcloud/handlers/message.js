@@ -114,11 +114,10 @@ const dropKb = (id) => ({
 // <имя>-old.ged перед очисткой)
 
 async function downloadDoc(doc, ged, journal) {
+    journal?.report();
     journal?.step('import.download', doc.file_size);
-    await journal?.progress('Файл получен. Скачиваю…');
     const bytes = await api.getFileContent(doc.file_id);
     journal?.step('import.decode', bytes.byteLength);
-    await journal?.progress('Файл скачан. Декодирую и разбираю…');
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
@@ -153,7 +152,7 @@ async function probePendingWrite(bytes, save, journal) {
 async function promptImport(chatId, vals, text, local, messageId, journal) {
     if (local) {
         const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
-        const sent = await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb(id),
+        const sent = await api.sendMessage({ chat_id: chatId, text: text(), reply_markup: dropKb(id),
             reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
         await local.imports.bind(chatId, id, sent?.message_id);
         console.log(/\.ged\.txt$/i.test(vals.fileName) ? 'txt drop:' : 'ged drop:',
@@ -164,7 +163,6 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
     const old = await db.select({ ts: gedDrops.ts }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
     const bytes = journal && new TextEncoder().encode(vals.content);
     journal?.step('import.pending.write', bytes?.byteLength);
-    await journal?.progress('Файл разобран. Сохраняю заявку на импорт…');
     try {
         if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
         else await db.insert(gedDrops).values({ chatId, ...vals }).run();
@@ -175,7 +173,6 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
             // A marked offer can only be used by its own confirmation buttons.
             const { fileName, ts, fromId } = vals;
             const pendingName = `${id}:${fileName}`;
-            await journal.progress('Полная роспись не записалась. Пробую меньшие части…');
             const partial = await probePendingWrite(bytes, async content => {
                 const pending = { fromId, fileName: pendingName, ts: -ts, content };
                 const result = old
@@ -184,15 +181,10 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
                 return result.rowsAffected === 1;
             }, journal);
             if (partial) {
-                const { tree, size } = partial;
                 journal.step('import.confirmation.partial');
-                await journal.progress('Начало росписи сохранено. Древо ещё не изменено.');
-                await journal.flush();
                 await api.sendMessage({ chat_id: chatId,
-                    text: `⚠️ ${fileName}: сохранено только начало росписи (${size} из ${bytes.byteLength} байт).\n`
-                        + `Персон ${flatPersonCount(tree)}, семей ${tree.weddings.length}, детей ${tree.children.length}.\n`
-                        + 'Заменить всё древо чата этой частью? Перед заменой бот сделает резерв.',
-                    reply_markup: dropKb(id), reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
+                    text: text(partial), reply_markup: dropKb(id) });
+                journal.step('import.pending.ready');
                 return true;
             }
         }
@@ -200,8 +192,8 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
         return false;
     }
     journal?.step('import.confirmation');
-    await journal?.progress('Заявка сохранена. Древо ещё не изменено.');
-    await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb() });
+    await api.sendMessage({ chat_id: chatId, text: text(), reply_markup: dropKb() });
+    journal?.step('import.pending.ready');
     return true;
 }
 
@@ -280,8 +272,8 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         return;
     }
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    const offered = await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + flatPersonCount(tree)
-            + ", семей " + tree.weddings.length + ", детей " + tree.children.length
+    const offered = await promptImport(chatId, vals, (parsed = tree) => "📄 Файл " + name + ": персон " + flatPersonCount(parsed)
+            + ", семей " + parsed.weddings.length + ", детей " + parsed.children.length
             + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId, journal);
     if (!local && offered) console.log("txt drop:", name, "chat", chatId);
 }

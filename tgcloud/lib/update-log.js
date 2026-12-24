@@ -23,7 +23,7 @@ export function withUpdateLog(kind, handle) {
         const message = kind === 'callback_query' ? payload.message : payload;
         const chatId = message?.chat?.id;
         const started = Date.now(), lines = [];
-        let failures = 0, flushed = 0, answered = false, skipped = 0, stage = kind, progressId;
+        let failed = false, report = false, answered = false, skipped = 0, stage = kind;
         const target = {
             chat_id: chatId,
             ...(message?.is_topic_message && message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
@@ -36,34 +36,14 @@ export function withUpdateLog(kind, handle) {
         append(kind);
         const journal = {
             answered() { answered = true; },
+            report() { report = true; },
             step(name, size) {
                 stage = name;
                 append(name + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''));
             },
             error(name, error) {
-                failures++;
+                failed = true;
                 append(`ERROR ${name ?? stage}: ${errorCode(error)}`);
-            },
-            async progress(text) {
-                try {
-                    if (progressId) await api.editMessageText({ chat_id: chatId, message_id: progressId, text });
-                    else progressId = (await api.sendMessage({ ...target, text })).message_id;
-                } catch (error) {
-                    if (!/not modified/i.test(error?.description ?? error?.message ?? '')) journal.error('import.progress', error);
-                }
-            },
-            async flush() {
-                if (flushed === failures || !Number.isSafeInteger(chatId) || chatId === 0) return;
-                flushed = failures;
-                const text = `${new Date(started).toISOString()}\n${skipped ? `Skipped steps: ${skipped}\n` : ''}${lines.join('\n')}\n`;
-                try {
-                    const document = new InputFile(new TextEncoder().encode(text), 'log.txt', { type: 'text/plain' });
-                    await api.sendDocument({ ...target, document });
-                } catch (error) {
-                    console.error('tgcloud log delivery:', errorCode(error));
-                    try { await api.sendMessage({ ...target, text: 'log.txt\n' + text }); }
-                    catch (fallback) { console.error('tgcloud log fallback:', errorCode(fallback)); }
-                }
             },
         };
         try {
@@ -77,7 +57,13 @@ export function withUpdateLog(kind, handle) {
             }
             throw error;
         } finally {
-            await journal.flush();
+            if ((failed || report) && Number.isSafeInteger(chatId) && chatId !== 0) {
+                const text = `${new Date(started).toISOString()}\n${skipped ? `Skipped steps: ${skipped}\n` : ''}${lines.join('\n')}\n`;
+                try {
+                    const document = new InputFile(new TextEncoder().encode(text), 'log.txt', { type: 'text/plain' });
+                    await api.sendDocument({ ...target, document });
+                } catch (error) { console.error('tgcloud log delivery:', errorCode(error)); }
+            }
         }
     };
 }

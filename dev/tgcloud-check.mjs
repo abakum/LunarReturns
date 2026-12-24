@@ -118,10 +118,11 @@ if (process.argv[2] === '--run-bundle') {
                 const prompt = trace.slice(start).find(row => row.markup);
                 if (mode === 'no-write') assert.equal(prompt, undefined);
                 else {
-                    assert.ok(trace.slice(start, trace.indexOf(prompt)).some(row => row.log), 'Send the write log before confirmation');
+                    assert.match(trace.at(-1).log, /import\.pending\.ready/, 'Send the write log before the user taps a button');
                     const buttons = prompt.markup.inline_keyboard[0];
-                    assert.match(prompt.text, /сохранено только начало росписи/);
-                    await tap('ged:rep');
+                    assert.deepEqual(buttons.map(button => button.text), ['Нет', 'Да']);
+                    assert.equal(prompt.text, '📄 Файл probe.ged.txt: персон 3, семей 0, детей 2. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.');
+                    if (mode === 'cancel') await tap('ged:rep');
                     assert.ok((await pending()).ts < 0, 'An older button must not consume the partial offer');
                     if (mode === 'no-apply') await assert.rejects(tap(buttons[1].callback_data), /SQLITE_FULL/);
                     else await tap(buttons[mode === 'cancel' ? 0 : 1].callback_data);
@@ -170,7 +171,8 @@ if (process.argv[2] === '--run-bundle') {
         if (!fileImport) return;
         for (const document of documents.slice(0, 2)) {
             await post({ document });
-            const prompt = trace.at(-1);
+            assert.match(trace.at(-1).log, /import\.pending\.ready/);
+            const prompt = trace.at(-2);
             assert.ok(prompt.params.text.includes('Файл ' + document.file_name) && !prompt.params.text.startsWith('💥'), prompt.params.text);
             const yes = prompt.params.reply_markup.inline_keyboard.flat().find(button => button.text === 'Да');
             assert.ok(yes);
@@ -296,7 +298,9 @@ if (process.argv[2] === '--run-bundle') {
         assert.doesNotMatch(reports[2].params.text, /Галина/);
         for (const name of names) assert.ok(reports[2].params.text.includes(name));
         assert.equal(reports[3].params.text, reports[2].params.text);
-        assert.equal(trace.filter(row => row.log).length, 1);
+        const logs = trace.filter(row => row.log).map(row => row.log);
+        assert.equal(logs.length, 5);
+        assert.equal(logs.filter(log => log.includes('import.done')).length, 2);
     });
 
     test('built tgcloud sends one private-data-free error log to each originating chat and topic', t => {
@@ -320,8 +324,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(params.document.filename === 'log.txt' && params.document.bytes && log.length < 1024);
         }
         assert.doesNotMatch(reports[2].log + reports[3].log, /1900000|pending\.write/);
-        assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.chat_id === 4 && row.params.message_thread_id === 14
-            && row.params.text.startsWith('log.txt\n') && row.params.text.includes('bytes=456')));
+        assert.ok(!trace.some(row => row.method === 'sendMessage' && row.params.text.startsWith('log.txt\n')));
     });
 
     test('built tgcloud probes real line prefixes, reports write errors and uses the normal confirmation flow', t => {
@@ -346,10 +349,11 @@ if (process.argv[2] === '--run-bundle') {
         assert.match(backupFailure, /ERROR import\.backup\.upload/);
         assert.doesNotMatch(backupFailure, /import\.clear/);
         assert.match(applyFailure, /import\.clear[\s\S]+ERROR import\.apply: SQLITE_FULL/);
-        const report = trace.findIndex(row => row.text?.startsWith('Частичный импорт.'));
+        const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 3'));
         assert.ok(report > 0 && trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
-        assert.match(trace[report].text, /персон 3/);
-        assert.ok(trace.some(row => row.text?.startsWith('Прежнее древо очищено.')));
+        assert.equal(trace[report].text, '✅ древо: персон 3, семей 2, детей 2');
+        assert.match(trace[report + 1].log, /import\.backup\.ready[\s\S]+import\.clear[\s\S]+import\.apply\.families[\s\S]+import\.apply\.edges[\s\S]+import\.done persons=3 families=2 children=2/);
+        assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
         assert.doesNotMatch(logs.join('\n'), /Анна|Борис|Вера|Хвост/);
     });
 
