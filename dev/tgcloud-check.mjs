@@ -16,8 +16,17 @@ const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/tem
 const names = ['Анна 1950-01-07', 'Борис 1970-02-08', 'Вера 2000-03-09'];
 const tree = names.map((name, i) => '-'.repeat(i + 1) + name).join('\n');
 const input = ['/bell', tree, '/bell'];
+const gedTree = '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n0 @I1@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR';
+const gedWithDateless = gedTree.replace('0 TRLR', '0 @I42@ INDI\n1 NAME Бездатный\n0 @I43@ INDI\n1 NAME Супруга\n0 @F1@ FAM\n1 HUSB @I42@\n1 WIFE @I43@\n0 TRLR');
+const documents = [
+    { file_id: 'ged', file_name: 'Древо чата.ged' },
+    { file_id: 'txt', file_name: 'Древо чата.ged.txt' },
+    { file_id: 'missing', file_name: 'Недоступен.ged' },
+];
 
 if (process.argv[2] === '--run-bundle') {
+    const fileImport = process.argv[3] === '--files';
+    const dateless = process.argv[3] === '--dateless';
     delete process.env.TG_TOKEN;
     const { withBotApi } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -33,24 +42,66 @@ if (process.argv[2] === '--run-bundle') {
         'atob', 'btoa', 'Blob', 'FormData', 'Headers', 'Request', 'Response', 'ReadableStream', 'navigator']) delete globalThis[name];
     const load = async name => (await import(new URL(name, bundle))).default;
     const message = await load('handlers/message.js');
-    assert.equal(typeof await load('handlers/callback_query.js'), 'function');
+    const callback = await load('handlers/callback_query.js');
+    assert.equal(typeof callback, 'function');
     const trace = [];
     const chat = { id: 1, type: 'private', first_name: 'Tester' };
     const from = { id: 1, is_bot: false, first_name: 'Tester' };
-    await withBotApi((method, params) => {
-        assert.ok(['sendMessage', 'editMessageText'].includes(method), `Unexpected Bot API call: ${method}`);
-        assert.equal(params.chat_id, chat.id);
-        trace.push({ method, params });
-        return { message_id: params.message_id ?? 100 + trace.length };
-    }, async () => {
-        for (const [i, text] of input.entries()) {
-            const payload = { message_id: i + 1, date: Math.floor(Date.now() / 1000), chat, from, text };
-            if (text.startsWith('/')) payload.entities = [{ type: 'bot_command', offset: 0, length: text.length }];
-            await message(payload, { update: { update_id: i + 1, message: payload } });
+    let updateId = 0;
+    const deliver = (handler, field, payload) => handler(payload, { update: { update_id: ++updateId, [field]: payload } });
+    const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
+    const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
+    await withBotApi(async (method, params) => {
+        const messageId = params.message_id ?? 101 + trace.length;
+        if (fileImport && method === 'getFileContent') {
+            trace.push({ method, params });
+            if (params === 'missing') throw new Error('Unavailable');
+            return new TextEncoder().encode(params === 'ged' ? gedTree : '\uFEFF' + tree);
         }
+        assert.ok(['sendMessage', 'editMessageText'].includes(method)
+            || fileImport && ['sendDocument', 'answerCallbackQuery'].includes(method), `Unexpected Bot API call: ${method}`);
+        if (method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
+        trace.push({ method, params, messageId });
+        return { message_id: messageId };
+    }, async () => {
+        if (dateless) {
+            await command(gedWithDateless);
+            await command('/Бездатный ~I42');
+            return;
+        }
+        for (const text of input) await command(text);
+        if (!fileImport) return;
+        for (const document of documents.slice(0, 2)) {
+            await post({ document });
+            const prompt = trace.at(-1);
+            assert.ok(prompt.params.text.includes('Файл ' + document.file_name) && !prompt.params.text.startsWith('💥'), prompt.params.text);
+            const yes = prompt.params.reply_markup.inline_keyboard.flat().find(button => button.text === 'Да');
+            assert.ok(yes);
+            await deliver(callback, 'callback_query', { id: document.file_id, from, data: yes.callback_data,
+                message: { chat, message_id: prompt.messageId, text: prompt.params.text } });
+            await command('/bell');
+        }
+        await post({ document: documents[2] });
+        assert.match(trace.at(-1).params.text, /Не удалось скачать файл Недоступен\.ged\. Повторите отправку/);
+        await command('/bell');
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud opens the exact card of a person without a date', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-dateless-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--dateless'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
+        assert.equal(trace.at(-1).method, 'sendMessage');
+        const { text, reply_markup: markup } = trace.at(-1).params;
+        assert.ok(text.includes('Бездатный ~I42'), text);
+        const buttons = markup.inline_keyboard.flat().map(button => button.text);
+        assert.ok(buttons.includes('🔔'));
+        assert.doesNotMatch(buttons.join(' '), /👀|🌙/u);
+    });
+
     test('built tgcloud handles a text tree and bell like local TG and WB', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -121,6 +172,32 @@ if (process.argv[2] === '--run-bundle') {
         assert.doesNotThrow(() => checkWebhook(webhook));
         assert.throws(() => checkWebhook(webhook.replace('✓ in sync', '✗ OUT OF SYNC')), /not in sync/);
         assert.throws(() => checkWebhook(webhook.replace(', callback_query', '')), /expected update types/);
+    });
+
+    test('built tgcloud downloads, confirms and replaces from both file formats without timers', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-files-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--files'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
+        assert.deepEqual(trace.filter(row => row.method === 'getFileContent').map(row => row.params),
+            ['ged', 'txt', 'missing']);
+        for (const [i, document] of documents.slice(0, 2).entries()) {
+            const toast = trace.findIndex(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === document.file_id);
+            const backup = trace.findIndex((row, at) => at > toast && row.method === 'sendDocument' && row.params.document.filename.endsWith('-old.ged'));
+            const applied = trace.findIndex((row, at) => at > backup && row.method === 'editMessageText'
+                && row.params.text.startsWith('✅ древо: персон ' + (i ? 3 : 1)));
+            assert.match(trace[toast]?.params.text, /идёт замена/);
+            assert.ok(toast >= 0 && toast < backup && backup < applied);
+        }
+        const reports = trace.filter(row => row.method === 'editMessageText' && /^Галина |^Анна |^Борис |^Вера /.test(row.params.text));
+        assert.equal(reports.length, 4);
+        assert.match(reports[1].params.text, /Галина 1980-04-10/);
+        assert.doesNotMatch(reports[1].params.text, /Анна/);
+        assert.doesNotMatch(reports[2].params.text, /Галина/);
+        for (const name of names) assert.ok(reports[2].params.text.includes(name));
+        assert.equal(reports[3].params.text, reports[2].params.text);
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {

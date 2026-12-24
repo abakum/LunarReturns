@@ -476,7 +476,7 @@ test('WB accepts backup cancellation from the next poll while upload waits', { t
             signal.throwIfAborted();
         }
         if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
-        if (method === 'editMessageText' && params.text === 'Замена отменена, прежнее дерево цело') { done = true; finished.resolve(); }
+        if (method === 'editMessageText' && params.text === 'Замена отменена, прежнее древо цело') { done = true; finished.resolve(); }
         return ok({ message_id: nextId });
     }, { fileContent });
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
@@ -591,7 +591,7 @@ test('WB rolls back a failing replacement and keeps its request after restart', 
             from: { id: 11 }, message: { message_id: 101 + i, chat: { id: 55, type: 'private' } } } }]);
         assert.equal(database.prepare('SELECT name FROM indi WHERE chat=55').get().name, 'Анна');
         assert.equal(database.prepare('SELECT count(*) AS n FROM lr_import WHERE chat=55').get().n, 1);
-        assert.ok(sent.some(([m, p]) => m === 'editMessageText' && /прежнее дерево сохранено/.test(p.text)));
+        assert.ok(sent.some(([m, p]) => m === 'editMessageText' && /прежнее древо сохранено/.test(p.text)));
     } finally { database.close(); }
 });
 

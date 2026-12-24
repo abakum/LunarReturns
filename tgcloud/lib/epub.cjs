@@ -113,7 +113,7 @@ function viewerEpub(gedcom, title, heroXref, annotations, { heroKey, radius = 1,
         .replace('<!doctype html><html lang="ru">', '<!DOCTYPE html>' + htmlRoot + '>')
         .replace(/<(meta|input)\b[^>]+>/g, tag => tag.slice(0, -1) + ' />')
         .replace(/<p id="status" role="status"><\/p><noscript>[^<]*<\/noscript>/,
-            () => `<p id="status" role="status">${hasChart ? 'Древо и росписи требуют JavaScript. ' : 'Для просмотра дерева нужен JavaScript. '}Android: <a href="https://github.com/readium/kotlin-toolkit/releases">Readium (APK в разделе Assets)</a>. Windows, macOS, Linux, iOS и iPadOS: <a href="https://www.thoriumreader.com/en/download/">Thorium Reader</a>. Если не удаётся открыть дерево или роспись, распакуйте EPUB как ZIP и откройте <code>EPUB/${escapedTitle}.xhtml</code> в браузере.</p>`)
+            () => `<p id="status" role="status">${hasChart ? 'Древо и росписи требуют JavaScript. ' : 'Для просмотра древа нужен JavaScript. '}Android: <a href="https://github.com/readium/kotlin-toolkit/releases">Readium (APK в разделе Assets)</a>. Windows, macOS, Linux, iOS и iPadOS: <a href="https://www.thoriumreader.com/en/download/">Thorium Reader</a>. Если не удаётся открыть древо или роспись, распакуйте EPUB как ZIP и откройте <code>EPUB/${escapedTitle}.xhtml</code> в браузере.</p>`)
         + html.slice(scriptStart).replace(/(<script\b[^>]*>)([\s\S]*?)<\/script>/g,
             (_, tag, content) => tag + '<![CDATA[' + content.replaceAll(']]>', ']]]]><![CDATA[>') + ']]></script>');
     const now = new Date();

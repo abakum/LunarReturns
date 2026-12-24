@@ -9,6 +9,7 @@ const { startPollingDaily } = require('./tgcloud/lib/local-daily.cjs');
 const { reportStartup } = require('./tgcloud/lib/event-conflicts.cjs');
 const { runLocalPolling } = require('./runtime/polling-inbox.cjs');
 const { runRuntime, startProcess } = require('./runtime/local-bot.cjs');
+const { downloadDocument } = require('./runtime/download-document.cjs');
 
 const pollTimeout = 30;
 const validId = id => Number.isSafeInteger(id) && id !== 0;
@@ -91,13 +92,8 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
             }, call, wait, pool, async download(path) {
             const parts = typeof path === 'string' ? path.split('/') : [];
             if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid WB file path');
-            try {
-                const res = await fetchApi(`https://chat.wb.ru/v3/api/file/bot${encodedToken}/${parts.map(encodeURIComponent).join('/')}`, {
-                    redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-                });
-                if (res.ok) return new Uint8Array(await res.arrayBuffer());
-            } catch { signal.throwIfAborted(); }
-            throw new Error('WB file download failed');
+            return downloadDocument(`https://chat.wb.ru/v3/api/file/bot${encodedToken}/${parts.map(encodeURIComponent).join('/')}`,
+                { fetchApi, signal, wait });
         } });
         const groupCall = async (method, params) => {
             try { return await call(method, params); }

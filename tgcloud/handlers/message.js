@@ -100,7 +100,7 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards) =>
     return sent;
 };
 
-// «Да» автоматически резервирует прежнее дерево перед заменой.
+// «Да» автоматически резервирует прежнее древо перед заменой.
 const dropKb = (id) => ({
     inline_keyboard: [[
         { text: "Нет", callback_data: id ? `ged:ign:${id}` : "ged:ign" },
@@ -109,23 +109,12 @@ const dropKb = (id) => ({
 });
 
 // дроп .ged-документа: скачать, разобрать, запомнить в ged_drops (последний
-// дроп выигрывает); «Да» — ЗАМЕНА дерева (сначала прежнее дерево файлом
+// дроп выигрывает); «Да» — ЗАМЕНА древа (сначала прежнее древо файлом
 // <имя>-old.ged перед очисткой)
 
-// скачать текст документа-дропа с ретраями: файл отдаётся не сразу
-// (ВК: HTTP 502 от CDN) — после дропа ждём 3 с, попытка; провал — ещё 3 с и
-// попытка, ещё 3 с и последняя (ВК-копия: lunarreturns.js, fetchDocText)
 async function downloadDoc(doc, ged = false) {
-    for (let i = 0; i < 3; i++) {
-        await new Promise(r => setTimeout(r, 3000));
-        try {
-            const bytes = await api.getFileContent(doc.file_id);
-            return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
-        } catch (e) {
-            if (i === 2) throw e;
-            console.warn("doc download retry", (i + 1) + "/3:", e.message);
-        }
-    }
+    const bytes = await api.getFileContent(doc.file_id);
+    return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
 async function promptImport(chatId, vals, text, local, messageId) {
@@ -151,7 +140,7 @@ async function gedDrop(chatId, doc, fromId, local, messageId) {
         content = await downloadDoc(doc, true);
     } catch (e) {
         console.error("ged download:", e.message);
-        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + " (трижды; повторите отправку файла в чат)" });
+        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат." });
         return;
     }
     const g = local?.parseImport ? await local.parseImport('parse_gedcom', content, parseGedcom) : parseGedcom(content);
@@ -163,7 +152,7 @@ async function gedDrop(chatId, doc, fromId, local, messageId) {
     const s = gedStats(g);
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
     await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата деревом?", local, messageId);
+        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId);
     if (!local) console.log("ged drop:", name, "chat", chatId);
 }
 
@@ -180,7 +169,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
         content = await downloadDoc(doc);
     } catch (e) {
         console.error("txt download:", e.message);
-        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + " (трижды; повторите отправку файла в чат)" });
+        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат." });
         return;
     }
     const tree = local?.parseImport ? await local.parseImport('parse_flat', content, parseTree) : parseTree(content);
@@ -564,7 +553,7 @@ export default async function (message, ctx) {
     }
 
     // сообщение-гедком → ЗАМЕНА древа (до разбора триггеров); не пустой чат —
-    // сначала автоматический резерв прежнего дерева файлом
+    // сначала автоматический резерв прежнего древа файлом
     const g = parseGedcom(text);
     if (g) {
         const st = gedStats(g);

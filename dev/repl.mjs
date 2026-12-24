@@ -113,7 +113,7 @@ globalThis.__tgdev = {
         if (process.env.LR_BACKUP_FAIL && (
             method === 'sendDocument' && /-old\.ged$/.test(params.document?.filename || '')
             || process.env.LR_BACKUP_FAIL === 'all' && method === 'sendMessage'
-                && String(params.text).startsWith('🧬 Резерв прежнего дерева'))) {
+                && String(params.text).startsWith('🧬 Резерв прежнего древа'))) {
             console.log('    injected backup failure: ' + method);
             throw new Error('injected backup failure');
         }
@@ -247,7 +247,7 @@ const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPoll
             signal.throwIfAborted();
         }
         if (process.env.LR_PARITY_BACKUP_CANCEL && backupRetried && !backupCancelQueued && method === 'editMessageText'
-            && /^🧬 Резерв прежнего дерева ⏳\.+$/.test(params.text)) {
+            && /^🧬 Резерв прежнего древа ⏳\.+$/.test(params.text)) {
             backupCancelQueued = true;
             const cancel = params.reply_markup?.inline_keyboard?.flat().find(button => button.text === '❌');
             if (cancel) queueMicrotask(() => {

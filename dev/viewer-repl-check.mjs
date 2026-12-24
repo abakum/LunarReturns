@@ -477,12 +477,12 @@ function checkHiddenExports() {
         assert.equal(backup.files.find(f => f.name.endsWith('-old.ged'))?.bytes.toString(), full);
         const fallback = run(platform, 'hide-backup-fallback', [`!ged ${source}`, '/2 2'], 'backup', { ...resume, backupFailure: 'document', vkWait: 6000 });
         if (platform === 'tg') {
-            assert.match(texts(fallback), /Резерв прежнего дерева \(текстом\)/);
+            assert.match(texts(fallback), /Резерв прежнего древа \(текстом\)/);
             assert.match(texts(fallback), /1 JAN 2000\n3 TIME 00:47/);
             assert.match(texts(fallback), /PRIVATEPERSON/);
         } else {
-            assert.match(texts(fallback), /замена отменена, прежнее дерево цело/);
-            assert.doesNotMatch(texts(fallback), /Резерв прежнего дерева \(текстом\)|PRIVATEPERSON/);
+            assert.match(texts(fallback), /замена отменена, прежнее древо цело/);
+            assert.doesNotMatch(texts(fallback), /Резерв прежнего древа \(текстом\)|PRIVATEPERSON/);
         }
         const restored = run(platform, 'hide-disabled', ['/start', '>2 /hIdE0@lunarreturns_bot', '/start', '/gedcom', '/links'], '', resume);
         assert.match(texts(restored), /\(hide=1\)[\s\S]*\(hide=0\)/);
@@ -718,9 +718,12 @@ for (const platform of ['tg', 'vk']) {
             { database, fresh: false });
         const replies = lookup.events.filter(e => e.method === (platform === 'tg' ? 'sendMessage' : 'messages.send'))
             .map(e => ({ text: e.params.text ?? e.params.message, keyboard: e.params.reply_markup ?? JSON.parse(e.params.keyboard || 'null') }));
+        const edits = lookup.events.filter(e => e.method === (platform === 'tg' ? 'editMessageText' : 'messages.edit'));
         for (const [i, key] of [ordinary, duplicate, estimated].entries()) {
             assert.ok(replies[i].text.includes(key.slice(1, key.lastIndexOf(' '))), lookup.log);
-            assert.match(JSON.stringify(replies[i].keyboard), /👀/);
+            const panel = edits.find(({ params }) => (params.text ?? params.message) === replies[i].text.replace(/\n⏳$/, ''));
+            const keyboard = replies[i].keyboard ?? panel?.params.reply_markup ?? JSON.parse(panel?.params.keyboard || 'null');
+            assert.match(JSON.stringify(keyboard), /👀/);
         }
         for (const [i, key] of [dateless, otherStub].entries()) {
             assert.ok(replies[i + 3].text.includes(key.slice(1)), lookup.log);
@@ -817,7 +820,7 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(bellAnchor, radiusProbe.log);
     assert.match(radiusProbe.log, /\[4\.\d+\] 5(?:️⃣)?(?=\s|$)/u);
     assert.doesNotMatch(radiusProbe.log, /\[4\.\d+\] [6-9](?:️⃣)?(?=\s|$)/u);
-    const shortAnchor = radiusProbe.log.match(/^\[(\d+)\] sendMessage:[^\n]*\n +Unrelated /m)?.[1];
+    const shortAnchor = radiusProbe.log.match(/^\[(\d+)\] sendMessage:[^\n]*\n +1 Unrelated 1725-01-01$/m)?.[1];
     assert.ok(shortAnchor, radiusProbe.log);
 
     const formatsByExtension = { gedcom: '.ged', epub: '.epub', pdf: '.pdf', html: platform === 'tg' ? '.html' : '.zip' };
@@ -953,14 +956,23 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(bellButton, focus.log);
     const select = '/4 ' + radiusButton[1];
     const focusTap = '/4 ' + button[1];
-    const focusEdits = result => result.events.filter(e => platform === 'tg'
+    const isFocusEdit = e => platform === 'tg'
         ? e.method === 'editMessageText' && e.params.message_id === 4
-        : e.method === 'messages.edit' && e.params.conversation_message_id === '12')
-        .map(e => e.params.text || e.params.message);
+        : e.method === 'messages.edit' && e.params.conversation_message_id === '12';
+    const focusEdits = events => events.filter(isFocusEdit).map(messageText);
     const switched = run(platform, 'select-radius', [...setup, '/Павел I', select]);
-    assert.deepEqual(focusEdits(switched), ['2 Павел I Петрович Романов 1754-09-20 1801-03-11']);
+    const toast = switched.events.findIndex(({ method, params }) => platform === 'tg'
+        ? method === 'answerCallbackQuery' && params.text === 'деды-внуки'
+        : method === 'messages.sendMessageEventAnswer' && JSON.parse(params.event_data).text === 'деды-внуки');
+    assert.ok(toast >= 0, switched.log);
+    const beforeTap = switched.events.slice(0, toast);
+    const initialHeader = '1 Павел I Петрович Романов 1754-09-20 1801-03-11';
+    assert.ok(beforeTap.some(e => e.method === (platform === 'tg' ? 'sendMessage' : 'messages.send')
+        && messageText(e) === initialHeader + (platform === 'tg' ? '\n⏳' : '')), switched.log);
+    assert.deepEqual(focusEdits(beforeTap), platform === 'tg' ? [initialHeader] : []);
+    assert.deepEqual(focusEdits(switched.events.slice(toast + 1)), ['2 Павел I Петрович Романов 1754-09-20 1801-03-11']);
     const rang = run(platform, 'ring-selected-radius', [...setup, '/Павел I', select, '/4 ' + bellButton[1]]);
-    const bellEdits = focusEdits(rang);
+    const bellEdits = focusEdits(rang.events);
     assert.match(bellEdits.at(-2), /^2 Павел I[^\n]*\n🔔⏳$/);
     assert.match(bellEdits.at(-1), /^2 Павел I[^\n]*\n[\s\S]+/);
     assert.doesNotMatch(bellEdits.at(-1), /⏳/);

@@ -149,7 +149,7 @@ assert.equal(annotations.I2.find(row => row.xref === 'I1').kinship, 'сын');
         assert.deepEqual(row.links.filter(l => l.start >= row.text.indexOf('Похоронен:')).map(l => l.href), linked ? [href] : []);
     }
 }
-const html = viewerHtml(gedcom, 'Тест <дерева>', 'I1', annotations, { snapshot });
+const html = viewerHtml(gedcom, 'Тест <древа>', 'I1', annotations, { snapshot });
 const data = JSON.parse(html.match(/<script id="tree-data" type="application\/json">(.*?)<\/script>/s)[1]);
 assert.equal(data.gedcom, gedcom);
 assert.equal(data.heroXref, 'I1');
@@ -158,7 +158,7 @@ const hostile = viewerHtml('</script><script>globalThis.pwned=1</script>\u2028',
 assert(!hostile.includes('<img src=x'));
 assert(!hostile.includes('</script><script>globalThis.pwned'));
 fs.writeFileSync(path.join(dir, 'tree.html'), html);
-fs.writeFileSync(path.join(dir, 'empty.html'), viewerHtml('0 HEAD\n0 TRLR', 'Пустое дерево'));
+fs.writeFileSync(path.join(dir, 'empty.html'), viewerHtml('0 HEAD\n0 TRLR', 'Пустое древо'));
 const romanov = fs.readFileSync(new URL('./fixtures/Romanov_family.ged', import.meta.url), 'utf8');
 fs.writeFileSync(path.join(dir, 'romanov.html'), viewerHtml(romanov, 'Романовы'));
 fs.writeFileSync(path.join(dir, 'single.html'), viewerHtml('0 HEAD\n0 @I1@ INDI\n1 NAME Один\n0 TRLR', 'Один', 'absent'));
@@ -251,7 +251,7 @@ try {
         assert.equal(await picker.inputValue(), '/Иван Тест 1980-01-01');
         const tip = page.locator('#touch-tip');
         assert(await tip.isVisible());
-        const treeLink = tip.getByRole('link', { name: 'дерево', exact: true });
+        const treeLink = tip.getByRole('link', { name: 'древо', exact: true });
         assert.equal(await treeLink.getAttribute('href'), 'https://pewu.github.io/topola-viewer/');
         assert.equal(await treeLink.getAttribute('target'), '_blank');
         const docs = tip.getByRole('link', { name: 'родственные связи' });
@@ -464,7 +464,7 @@ try {
             const tree = await page.locator('#tree').boundingBox();
             assert(Math.abs(card.x + card.width / 2 - tree.x - tree.width / 2) <= 1);
             assert(Math.abs(card.y + card.height / 2 - tree.y - tree.height / 2) <= 1);
-            const track = page.getByRole('scrollbar', { name: 'Прокрутка дерева' });
+            const track = page.getByRole('scrollbar', { name: 'Прокрутка древа' });
             if (viaSelect) {
                 const camera = () => page.locator('#chart').evaluate(node => {
                     const { e, f } = node.transform.baseVal.getItem(0).matrix;
@@ -491,7 +491,7 @@ try {
     }
     console.log('Chromium file:// offline desktop/mobile, person search/history, focus, zoom/pan/fit, Romanov, escaping: OK');
 
-    const title = 'Тест & дерево';
+    const title = 'Тест & древо';
     const bookPath = path.join(dir, 'tree.xhtml');
     const rows = [snapshot[0][0], snapshot[0][3], ...Array.from({ length: 72 }, (_, i) => ({
         key: i === 0 ? 'I30' : 'BAR' + i, name: i === 0 ? 'Мать Тест' : 'Дополнительная персона ' + i,

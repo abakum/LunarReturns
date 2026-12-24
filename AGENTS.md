@@ -56,8 +56,8 @@ and true. For the full SDK reference (db, Bot API, fetch), see
    Оффлайн-репл для ВК: `node dev/vk-repl.mjs --fresh` (см. шапку файла)
    **репл-тест интерфейсного слоя VK-бота после правок, обязателен**.
 3. `node lunarreturns.js test "..."` — быстрая проверка ВК-логики без токена.
-Пуш в облако только после 1–2: `npx tgcloud status` → `push` → `migrate`
-(если менялась `schema.js`; деплой БД не трогает).
+Публикация в Telegram Serverless только после проверок, через GitHub Actions
+**Deploy tgcloud**. Сборка, миграция и проверка описаны в [TGCLOUD.md](TGCLOUD.md).
 
 [Telegram Serverless]: https://core.telegram.org/bots/serverless
 
@@ -103,11 +103,9 @@ and true. For the full SDK reference (db, Bot API, fetch), see
 | `docs/`               | Справочники SDK (`tgcloud-sdk.md`) и платформы (`tgcloud-serverless.md`, локальная копия — VPN не нужен). Не деплоятся. |
 | `.tgcloud/`           | Состояние CLI (токен, снапшот). **Не редактировать** — gitignored. |
 
-Only `.js` files under `tgcloud/` (`schema.js`, `lib/`, `handlers/`, `endpoints/`) are deployed
-as code, plus — when `tgcloud.jsonc` names one — the front-end's build folder as
-the Mini App's static files. Everything else (Markdown, config, `.tgcloud/`, the
-front-end's sources) is local-only. Module names are relative to `tgcloud/`: the
-file `tgcloud/handlers/message.js` is the module `handlers/message`.
+Only `.js` modules under the compiled project's `tgcloud/` are deployed as code.
+Module names are relative to that directory: `tgcloud/handlers/message.js` is
+the module `handlers/message`. The current workflow ships no Mini App assets.
 
 ## Mini App front-end
 
@@ -127,8 +125,8 @@ is deployed next to the bot and served as the Mini App at
   `tgcloud.json` instead — never both). `"static": "dist"` is accepted as a
   shorthand for `{ "source": "dist" }`.
   `"static": false` removes the deployed site on the next push.
-- **Build before you push.** `push` uploads the folder as it is on disk; it never
-  runs the build. `npm run deploy` (build + push) is the safe default.
+- **Build before publishing.** `push` never builds application code. For this
+  repository use the build and Actions workflow in [TGCLOUD.md](TGCLOUD.md).
 - The front-end is ordinary browser code with npm packages — none of the
   `tgcloud/` module rules apply to it, and `tgcloud/` modules can't import it.
   It talks to the bot's code only through **endpoints** (below).
@@ -203,27 +201,10 @@ Full API in [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md). The non-obvious parts:
   Deleting the declaration does *not* drop anything.
 - **Type changes aren't automatic** — do them by hand with `db.run(...)`.
 
-## Deploy & migrate workflow — Telegram-бот
+## Deploy & migrate workflow
 
-**Deploying never touches the database.** Schema sync is a separate, explicit step.
-
-The CLI is installed globally (`tgcloud`), but `npx tgcloud <command>` works the
-same; `npm run deploy` = `tgcloud push`:
-
-```
-npx tgcloud status     # what changed locally vs the cloud
-npx tgcloud push       # deploy modules (and the static build) to the cloud
-npx tgcloud migrate    # apply tgcloud/schema.js changes to the database (interactive)
-npx tgcloud run <module> [args]   # execute a handler or endpoint server-side
-npx tgcloud pull       # bring the local project in line with the cloud
-npx tgcloud login      # link this project to a bot
-npx tgcloud webhook    # show the bot's webhook and whether it matches your handlers
-```
-
-After you change `tgcloud/schema.js`, `push` reports what the DB *would* change but applies
-nothing — run `npx tgcloud migrate` to actually apply it.
-
-The platform manages the bot's webhook for you, derived from your deployed
-`handlers/*`, and refreshes it on `push`. If it ever drifts — e.g. someone called
-`setWebhook` with the raw bot token — `npx tgcloud webhook` shows the mismatch and
-`npx tgcloud webhook sync` repairs it.
+Use [TGCLOUD.md](TGCLOUD.md) for Telegram Serverless deployment. Build and test
+with `npm run build:tgcloud` and `npm run test:tgcloud`, then use the manual
+**Deploy tgcloud** GitHub Actions workflow. Deploy the compiled ESM project
+in `.tgcloud/build/`, not the source tree. The workflow applies DB migrations
+as a separate step and verifies the platform-managed webhook.

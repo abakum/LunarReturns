@@ -245,7 +245,7 @@ export default async function (cq, ctx) {
     }
 
     if (data === "del:yes") {
-        // глобальное удаление: дерево чата (персоны/свадьбы/связи/семьи) целиком,
+        // глобальное удаление: древо чата (персоны/свадьбы/связи/семьи) целиком,
         // настройки остаются; как в VK: HELP и клавиатура возвращаются
         const remove = async () => {
             if (deleteTap && !await localDelete.consume(chatId, deleteTap[2])) throw new Error('Delete request superseded');
@@ -583,20 +583,20 @@ export default async function (cq, ctx) {
             catch (err) {
                 if (!local) throw err;
                 console.error('local tree replacement failed:', err.code || err.name);
-                await measure('report', () => editText('💥 Не удалось заменить древо; прежнее дерево сохранено. Перешлите файл для новой попытки.', emptyMarkup));
+                await measure('report', () => editText('💥 Не удалось заменить древо; прежнее древо сохранено. Перешлите файл для новой попытки.', emptyMarkup));
             }
         };
-        // роспись .ged.txt: ЗАМЕНА дерева чата (с резервом сначала файлом)
+        // роспись .ged.txt: ЗАМЕНА древа чата (с резервом сначала файлом)
         if (/\.ged\.txt$/i.test(row.fileName)) {
             const backup = await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup), result => result === true);
             if (backup !== true) {
-                await measure('report', () => editText(backup === 'cancelled' ? 'Замена отменена, прежнее дерево цело'
-                    : '💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело', emptyMarkup));
+                await measure('report', () => editText(backup === 'cancelled' ? 'Замена отменена, прежнее древо цело'
+                    : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', emptyMarkup));
                 return;
             }
             const tree = await measure('parse', () => local?.parseImport
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
-            if (!tree) { await editText('Замена отменена, прежнее дерево цело', emptyMarkup); return; }
+            if (!tree) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
             if ((await getSettings(chatId)).trim) trimImport(tree);
             const replace = async () => { await clearChatTree(chatId); return applyTree(chatId, tree); };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
@@ -612,7 +612,7 @@ export default async function (cq, ctx) {
         }
         const g = await measure('parse', () => local?.parseImport
             ? local.parseImport('parse_gedcom', row.content, parseGedcom) : parseGedcom(row.content), Boolean);
-        if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее дерево цело', emptyMarkup); return; }
+        if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
         const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, true, commit || undefined, measure, local?.publishBackup));
         if (!r) return;
         const parts = splitText(r.head);

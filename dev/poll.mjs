@@ -10,6 +10,7 @@ import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
 import { reportStartup } from '../tgcloud/lib/event-conflicts.cjs';
 import { runLocalPolling } from '../runtime/polling-inbox.cjs';
 import { runRuntime, validateUpdates, startProcess } from '../runtime/local-bot.cjs';
+import { downloadDocument } from '../runtime/download-document.cjs';
 
 const root = new URL('../', import.meta.url);
 
@@ -63,13 +64,8 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
             async download(path) {
                 const parts = typeof path === 'string' ? path.split('/') : [];
                 if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid Telegram file path');
-                try {
-                    const res = await fetchApi(`https://api.telegram.org/file/bot${token}/${parts.map(encodeURIComponent).join('/')}`, {
-                        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-                    });
-                    if (res.ok) return new Uint8Array(await res.arrayBuffer());
-                } catch { signal.throwIfAborted(); }
-                throw new Error('Telegram file download failed');
+                return downloadDocument(`https://api.telegram.org/file/bot${token}/${parts.map(encodeURIComponent).join('/')}`,
+                    { fetchApi, signal, wait: sleep });
             },
         });
         let offset = state?.offset ?? 0;

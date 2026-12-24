@@ -1012,7 +1012,7 @@ for (const mabt of [12, 13, 14]) {
 }
 
 // ==================== 5. фокус-радиус родни ====================
-// дерево: дед+бабка → (отец, тётя), отец+мать → (сын, дочь), тётя → двоюродный
+// древо: дед+бабка → (отец, тётя), отец+мать → (сын, дочь), тётя → двоюродный
 const FOCUS_CH = 3;
 const focusPersons = [
     { n: 'Дед', d: '1930-01-01' }, { n: 'Бабка', d: '1932-02-02' },
@@ -2409,7 +2409,7 @@ const ABT_CH = 143;
     if (VK.weddingRows(ABT_CH)[0].mabt !== 5) { failed++; console.log('✗ abt-гранулярность свадьбы'); }
     cmp('abt гедком', VK.gedcomText(ABT_CH), await TG.gedcomText(ABT_CH));
     cmp('abt пачка', VK.chatFlatText(ABT_CH), await TG.chatFlatText(ABT_CH));
-    // round-trip: экспорт → импорт → то же дерево
+    // round-trip: экспорт → импорт → то же древо
     const vkGed = VK.gedcomText(ABT_CH), tgGed = await TG.gedcomText(ABT_CH);
     if (!vkGed.includes('2 DATE 1972') || !vkGed.includes('2 DATE ABT 3 APR 1980')
         || !vkGed.includes('2 DATE ABT 1985') || vkGed.includes('2 DATE ABT 1 JAN 1972')

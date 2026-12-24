@@ -53,12 +53,12 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
         const { log, people } = result;
         if (scenario === 'reject' || scenario === 'failure') {
             assert.deepEqual(people.sort(), ['Old Child', 'Old Parent']);
-            assert.match(log, scenario === 'reject' ? /Файл не добавлен/ : /замена отменена, прежнее дерево цело/);
+            assert.match(log, scenario === 'reject' ? /Файл не добавлен/ : /замена отменена, прежнее древо цело/);
         } else {
             assert.deepEqual(people.sort(), ['New Child', 'New Parent']);
         }
         if (scenario === 'empty' || scenario === 'reject') {
-            assert.doesNotMatch(log, /Резерв прежнего дерева|backup upload:/);
+            assert.doesNotMatch(log, /Резерв прежнего древа|backup upload:/);
         } else if (scenario === 'success' || scenario === 'dateless') {
             let backup;
             if (platform === 'tg') {
@@ -73,15 +73,15 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
             }
             assert.match(backup, /Old/);
             assert.doesNotMatch(backup, /New/);
-            assert.match(log, /Резерв прежнего дерева/);
+            assert.match(log, /Резерв прежнего древа/);
         } else if (platform === 'tg') {
             assert.match(log, /backup upload:/);
-            if (scenario === 'fallback') assert.match(log, /Резерв прежнего дерева \(текстом\)/);
+            if (scenario === 'fallback') assert.match(log, /Резерв прежнего древа \(текстом\)/);
             else assert.match(log, /backup text:/);
         } else {
             // Direct REPL (like catch-up) cannot receive cancellation while importing.
             assert.match(log, /ged upload attempt 1.*-old\.ged/);
-            assert.doesNotMatch(log, /Резерв прежнего дерева \(текстом\)/);
+            assert.doesNotMatch(log, /Резерв прежнего древа \(текстом\)/);
         }
         console.log(platform + ' ' + ext + ' ' + scenario + ': OK');
     }

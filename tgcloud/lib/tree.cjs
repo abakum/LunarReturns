@@ -407,7 +407,7 @@ function eventListText(rows, byFullDate = false, mmddNow = "") {
     return map(sortEvents(eventRows(rows, byFullDate), byFullDate, mmddNow));
 }
 
-// GEDCOM 5.5.1 по чату — выгрузка дерева: INDI из персон (плюс заглушки-
+// GEDCOM 5.5.1 по чату — выгрузка древа: INDI из персон (плюс заглушки-
 // супруги без даты — без BIRT), FAM из семей (усекаются до выбранных
 // персон; каждая запись семьи сохраняется отдельно).
 // keys — необязательный набор персон: фрагмент только по ним (для

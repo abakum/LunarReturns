@@ -158,7 +158,7 @@ const srv = http.createServer((req, res) => {
             if (process.env.LR_PARITY_REPORT_FAIL && ['messages.edit', 'messages.send'].includes(method)
                 && /^✅ древо:/.test(p.message)) return json({ error: { error_code: 15, error_msg: 'injected report rejection' } });
             if (process.env.LR_BACKUP_FAIL === 'all' && method === 'messages.send'
-                && String(p.message).startsWith('🧬 Резерв прежнего дерева'))
+                && String(p.message).startsWith('🧬 Резерв прежнего древа'))
                 return json({ error: { error_code: 100, error_msg: 'injected backup text failure' } });
             if ((method === 'messages.send' || method === 'messages.edit') && p.keyboard !== undefined) {
                 let keyboard;
@@ -185,11 +185,11 @@ const srv = http.createServer((req, res) => {
                 return json({ response: p.peer_ids ? [{ peer_id: m.peer, message_id: m.mid, conversation_message_id: m.cmid }] : m.mid });
             }
             if (method === 'messages.edit') {
-                if (process.env.LR_PARITY_BACKUP_RETRY && !backupRetried && p.attachment && p.message === '🧬 Резерв прежнего дерева') {
+                if (process.env.LR_PARITY_BACKUP_RETRY && !backupRetried && p.attachment && p.message === '🧬 Резерв прежнего древа') {
                     backupRetried = true;
                     return json({ error: { error_code: 10, error_msg: 'injected temporary backup failure' } });
                 }
-                if (process.env.LR_PARITY_BACKUP_REJECT && p.attachment && p.message === '🧬 Резерв прежнего дерева')
+                if (process.env.LR_PARITY_BACKUP_REJECT && p.attachment && p.message === '🧬 Резерв прежнего древа')
                     return json({ error: { error_code: 909, error_msg: 'Cannot edit this message' } });
                 if (process.env.LR_PARITY_CONFIRM_FAIL && !rejectedConfirmation && String(p.message).startsWith('Удалить все события чата?')) {
                     rejectedConfirmation = true;
@@ -207,7 +207,7 @@ const srv = http.createServer((req, res) => {
                     if (p.attachment !== undefined) m.attachment = p.attachment;
                     showBot(m, true);
                     if (process.env.LR_PARITY_BACKUP_CANCEL && backupRetried && !backupCancelQueued
-                        && /^🧬 Резерв прежнего дерева ⏳\.+$/.test(p.message)) {
+                        && /^🧬 Резерв прежнего древа ⏳\.+$/.test(p.message)) {
                         const cancel = JSON.parse(m.kb).buttons.flat().find(button => button.action.label === '❌');
                         backupCancelQueued = true;
                         if (cancel) void enqueue('message_event', { peer_id: m.peer, conversation_message_id: m.cmid,

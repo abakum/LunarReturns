@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createDispatcher, createMemoryQueue } from '../runtime/dispatcher.cjs';
 import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
 import { runReceiver, runRuntime } from '../runtime/local-bot.cjs';
+import { downloadDocument } from '../runtime/download-document.cjs';
 
 test('memory queue lets urgent work run but waits for both tails before starting the next chat task', async () => {
     const dispatch = createMemoryQueue();
@@ -55,4 +56,35 @@ test('runtime preserves startup and cleanup order and resets successive receive 
     });
     assert.deepEqual(errors, [1, 1]);
     assert.deepEqual(phases, ['start', 'receive', 'receive', 'receive', 'receive', 'stop']);
+});
+
+test('local downloads start without a delay and retry only transient failures', async () => {
+    const url = 'https://example.invalid/file', steps = [];
+    const responses = [new Response(null, { status: 502 }), new Response(null, { status: 429, headers: { 'retry-after': '3' } }),
+        new Response('tree')];
+    const bytes = await downloadDocument(url, {
+        fetchApi: async (address, options) => {
+            assert.equal(address, url);
+            assert.equal(options.redirect, 'follow');
+            assert.ok(options.signal instanceof AbortSignal);
+            steps.push('download');
+            return responses.shift();
+        }, wait: async ms => steps.push(ms), redirect: 'follow',
+    });
+    assert.equal(new TextDecoder().decode(bytes), 'tree');
+    assert.deepEqual(steps, ['download', 1000, 'download', 3000, 'download']);
+    await assert.rejects(downloadDocument(url, {
+        fetchApi: async () => new Response(null, { status: 403 }),
+        wait: () => assert.fail('Permanent error must not retry'),
+    }), /403/);
+    let attempts = 0;
+    await assert.rejects(downloadDocument(url, {
+        fetchApi: async () => { attempts++; throw new Error(`Network failure for ${url}`); }, wait: async () => {},
+    }), { message: 'File download failed (network error)' });
+    assert.equal(attempts, 3);
+    const stop = new AbortController();
+    await assert.rejects(downloadDocument(url, {
+        signal: stop.signal, fetchApi: async () => { stop.abort(); throw stop.signal.reason; },
+        wait: () => assert.fail('Cancelled download must not retry'),
+    }), { name: 'AbortError' });
 });

@@ -15,7 +15,7 @@ import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
 import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, trimImport } from './parse.cjs';
-import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isAnniversary } from './tree.cjs';
+import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
 // импорта handlers не менялись
 // чистые функции родословной росписи -+= — общий канон tgcloud/lib/flat.cjs
@@ -88,8 +88,8 @@ export function bellMarkup(_bellOn) {
     };
 }
 
-// ============================== STORE (sdk/db, xref-дерево) ==============================
-// Источник истины — дерево чата с идентичностью по xref (как в гедкоме),
+// ============================== STORE (sdk/db, xref-древо) ==============================
+// Источник истины — древо чата с идентичностью по xref (как в гедкоме),
 // дословный зеркалон store-слоя VK-бота (lunarreturns.js):
 //   indi — персоны (birtD NULL — заглушки-половины свадеб без даты),
 //   fam  — пары (husb/wife = xref'ы, marr/div с датами и местами),
@@ -98,7 +98,7 @@ export function bellMarkup(_bellOn) {
 // «Имя Д» и «Имя+Имя Д» — производные виды (personRows/weddingRows):
 // свадьба всегда привязана к xref'ам супругов, поисков «по первому имени»
 // нет — тёзки не перехватывают чужие свадьбы. Конвертация старой плоской
-// базы = повторный импорт (ЗАМЕНА: старое дерево стирается и заливается).
+// базы = повторный импорт (ЗАМЕНА: старое древо стирается и заливается).
 
 const pkey = r => r.n + " " + r.d;
 const keyN = k => k.slice(0, -11);               // имя из ключа
@@ -134,7 +134,7 @@ async function nextFamXref(chatId, pref) {
     return pref + (max + 1);
 }
 
-// ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из дерева ----
+// ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из древа ----
 
 // строка indi (с birt_d) в виде записи-события {n,d,h,m,srcH,srcM,dd,dh,dm,dsrcH,dsrcM,sex,plac,xref}
 // abt/dabt — квалификатор×гранулярность ДР/смерти (abt = Q*3+G, см.
@@ -706,7 +706,7 @@ async function cutBranch(chatId, px, extraNames = []) {
 // дата рождения правимы), новая ветвь прививается applyTree'ом. Цитируемый
 // не найден или структура небезопасна — отказ до любых записей.
 // Роспись РАДИУСА (chatFlatText по keys — .ged.txt третьего прицепа 🧬) несёт
-// героя ВНУТРИ дерева (первым корнем идёт старший предок) и открывается
+// героя ВНУТРИ древа (первым корнем идёт старший предок) и открывается
 // меткой NOT_FOR_GRAFT: радиус не несёт всех потомков героя, прививка
 // обновила бы связи лишь частично. Такая роспись отвергается — правки нет,
 // ответ-ошибка предлагает родословную роспись -+= тапа «-+=». Мимо якоря метка резке
@@ -922,7 +922,7 @@ export async function confirmPair(chatId, link, cand) {
     return famView(chatId, f.xref);
 }
 
-// очистить дерево чата (замена при импорте; настройки остаются)
+// очистить древо чата (замена при импорте; настройки остаются)
 export async function clearChatTree(chatId) {
     await clearDatelessViews(chatId);
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
@@ -1205,7 +1205,7 @@ export function splitText(text, MAX = 4000) {
 
 // ============================== ГЕДКОМ: экспорт ==============================
 
-// GEDCOM 5.5.1 по чату — выгрузка дерева: INDI из персон (плюс заглушки-
+// GEDCOM 5.5.1 по чату — выгрузка древа: INDI из персон (плюс заглушки-
 // супруги без даты — без BIRT), FAM из семей (усекаются до выбранных
 // персон; одна строка fam БД — ровно одна FAM, без схлопывания по ключам:
 // у бездатных половин ключа нет, и семьи разных жён одного мужа сливаться
@@ -1962,7 +1962,7 @@ export { focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKey
 
 // ============================== ГЕДКОМ: импорт = ЗАМЕНА ==============================
 
-// импорт разобранного гедкома = ЗАМЕНА: дерево чата очищается и заливается
+// импорт разобранного гедкома = ЗАМЕНА: древо чата очищается и заливается
 // заново (слияние больше не делаем — смешивание источников ломало базу).
 // уникальный ключ «Имя Д»: занят — дубли различаются суффиксом «~xref»
 // («Иван 1954-05-10 ~I7»): дата не искажается, первая запись остаётся без
@@ -2139,21 +2139,21 @@ export async function importGedcom(chatId, g) {
         chartWarnings: await importChartWarnings(chatId) };
 }
 
-// резерв прежнего дерева чата файлом <имя>-old.ged (фолбэк — текстом);
+// резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
 export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish) {
     if (!(await indiRows(chatId)).length) return true;
     const base = fileBaseOf("Гедком-древо чата");
     const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
     if (publish) return measure('backup_panel', () => publish(chatId, async build => asFile(await measure('backup_build', async () =>
-        build(await getSettings(chatId)))), '🧬 Резерв прежнего дерева', measure), result => result === true);
+        build(await getSettings(chatId)))), '🧬 Резерв прежнего древа', measure), result => result === true);
     const g = await measure('backup_build', () => gedcomText(chatId));
     const document = asFile(g);
     try {
         const sent = await measure('backup_upload_publish', () => api.sendDocument({
             chat_id: chatId,
             document,
-            caption: "🧬 Резерв прежнего дерева",
+            caption: "🧬 Резерв прежнего древа",
         }), result => !documentOnly || Number.isSafeInteger(result?.message_id) && result.message_id > 0);
         if (!documentOnly || Number.isSafeInteger(sent?.message_id) && sent.message_id > 0) return true;
     } catch (e) {
@@ -2161,7 +2161,7 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
     }
     if (documentOnly) return false;
     try {
-        for (const text of splitText("🧬 Резерв прежнего дерева (текстом):\n" + g))
+        for (const text of splitText("🧬 Резерв прежнего древа (текстом):\n" + g))
             await api.sendMessage({ chat_id: chatId, text });
         return true;
     } catch (e) {
@@ -2170,13 +2170,13 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
     }
 }
 
-// замена дерева чата гедкомом; backup=true — сначала выложить прежнее
-// дерево файлом (не смогли — замена отменяется, старые данные целы).
+// замена древа чата гедкомом; backup=true — сначала выложить прежнее
+// древо файлом (не смогли — замена отменяется, старые данные целы).
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
 export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure = (_stage, run) => run(), publish) {
     const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(replaceTree), measure, publish), result => result === true) : true;
-    if (saved !== true) return { ok: false, head: saved === 'cancelled' ? 'Замена отменена, прежнее дерево цело'
-        : '💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело' };
+    if (saved !== true) return { ok: false, head: saved === 'cancelled' ? 'Замена отменена, прежнее древо цело'
+        : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело' };
     const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g)) });
     return measure('transaction', () => replaceTree ? replaceTree(apply) : apply());
 }

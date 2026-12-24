@@ -22,7 +22,7 @@ export function pollingRuntimeScenario({ chat, otherChat, user, message, firstId
     const onReply = async (method, args, signal) => {
         if (method === 'sendMessage' && args.text.startsWith('🧬 Файл')) prompt.resolve({ messageId: messageId(),
             data: args.reply_markup.inline_keyboard[0][1].callback_data });
-        if (method === 'sendMessage' && args.text === '🧬 Резерв прежнего дерева ⏳') backup = {
+        if (method === 'sendMessage' && args.text === '🧬 Резерв прежнего древа ⏳') backup = {
             messageId: messageId(), data: args.reply_markup.inline_keyboard[0][0].callback_data,
         };
         if (method === 'editMessageMedia') {

@@ -76,7 +76,7 @@ for (const platform of Object.keys(platforms)) {
             before = snapshot(db);
         });
         const edits = trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method));
-        const failure = edits.findIndex(({ params }) => /прежнее дерево сохранено/.test(params.message ?? params.text));
+        const failure = edits.findIndex(({ params }) => /прежнее древо сохранено/.test(params.message ?? params.text));
         assert.ok(failure >= 0);
         const params = edits[failure].params;
         assert.deepEqual(params.reply_markup?.inline_keyboard ?? JSON.parse(params.keyboard ?? '{}').buttons, []);
@@ -87,11 +87,11 @@ for (const platform of Object.keys(platforms)) {
     test(`${platform}: quoted import, backup before result, bell and unsuccessful search`, async t => {
         const { trace, sent, call, dbPath } = await run(t, platform,
             '/bell\nАнна 1970-01-07\n!txt dev/fixtures/Romanov_family.ged.txt\n/6 2\n!retap\n/bell\n/НетТакойЗаписи\n');
-        const prompt = sent('📄 Файл '), backup = sent('🧬 Резерв прежнего дерева ⏳');
+        const prompt = sent('📄 Файл '), backup = sent('🧬 Резерв прежнего древа ⏳');
         const send = text => call(['messages.send', 'sendMessage'], ({ params }) => (params.message ?? params.text).startsWith(text));
         const quote = ({ params }) => params.reply_parameters?.message_id ?? Number(params.reply_to ?? JSON.parse(params.forward ?? '{}').conversation_message_ids?.[0]);
         assert.ok(quote(trace[send('📄 Файл ')]) > 0);
-        assert.ok([prompt.message_id, prompt.global_id].includes(quote(trace[send('🧬 Резерв прежнего дерева ⏳')])));
+        assert.ok([prompt.message_id, prompt.global_id].includes(quote(trace[send('🧬 Резерв прежнего древа ⏳')])));
         const toast = call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) => /идёт замена/.test(params.event_data ?? params.text));
         const edit = (id, pattern) => call(['messages.edit', 'editMessageText'], ({ params }) =>
             Number(params.conversation_message_id ?? params.message_id) === id && pattern.test(params.message ?? params.text));
@@ -125,7 +125,7 @@ for (const platform of Object.keys(platforms)) {
         const prompt = sent('🧬 Файл ');
         assert.ok(trace.some(({ method, params }) => ['messages.edit', 'editMessageText'].includes(method)
             && Number(params.conversation_message_id ?? params.message_id) === prompt.message_id
-            && /прежнее дерево цело/.test(params.message ?? params.text)));
+            && /прежнее древо цело/.test(params.message ?? params.text)));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try { assert.deepEqual(db.prepare('SELECT name FROM indi').all().map(row => row.name), ['Анна']); }
         finally { db.close(); }
@@ -135,7 +135,7 @@ for (const platform of Object.keys(platforms)) {
         const { trace, sent, dbPath } = await run(t, platform,
             'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n/bell\n',
             { LR_PARITY_BACKUP_RETRY: '1', LR_PARITY_BACKUP_CANCEL: '1' });
-        const backup = sent('🧬 Резерв прежнего дерева ⏳');
+        const backup = sent('🧬 Резерв прежнего древа ⏳');
         assert.ok(backup);
         const toast = trace.findIndex(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
             && Object.values(row.params).includes('parity-backup-cancel')
@@ -143,7 +143,7 @@ for (const platform of Object.keys(platforms)) {
         const deletion = trace.findIndex(row => ['messages.delete', 'deleteMessage'].includes(row.method)
             && Number(row.params.conversation_message_ids ?? row.params.message_id) === backup.message_id);
         assert.ok(toast >= 0 && deletion > toast);
-        assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего дерева'
+        assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего древа'
             || row.method === 'editMessageMedia' && row.file?.endsWith('-old.ged')).length, 1);
         assert.ok(!trace.some(row => /^✅ древо:/.test(row.params?.text ?? row.params?.message ?? '')));
         assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
@@ -171,9 +171,9 @@ for (const platform of Object.keys(platforms)) {
     test(`${platform}: a temporary backup refusal retries in the same panel before replacement`, async t => {
         const { trace, sent, dbPath } = await run(t, platform, 'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n',
             { LR_PARITY_BACKUP_RETRY: '1' });
-        const backup = sent('🧬 Резерв прежнего дерева ⏳');
+        const backup = sent('🧬 Резерв прежнего древа ⏳');
         const publish = trace.map((row, i) => ({ ...row, i })).filter(row =>
-            row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего дерева'
+            row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего древа'
             || row.method === 'editMessageMedia' && row.file?.endsWith('-old.ged'));
         assert.equal(publish.length, 2);
         assert.ok(publish.every(row => [backup.message_id, backup.global_id].includes(Number(row.params.conversation_message_id ?? row.params.message_id))));

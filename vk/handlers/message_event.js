@@ -317,7 +317,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         await measure('progress', () => editOrigin(o, "Идёт замена древа: " + pend.name, emptyKeyboard));
         const origin = { userId: pend.fromId, convMsgId: o.conversation_message_id, apply };
         const transaction = apply ?? (run => inboxTransaction(sq(), run));
-        // роспись .ged.txt: ЗАМЕНА дерева чата (с резервом — прежнее дерево файлом)
+        // роспись .ged.txt: ЗАМЕНА древа чата (с резервом — прежнее древо файлом)
         if (/\.ged\.txt$/i.test(pend.name)) {
             const tree = await measure('parse', () => parseImport(peerId, 'parse_flat', pend.text), Boolean);
             if (getSettings(peerId).trim) trimImport(tree);
@@ -330,7 +330,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
                 return applyTree(peerId, tree);
             })); } catch (error) {
                 console.error('flat replacement:', error.message);
-                await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее дерево сохранено.', emptyKeyboard));
+                await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее древо сохранено.', emptyKeyboard));
                 return;
             }
             status = 'ok';
@@ -351,7 +351,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         try { r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, origin, p.id, measure); }
         catch (error) {
             console.error('GEDCOM replacement:', error.message);
-            await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее дерево сохранено.', emptyKeyboard));
+            await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее древо сохранено.', emptyKeyboard));
             return;
         }
         status = r.ok ? 'ok' : 'error';
@@ -407,7 +407,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         }
         if (!await editOrigin(o, head + "\n" + list, kb, true)) deletions.consume(peerId, id);
     } else if (payload === "del:yes") {
-        // глобальное удаление: дерево чата (персоны/свадьбы/связи/семьи) целиком
+        // глобальное удаление: древо чата (персоны/свадьбы/связи/семьи) целиком
         const n = personRows(peerId).length + weddingRows(peerId).length;
         const transaction = apply ?? (run => inboxTransaction(sq(), run));
         transaction(() => {

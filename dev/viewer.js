@@ -334,7 +334,7 @@ try {
         } catch (error) {
             treeBounds = undefined;
             updateTreeScroll();
-            status.textContent = 'Не удалось построить дерево: ' + error.message;
+            status.textContent = 'Не удалось построить древо: ' + error.message;
         }
     }
     const tip = document.getElementById('touch-tip');
@@ -536,4 +536,4 @@ try {
         };
     }
     showPerson(readFragment());
-} catch (error) { status.textContent = 'Не удалось открыть дерево: ' + error.message; }
+} catch (error) { status.textContent = 'Не удалось открыть древо: ' + error.message; }

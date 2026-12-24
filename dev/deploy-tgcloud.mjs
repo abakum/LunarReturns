@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 const project = fileURLToPath(new URL('../.tgcloud/build', import.meta.url));
 const cli = fileURLToPath(new URL('../node_modules/@tgcloud/cli/bin/tgcloud.js', import.meta.url));
 const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/templates/schema.js', import.meta.url), 'utf8');
+// Exact build from the first successful Deploy tgcloud run (a46c82c).
+const previousRelease = new Map([
+    ['schema.js', '711175ef5f7f36f661a5c2230897c7817d0b9a2956cba4f8ccb19eb2d6e45276'],
+    ['handlers/callback_query.js', '8dff748345cc2233237298f7b8df35e55885497bd993e5a824c6117e8c5bc82c'],
+    ['handlers/message.js', 'd9bf7c16db904068f68dc54b9a198a9861b48fe408ccc4022dc2c23442905a24'],
+    ['lib/chunk-4DRI3PCL.js', 'f364010aa6a5d1df3b4aebbc5864025665e4f2aa237bc0f315d3c96ebe83f68b'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -15,6 +23,9 @@ export function checkTarget(token, app) {
 
 export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
+    if (!exact && remote.size === count && count === previousRelease.size && remote.has('schema.js')
+        && remote.get('schema.js') === local.get('schema.js') && [...remote].every(([name, text]) =>
+            previousRelease.get(name) === createHash('sha256').update(text).digest('hex'))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
     assert.ok(remote.size === local.size || !exact && (remote.size === 0 || remote.size === 1 && remote.has('schema.js')),

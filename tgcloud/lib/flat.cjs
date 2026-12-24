@@ -41,7 +41,7 @@ function rootOf(tree) {
 }
 
 function graftError(tree, anchorKey, records = []) {
-    if (tree.noGraft) return "Для замены ветки используйте плоское дерево полученное нажатием на кнопку -+=";
+    if (tree.noGraft) return "Для замены ветки используйте плоское древо полученное нажатием на кнопку -+=";
     if (tree.errors.length) return "Роспись содержит ошибки: ветвь не изменена.";
     const roots = tree.persons.filter((p, i) => !p.spouseLine && !tree.children.some(ch => ch.c === i));
     if (roots.length !== 1 || !roots[0].rec.d) return "Для прививки нужен единственный корень с датой рождения: ветвь не изменена.";
@@ -71,7 +71,7 @@ function birthOrderReport(errors) {
 function treeReport(rep) {
     if (rep.graftError) return "💥 " + rep.graftError;
     if (rep.noGraft) // роспись радиуса в ответ на триггер — правки нет
-        return "💥 Для замены ветки используйте плоское дерево полученное нажатием на кнопку -+=";
+        return "💥 Для замены ветки используйте плоское древо полученное нажатием на кнопку -+=";
     let body = "✅ древо: персон " + rep.persons + ", семей " + rep.fams
         + ", детей " + rep.links;
     if (rep.cut !== undefined)

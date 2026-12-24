@@ -148,7 +148,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         case 'messages.edit': {
             const m = messages.get(p.get('peer_id') + ':' + (p.get('conversation_message_id') || p.get('message_id')));
-            const backup = p.get('message') === '🧬 Резерв прежнего дерева' && p.has('attachment');
+            const backup = p.get('message') === '🧬 Резерв прежнего древа' && p.has('attachment');
             const publish = backup && publishReplies.shift();
             if (publish === 'failed' || publish === 'missing' || publish === 'hold') {
                 add('backup_publish', { publish, attachment: p.get('attachment') });
@@ -291,7 +291,7 @@ if (!dualOnly && !uploadOnly) await bench('runtime orders the chat but accepts u
     } });
     s.holdUpload();
     await tap(prompt, confirmation, 'replace');
-    const backup = await s.wait('send', e => e.text === '🧬 Резерв прежнего дерева ⏳');
+    const backup = await s.wait('send', e => e.text === '🧬 Резерв прежнего древа ⏳');
     const upload = await s.wait('upload', e => e.filename.endsWith('-old.ged'));
     await s.push(message(A, 3, 'После 2000-01-01'), message(B, 1, '/'));
     const other = await s.wait('send', e => e.peer === B && e.text.startsWith('Отправьте событие'));
@@ -308,7 +308,7 @@ if (!dualOnly && !uploadOnly) await bench('runtime orders the chat but accepts u
 
 if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation and publication', async s => {
     const ged = name => `0 HEAD\n0 @I1@ INDI\n1 NAME ${name}\n1 BIRT\n2 DATE 1 JAN 1950\n0 TRLR`;
-    const backupText = '🧬 Резерв прежнего дерева';
+    const backupText = '🧬 Резерв прежнего древа';
     const upload = e => e.filename?.endsWith('-old.ged');
     const panel = since => s.wait('send', e => e.index >= since && e.text === backupText + ' ⏳');
     const tap = (m, event_id, user_id = 123) => {
@@ -379,7 +379,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         if (phase === 'publish') await s.wait('backup_publish_aborted', undefined, 3000);
         await s.handler('handler_done', A, id);
         assert.deepEqual(s.people(A), ['New Person']);
-        assert.ok(s.log.some(e => e.index >= since && e.kind === 'send' && /замена отменена, прежнее дерево цело/i.test(e.text)));
+        assert.ok(s.log.some(e => e.index >= since && e.kind === 'send' && /замена отменена, прежнее древо цело/i.test(e.text)));
         await s.wait('delete', e => e.index >= since && e.id === pending.cmid);
         assert.equal(s.log.filter(e => e.index >= since && e.kind === 'upload').length, 1);
     }
@@ -406,7 +406,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.cmid === prompt.cmid
             && (id === 8 ? /Замена отменена/.test(e.text) : /✅ древо/.test(e.text))));
     }
-    assert.ok(!s.log.some(e => e.text?.includes('Резерв прежнего дерева (текстом)')));
+    assert.ok(!s.log.some(e => e.text?.includes('Резерв прежнего древа (текстом)')));
 });
 
 if (!dualOnly && !backupOnly) await bench('document upload retries and cancellation through /html', async s => {

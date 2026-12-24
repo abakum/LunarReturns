@@ -4,7 +4,7 @@
 // tgcloud/lib/kinship.cjs (остальные общие модули — по плану
 // shared-modules), ноль внешних зависимостей,
 // Node >= 22.5 (node:sqlite; проверено на 24.15). Хранилище — SQLite
-// lunarreturns.db: xref-дерево чата (indi/fam/chil), «Имя Д» и
+// lunarreturns.db: xref-древо чата (indi/fam/chil), «Имя Д» и
 // «Имя+Имя Д» — производные виды (см. STORE).
 //
 // Запуск:  VK_TOKEN=... node lunarreturns.js
@@ -85,8 +85,8 @@ const {
 
 // ============================== ВЫВОД ==============================
 
-// ============================== STORE (SQLite, xref-дерево) ==============================
-// Источник истины — дерево чата с идентичностью по xref (как в гедкоме):
+// ============================== STORE (SQLite, xref-древо) ==============================
+// Источник истины — древо чата с идентичностью по xref (как в гедкоме):
 //   indi — персоны (birt_d NULL — заглушки-половины свадеб без даты),
 //   fam  — пары (husb/wife = xref'ы, marr/div с датами и местами),
 //   chil — дети в семье (adopted), links — рёбра родитель→ребёнок
@@ -164,7 +164,7 @@ function recordShownOf(peerId, key) {
     return hits.length === 1 ? hits[0] : null;
 }
 
-// ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из дерева ----
+// ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из древа ----
 
 // персоны чата (только с датой рождения), порядок вставки
 function personRows(peerId) {
@@ -653,7 +653,7 @@ function cutBranch(peerId, px, extraNames = []) {
 // дата рождения правимы), новая ветвь прививается applyTree'ом. Цитируемый
 // не найден или структура небезопасна — отказ до любых записей.
 // Роспись РАДИУСА (chatFlatText по keys — .ged.txt третьего прицепа 🧬) несёт
-// героя ВНУТРИ дерева (первым корнем идёт старший предок) и открывается
+// героя ВНУТРИ древа (первым корнем идёт старший предок) и открывается
 // меткой NOT_FOR_GRAFT: радиус не несёт всех потомков героя, прививка
 // обновила бы связи лишь частично. Такая роспись отвергается — правки нет,
 // ответ-ошибка предлагает родословную роспись -+= тапа «-+=». Мимо якоря метка резке
@@ -874,7 +874,7 @@ function dropStubIfOrphan(peerId, xref) {
     qr("DELETE FROM indi WHERE chat=? AND xref=?", peerId, xref);
 }
 
-// очистить дерево чата (замена при импорте; настройки/sent остаются)
+// очистить древо чата (замена при импорте; настройки/sent остаются)
 function clearChatTree(peerId) {
     invalidateDatelessPanels(peerId);
     qr("DELETE FROM indi WHERE chat=?", peerId);
@@ -946,7 +946,7 @@ function deleteEventCascade(peerId, key, target) {
     }
 }
 
-// импорт разобранного гедкома = ЗАМЕНА: дерево чата очищается и заливается
+// импорт разобранного гедкома = ЗАМЕНА: древо чата очищается и заливается
 // заново (слияние больше не делаем — смешивание источников ломало базу).
 // fam — по одному на каждый FAM файла с точными xref'ами (без слипания
 // семей ребёнка); свадьбы живут на fam — точная привязка супругов;
@@ -1357,7 +1357,7 @@ async function withWorkerIndicator(peerId, run, indicator) {
     const backup = indicator?.backup;
     const job = { peerId, control, userId: indicator?.userId, tail: Promise.resolve() };
     workerIndicators.set(id, job);
-    const label = backup ? '🧬 Резерв прежнего дерева ⏳' : '⏳';
+    const label = backup ? '🧬 Резерв прежнего древа ⏳' : '⏳';
     const nextDot = reqLib('import-timing').workDots(() => 4000 - label.length);
     let messageId, finalized = false, previousEdit = false, dotsDisabled = false;
     const finish = async (message, attachment) => {
@@ -1767,7 +1767,7 @@ const snackbar = text => JSON.stringify({ type: "show_snackbar", text: text?.tri
 async function answerEvent(eventId, userId, peerId, text) {
     // тост — косметика: ВК отвечает 100 invalid event_id на повторный/старый
     // event (reconnect long poll, черновик старой клавиатуры) — не роняем
-    // обработчик, дерево уже применено, правку сообщения (editOrigin) делаем
+    // обработчик, древо уже применено, правку сообщения (editOrigin) делаем
     try {
         return await vkApi("messages.sendMessageEventAnswer", {
             event_id: eventId,
@@ -2248,22 +2248,11 @@ async function promptGedImport(peerId, fromId, name, text, msgId, convMsgId, pro
         JSON.stringify({ request: id, file: name, prompt_cmid: cmid ?? null, peer: peerId }));
 }
 
-// скачать текст документа-дропа с ретраями: CDN отдаёт файл не сразу
-// (наблюдалось HTTP 502), поэтому после дропа ждём 3 с, попытка; провал —
-// ещё 3 с и попытка, ещё 3 с и последняя (ТГ-копия: handlers/message.js)
+const { downloadDocument } = require('./runtime/download-document.cjs');
+
 async function fetchDocText(url, ged = false) {
-    for (let i = 0; i < 3; i++) {
-        await new Promise(r => setTimeout(r, 3000));
-        try {
-            const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            return ged ? decodeGedcom(new Uint8Array(await res.arrayBuffer())) : await res.text();
-        } catch (e) {
-            if (i === 2) throw e;
-            console.warn("doc download retry", (i + 1) + "/3:", e.message);
-        }
-    }
-    return null; // недостижимо
+    const bytes = await downloadDocument(url, { redirect: 'follow' });
+    return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
 async function handleGedDrop(peerId, doc, msgId, convMsgId, fromId) {
@@ -2273,7 +2262,7 @@ async function handleGedDrop(peerId, doc, msgId, convMsgId, fromId) {
         text = await fetchDocText(doc.url, true);
     } catch (e) {
         console.error("ged download:", e.message);
-        await messagesSend(peerId, "💥 Не удалось скачать файл " + name + " (трижды; повторите написанием файла в чат)", msgId, convMsgId);
+        await messagesSend(peerId, "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат.", msgId, convMsgId);
         return;
     }
     try { g = await parseImport(peerId, 'parse_gedcom', text); }
@@ -2284,7 +2273,7 @@ async function handleGedDrop(peerId, doc, msgId, convMsgId, fromId) {
     }
     const s = gedStats(g);
     await promptGedImport(peerId, fromId, name, text, msgId, convMsgId, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата деревом?");
+        + ", детей " + s.links + ". Заменить события чата древом?");
 }
 
 // дроп .txt-документа с родословной росписью -+=: в ответе на триггер —
@@ -2302,7 +2291,7 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg, ap
         text = await fetchDocText(doc.url);
     } catch (e) {
         console.error("txt download:", e.message);
-        await messagesSend(peerId, "💥 Не удалось скачать файл " + name + " (трижды; повторите написанием файла в чат)", msgId, convMsgId);
+        await messagesSend(peerId, "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат.", msgId, convMsgId);
         return;
     }
     let tree;
@@ -2594,11 +2583,11 @@ async function removeQuotedCard(peer, message, apply) {
 }
 
 
-// Непустая строка результата означает, что старое дерево нельзя заменять.
+// Непустая строка результата означает, что старое древо нельзя заменять.
 async function sendTreeBackup(peerId, origin, measure = (_stage, run) => run()) {
     if (!q1("SELECT xref FROM indi WHERE chat=? LIMIT 1", peerId)) return '';
     const { setTimeout: delay } = require('node:timers/promises');
-    const caption = "🧬 Резерв прежнего дерева";
+    const caption = "🧬 Резерв прежнего древа";
     try {
         await withWorkerIndicator(peerId, async (signal, progress, finish) => {
             const g = await measure('backup_build', () => runExportStep(peerId, 'gedcom', { publicExport: false }, undefined, signal));
@@ -2624,13 +2613,13 @@ async function sendTreeBackup(peerId, origin, measure = (_stage, run) => run()) 
         }, { ...origin, backup: true });
         return '';
     } catch (e) {
-        if (isWorkerCancelled(e)) return 'Замена отменена, прежнее дерево цело';
+        if (isWorkerCancelled(e)) return 'Замена отменена, прежнее древо цело';
         console.error('backup:', e.message);
-        return '💥 Не удалось выложить резерв — замена отменена, прежнее дерево цело';
+        return '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело';
     }
 }
 
-// замена дерева чата гедкомом только после публикации резерва.
+// замена древа чата гедкомом только после публикации резерва.
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
 async function replaceWithGedcom(peerId, g, origin, importId, measure = (_stage, run) => run()) {
     const head = await measure('backup_total', () => sendTreeBackup(peerId, origin, measure), error => !error);
@@ -2770,7 +2759,7 @@ async function findRecordByCmid(peerId, cmid) {
 
 // ============================== ПЛАНИРОВЩИК ==============================
 // Ежедневно в 09:00 МСК: годовщины раз в год (sent.last_year переживает
-// замену дерева), «Сейчас» и религиозные дни — раз в сутки на чат.
+// замену древа), «Сейчас» и религиозные дни — раз в сутки на чат.
 // При прерывании до записи checkedDate повтор пропускает уже разосланное.
 // Ошибка отдельной отправки не останавливает рассылку и не отменяет checkedDate.
 
