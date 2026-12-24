@@ -1,6 +1,6 @@
 import { api, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
-import { gedDrops, focusView } from '../schema.js';
+import { focusView } from '../schema.js';
 import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
 import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
@@ -18,6 +18,7 @@ import {
     flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
+import { cloudImportPanels } from '../lib/import-panel.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -104,14 +105,10 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, jo
 // «Да» автоматически резервирует прежнее древо перед заменой.
 const dropKb = (id) => ({
     inline_keyboard: [[
-        { text: "Нет", callback_data: id ? `ged:ign:${id}` : "ged:ign" },
-        { text: "Да", callback_data: id ? `ged:rep:${id}` : "ged:rep" },
+        { text: "Нет", callback_data: `ged:ign:${id}` },
+        { text: "Да", callback_data: `ged:rep:${id}` },
     ]]
 });
-
-// дроп .ged-документа: скачать, разобрать, запомнить в ged_drops (последний
-// дроп выигрывает); «Да» — ЗАМЕНА древа (сначала прежнее древо файлом
-// <имя>-old.ged перед очисткой)
 
 export async function downloadDoc(doc, ged, journal) {
     journal?.report?.();
@@ -121,80 +118,13 @@ export async function downloadDoc(doc, ged, journal) {
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
-async function probePendingWrite(bytes, save, journal) {
-    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-    let size = bytes.byteLength;
-    for (let attempt = 0; attempt < 12; attempt++) {
-        const halfway = Math.floor(size / 2);
-        let boundary = halfway ? bytes.lastIndexOf(10, halfway - 1) : -1;
-        if (boundary < 0) boundary = bytes.indexOf(10);
-        if (boundary < 0 || boundary + 1 >= size) break;
-        size = boundary + 1;
-        const content = decoder.decode(bytes.subarray(0, size));
-        const tree = parseTree(content);
-        if (!tree?.persons.length) break;
-        journal.step('import.probe.write', size);
-        try {
-            if (!await save(content)) {
-                journal.step('import.probe.superseded');
-                return;
-            }
-        } catch (error) {
-            journal.error('import.probe.write', error);
-            continue;
-        }
-        journal.step('import.probe.accepted', size);
-        return tree;
-    }
-    journal.step('import.probe.no-success');
-}
-
-async function promptImport(chatId, vals, text, local, messageId, journal) {
-    if (local) {
-        const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
-        const sent = await api.sendMessage({ chat_id: chatId, text: text(), reply_markup: dropKb(id),
-            reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
-        await local.imports.bind(chatId, id, sent?.message_id);
-        console.log(/\.ged\.txt$/i.test(vals.fileName) ? 'txt drop:' : 'ged drop:',
-            JSON.stringify({ request: id, file: vals.fileName, prompt_message_id: sent?.message_id ?? null, chat: chatId }));
-        return;
-    }
-    journal?.step('import.pending.read');
-    const old = await db.select({ ts: gedDrops.ts }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
-    const bytes = journal && new TextEncoder().encode(vals.content);
-    journal?.step('import.pending.write', bytes?.byteLength);
-    try {
-        if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
-        else await db.insert(gedDrops).values({ chatId, ...vals }).run();
-    } catch (error) {
-        journal?.error('import.pending.write', error);
-        if (bytes && Number.isSafeInteger(messageId) && messageId > 0 && /\.ged\.txt$/i.test(vals.fileName)) {
-            const id = messageId.toString(16).padStart(24, '0');
-            // A marked offer can only be used by its own confirmation buttons.
-            const { fileName, ts, fromId } = vals;
-            const pendingName = `${id}:${fileName}`;
-            const partial = await probePendingWrite(bytes, async content => {
-                const pending = { fromId, fileName: pendingName, ts: -ts, content };
-                const result = old
-                    ? await db.update(gedDrops).set(pending).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, old.ts)).run()
-                    : await db.insert(gedDrops).values({ chatId, ...pending }).onConflictDoNothing({ target: gedDrops.chatId }).run();
-                return result.rowsAffected === 1;
-            }, journal);
-            if (partial) {
-                journal.step('import.confirmation.partial');
-                await api.sendMessage({ chat_id: chatId,
-                    text: text(partial), reply_markup: dropKb(id) });
-                journal.step('import.pending.ready');
-                return true;
-            }
-        }
-        await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить заявку на импорт. Древо не изменено.' });
-        return false;
-    }
-    journal?.step('import.confirmation');
-    await api.sendMessage({ chat_id: chatId, text: text(), reply_markup: dropKb() });
-    journal?.step('import.pending.ready');
-    return true;
+async function promptImport(chatId, vals, text, local, messageId) {
+    const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
+    const sent = await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb(id),
+        reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
+    await local.imports.bind(chatId, id, sent?.message_id);
+    console.log(/\.ged\.txt$/i.test(vals.fileName) ? 'txt drop:' : 'ged drop:',
+        JSON.stringify({ request: id, file: vals.fileName, prompt_message_id: sent?.message_id ?? null, chat: chatId }));
 }
 
 const flatPersonCount = tree => new Set(tree.persons.map(p => p.rec.n + '|' + (p.rec.d ?? ''))).size;
@@ -219,9 +149,8 @@ async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
     }
     const s = gedStats(g);
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    const offered = await promptImport(chatId, vals, () => "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId, journal);
-    if (!local && offered) console.log("ged drop:", name, "chat", chatId);
+    await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
+        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId);
 }
 
 // дроп .txt-документа с родословной росписью -+= (см. txtDrop ниже в коде)
@@ -272,10 +201,9 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         return;
     }
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    const offered = await promptImport(chatId, vals, (parsed = tree) => "📄 Файл " + name + ": персон " + flatPersonCount(parsed)
-            + ", семей " + parsed.weddings.length + ", детей " + parsed.children.length
-            + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId, journal);
-    if (!local && offered) console.log("txt drop:", name, "chat", chatId);
+    await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + flatPersonCount(tree)
+            + ", семей " + tree.weddings.length + ", детей " + tree.children.length
+            + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId);
 }
 
 // фокус-сообщение: «/» ответом на триггер, радиус 1 сразу; ключ персоны —
@@ -370,13 +298,28 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
 
     const name = message.document?.file_name ?? '';
-    if (local?.platform === 'wb' && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
+    if ((!local || local.platform === 'wb') && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
+        journal?.report();
         if (!Number.isSafeInteger(message.message_id) || message.message_id <= 0 || !message.document.file_id) return;
         const flat = /\.ged\.txt$/i.test(name);
         const source = message.message_id;
-        local.importLog('panel', { source });
+        local?.importLog('panel', { source });
+        journal?.step('import.panel.read');
+        const previous = !local && await cloudImportPanels.current(chatId);
+        const removePanel = async old => {
+            try {
+                if (await api.deleteMessage({ chat_id: chatId, message_id: old }) !== true) {
+                    local?.importLog('panel.delete.unconfirmed', { panel: old });
+                    journal?.error('import.panel.delete', new Error('Deletion not confirmed'));
+                }
+            } catch (error) {
+                local?.importLog('panel.delete.error', { panel: old, code: Number.isInteger(error?.code) ? error.code : undefined });
+                journal?.error('import.panel.delete', error);
+            }
+        };
         let panel, replaced;
         try {
+            journal?.step('import.panel.send');
             const sent = await api.sendMessage({ chat_id: chatId, reply_parameters: { message_id: source, allow_sending_without_reply: false },
                 ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
                 text: flat ? `📄 Файл ${name}. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.`
@@ -385,23 +328,29 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
                     { text: 'Да', callback_data: `doc:yes:${source}` }]] } });
             panel = sent?.message_id;
             if (!Number.isSafeInteger(panel) || panel <= 0) throw new Error('Import panel not confirmed');
-            replaced = await local.importPanels.save(chatId, panel, source, message.from?.id ?? 0, message.document.file_id, name);
+            journal?.step('import.panel.save');
+            const args = [chatId, panel, source, message.from?.id ?? 0, message.document.file_id, name];
+            if (local) replaced = await local.importPanels.save(...args);
+            else if (await cloudImportPanels.save(...args, previous)) replaced = previous ? [{ panel: previous.panelId }] : [];
+            else throw new Error('Import panel superseded');
         } catch (error) {
-            local.importLog('panel.error', { source, code: Number.isInteger(error?.code) ? error.code : undefined });
-            if (Number.isSafeInteger(panel) && panel > 0) {
-                try { await api.deleteMessage({ chat_id: chatId, message_id: panel }); }
-                catch { local.importLog('panel.delete.error'); }
+            local?.importLog('panel.error', { source, code: Number.isInteger(error?.code) ? error.code : undefined });
+            journal?.error(null, error);
+            if (Number.isSafeInteger(panel) && panel > 0) await removePanel(panel);
+            if (!local) {
+                await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить заявку на импорт. Древо не изменено.' });
+                return;
             }
             throw error;
         }
-        for (const { panel: old } of replaced) {
+        if (!local) {
+            journal?.step('import.legacy.clear');
             try {
-                if (await api.deleteMessage({ chat_id: chatId, message_id: old }) !== true)
-                    local.importLog('panel.delete.unconfirmed', { panel: old });
-            } catch (error) {
-                local.importLog('panel.delete.error', { panel: old, code: Number.isInteger(error?.code) ? error.code : undefined });
-            }
+                await cloudImportPanels.clearLegacy(chatId);
+            } catch (error) { journal?.error('import.legacy.clear', error); }
         }
+        for (const { panel: old } of replaced) await removePanel(old);
+        journal?.step('import.pending.ready');
         return;
     }
 

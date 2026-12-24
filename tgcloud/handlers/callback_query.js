@@ -21,6 +21,7 @@ import {
 } from '../lib/bot.js';
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
+import { cloudImportPanels } from '../lib/import-panel.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
@@ -547,28 +548,30 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
     // ged:bak остаётся для уже отправленных подтверждений живого дропа.
     // (в группе — только отправивший файл)
     const importAction = /^ged:(rep|bak|ign)(?::([a-f0-9]{24}))?$/.exec(data);
-    const deferred = ctx?.local?.platform === 'wb' && /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
+    const local = ctx?.local;
+    const deferred = (!local || local.platform === 'wb') && /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
     if (importAction || deferred) {
         journal?.report();
         const emptyMarkup = { inline_keyboard: [] };
         const [, action, id] = importAction || [null, deferred[1] === 'yes' ? 'rep' : 'ign', deferred[2]];
-        const local = ctx?.local;
+        const panels = local?.importPanels ?? cloudImportPanels;
         let row, parsed, partial = false;
         if (deferred) {
             const panel = cq.message;
             const source = Number(id);
-            row = Number.isSafeInteger(source) && await local.importPanels.match(chatId, panel.message_id, source);
+            journal?.step('import.panel.read');
+            row = Number.isSafeInteger(source) && await panels.match(chatId, panel.message_id, source);
             if (!row) {
-                local.importLog('reference.stale');
+                local?.importLog('reference.stale');
                 await answer('запрос устарел или недоступен');
                 return;
             }
             if (panel.chat.type !== 'private' && (!row.fromId || row.fromId !== cq.from?.id)) {
-                local.importLog('reference.forbidden');
+                local?.importLog('reference.forbidden');
                 await answer('только отправивший файл');
                 return;
             }
-            local.importLog('reference.ready', { source });
+            local?.importLog('reference.ready', { source });
         } else if (local) {
             const pending = id && await local.imports.match(chatId, id, cq.message.message_id, cq.from?.id, GED_TTL);
             if (!pending) {
@@ -579,6 +582,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }
             row = { fileName: pending.name, content: pending.text };
         } else {
+            journal?.step('import.panel.read');
+            if (await cloudImportPanels.current(chatId)) { await answer('запрос устарел или недоступен'); return; }
             journal?.step('import.pending.read');
             row = await db.select().from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
             partial = row?.ts < 0;
@@ -587,7 +592,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
             if (!row || Date.now() - Math.abs(row.ts) > GED_TTL) {
-                if (row) await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts)).run();
+                if (row) await cloudImportPanels.consumeLegacy(chatId, row);
                 await answer("файл не найден — перешлите .ged заново");
                 return;
             }
@@ -596,9 +601,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
             journal?.step('import.pending.delete');
-            const consumed = await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts),
-                eq(gedDrops.fileName, row.fileName)).run();
-            if (consumed.rowsAffected !== 1) { await answer('запрос устарел или недоступен'); return; }
+            if (!await cloudImportPanels.consumeLegacy(chatId, row)) { await answer('запрос устарел или недоступен'); return; }
             if (partial) {
                 row.fileName = row.fileName.slice(id.length + 1);
                 journal?.step('import.partial', new TextEncoder().encode(row.content).byteLength);
@@ -615,19 +618,30 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const deletePanel = async messageId => {
             try {
                 if (await api.deleteMessage({ chat_id: chatId, message_id: messageId }) === true) return;
-                local.importLog('panel.delete.unconfirmed', { panel: messageId });
+                local?.importLog('panel.delete.unconfirmed', { panel: messageId });
+                journal?.error('import.panel.delete', new Error('Deletion not confirmed'));
             } catch (error) {
-                if (!missingWorkMessage(error)) local.importLog('panel.delete.error', { panel: messageId,
-                    code: Number.isInteger(error?.code) ? error.code : undefined });
+                if (!missingWorkMessage(error)) {
+                    local?.importLog('panel.delete.error', { panel: messageId, code: Number.isInteger(error?.code) ? error.code : undefined });
+                    journal?.error('import.panel.delete', error);
+                }
             }
+        };
+        const removeRequest = async () => {
+            if (!local) {
+                journal?.step('import.legacy.clear');
+                await cloudImportPanels.clearLegacy(chatId);
+                journal?.step('import.panel.consume');
+            }
+            return panels.remove(chatId, cq.message.message_id, Number(id));
         };
         // ответ сразу: callback_query короткоживущий, замена большого древа
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке
         if (action === "ign") {
             if (deferred) {
-                const removed = await local.importPanels.remove(chatId, cq.message.message_id);
+                const removed = await removeRequest();
                 await answer(removed ? 'не добавлено' : 'запрос устарел или недоступен');
-                if (removed) { await deletePanel(cq.message.message_id); local.importLog('cancelled'); }
+                if (removed) { await deletePanel(cq.message.message_id); local?.importLog('cancelled'); journal?.step('import.cancelled'); }
                 return;
             }
             await answer('не добавлено');
@@ -645,20 +659,20 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         if (deferred) {
             const notice = text => api.sendMessage({ chat_id: chatId, text,
                 reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: true } });
-            const readLog = { step: (stage, bytes) => local.importLog(stage, { bytes }) };
+            const readLog = local ? { step: (stage, bytes) => local.importLog(stage, { bytes }) } : journal;
             let content;
             try { content = await measure('download', () => downloadDoc({ file_id: row.fileId }, !flat, readLog)); }
-            catch { await notice('💥 Не удалось скачать файл. Прежнее древо цело.'); return; }
+            catch (error) { journal?.error(null, error); await notice('💥 Не удалось скачать файл. Прежнее древо цело.'); return; }
             try {
-                parsed = await measure('parse', () => flat ? local.parseImport('parse_flat', content, parseTree)
-                    : local.parseImport('parse_gedcom', content, parseGedcom), result => !!result);
-            } catch { await notice('💥 Не удалось разобрать файл. Прежнее древо цело.'); return; }
+                const parse = flat ? parseTree : parseGedcom;
+                parsed = await measure('parse', () => local ? local.parseImport(flat ? 'parse_flat' : 'parse_gedcom', content, parse) : parse(content), Boolean);
+            } catch (error) { journal?.error(null, error); await notice('💥 Не удалось разобрать файл. Прежнее древо цело.'); return; }
             if (!(flat ? parsed?.persons.length : parsed?.indis.length)) {
-                if (parsed !== undefined) await notice('💥 Не удалось разобрать файл. Прежнее древо цело.');
+                journal?.step('import.parse.invalid');
+                if (!local || parsed !== undefined) await notice('💥 Не удалось разобрать файл. Прежнее древо цело.');
                 return;
             }
-            if (!await measure('consume_panel', consumePanel, Boolean)
-                || !await local.importPanels.remove(chatId, cq.message.message_id)) {
+            if ((local && !await measure('consume_panel', consumePanel, Boolean)) || !await removeRequest()) {
                 await notice('Запрос устарел или недоступен. Древо не изменено.');
                 return;
             }

@@ -95,6 +95,15 @@ export const gedDrops = table('ged_drops', {
   ts: integer('ts').notNull(),           // epoch ms; старше часа — «файл не найден»
 });
 
+export const gedImportPanel = table('ged_import_panel', {
+  chatId: integer('chat_id').primaryKey(),
+  panelId: integer('panel_id').notNull(),
+  sourceId: integer('source_id').notNull(),
+  fromId: integer('from_id').notNull(),
+  fileId: text('file_id').notNull(),
+  fileName: text('file_name').notNull(),
+});
+
 // фокус-сообщение («/» ответом на триггер): персона и текущий радиус родни;
 // callback_data короткий, ключ персоны живёт здесь (по сообщению с кнопками)
 export const focusView = table('focus_view', {

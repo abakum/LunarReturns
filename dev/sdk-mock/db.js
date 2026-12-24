@@ -186,6 +186,16 @@ const db = {
     select, insert, update,
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
+    async run(query, params) {
+        if (!/^DELETE FROM ged_drops WHERE chat_id=:chat AND ts=:ts AND file_name=:name\s+AND NOT EXISTS \(SELECT 1 FROM ged_import_panel WHERE chat_id=:chat\)$/.test(query))
+            throw new Error('Unsupported SQL in SDK mock');
+        const chatId = params[':chat'];
+        if (state.tables.ged_import_panel?.some(row => row.chatId === chatId)) return { rowsAffected: 0 };
+        const before = state.tables.ged_drops ?? [];
+        state.tables.ged_drops = before.filter(row => row.chatId !== chatId || row.ts !== params[':ts'] || row.fileName !== params[':name']);
+        save();
+        return { rowsAffected: before.length - state.tables.ged_drops.length };
+    },
 };
 
 const ne = () => ({}), gt = () => ({}), gte = () => ({}), lt = () => ({}), lte = () => ({});

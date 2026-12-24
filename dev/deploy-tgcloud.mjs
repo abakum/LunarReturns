@@ -43,6 +43,8 @@ const normalImportRelease = new Map([
     ['handlers/message.js', '80f2302ab6e6cef5df46a2c1102fa140f74a52d14060ddef641bad661aad2b98'],
     ['lib/chunk-K2C35RND.js', '81273b98267aa3482f2da924cebbeed021918f48a09aa46a645dd19b80c3d816'],
 ]);
+const importPanelSchemaHash = '7b1974ba712b142b7b4ecd5a48fbc391d93f738f6b8a863ba4cd5e3462d683a5';
+const sha256 = text => createHash('sha256').update(text).digest('hex');
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -51,19 +53,23 @@ export function checkTarget(token, app) {
 
 export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
+    if (!exact && remote.size === count && count === normalImportRelease.size && remote.has('schema.js')
+        && sha256(local.get('schema.js') ?? '') === importPanelSchemaHash && [...remote].every(([name, text]) =>
+            (name === 'schema.js' && text === local.get(name)) || normalImportRelease.get(name) === sha256(text)))
+        return 'import-panel-upgrade';
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
         && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
-            release.get(name) === createHash('sha256').update(text).digest('hex')))) return;
+            release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
     assert.ok(remote.size === local.size || !exact && (remote.size === 0 || remote.size === 1 && remote.has('schema.js')),
         'Cloud has a different module set; refusing to deploy');
 }
 
-export function checkMigration(output, schema, local = false) {
+export function checkMigration(output, schema, local = false, upgrade, preview = local) {
     const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
     if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
-    assert.ok(local, 'Cloud database is not in sync after migration');
+    assert.ok(preview, 'Cloud database is not in sync after migration');
     const tables = new Set([...schema.matchAll(/\btable\('([\w]+)'/g)].map(match => match[1]));
     const indexes = new Set([...schema.matchAll(/\b(?:uniqueIndex|index)\('([\w]+)'/g)].map(match => match[1]));
     const lines = output.split('\n');
@@ -71,11 +77,12 @@ export function checkMigration(output, schema, local = false) {
     const count = Number(lines[brief]?.match(/(\d+) changes?:$/)?.[1]);
     const rows = lines.slice(brief + 1, brief + 1 + count);
     const cards = lines.filter(line => line.startsWith('@@ '));
-    assert.ok(count > 0 && cards.length === count && rows.length === count && rows.every((row, i) => {
+    assert.ok(count > 0 && (!upgrade || count === 1) && cards.length === count && rows.length === count && rows.every((row, i) => {
         const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index)$/.exec(row);
         if (!match || cards[i] !== `@@ ${match[1]}: new ${match[2]} @@`) return false;
         const [table, index] = match[1].split('.');
-        return tables.has(table) && (match[2] === 'table' ? !index : indexes.has(index));
+        return (!upgrade || table === 'ged_import_panel' && match[2] === 'table')
+            && tables.has(table) && (match[2] === 'table' ? !index : indexes.has(index));
     }) && !lines.some(line => /^\s*(?:warning:|action:)/i.test(line)), 'Unexpected initial migration changes; refusing to deploy');
 }
 
@@ -116,16 +123,17 @@ export function deploy(root = project) {
         assert.ok(!existsSync(join(state, 'static.json')), 'Unexpected cloud Mini App');
         if (existsSync(join(state, 'schedules.json')))
             assert.equal(Object.keys(JSON.parse(readFileSync(join(state, 'schedules.json'), 'utf8'))).length, 0, 'Unexpected cloud schedules');
-        checkSnapshot(modules(join(state, 'remote')), local, Number(match[1]), exact);
-        return match[2];
+        const upgrade = checkSnapshot(modules(join(state, 'remote')), local, Number(match[1]), exact);
+        return { revision: match[2], upgrade };
     };
-    fetchSnapshot(false);
-    checkMigration(run('migrate', '--local', '--dry-run'), local.get('schema.js'), true);
+    const { upgrade } = fetchSnapshot(false);
+    checkMigration(run('migrate', '--local', '--dry-run'), local.get('schema.js'), true, upgrade);
     run('push', 'schema');
+    if (upgrade) checkMigration(run('migrate', '--dry-run'), local.get('schema.js'), false, upgrade, true);
     run('migrate', '--safe');
     checkMigration(run('migrate', '--dry-run'));
     run('push');
-    const revision = fetchSnapshot(true);
+    const { revision } = fetchSnapshot(true);
     checkWebhook(run('webhook'));
     console.log(`tgcloud deployed: checkout ${sha ?? 'unknown'}, cloud revision ${revision}; schema and webhook in sync`);
 }
