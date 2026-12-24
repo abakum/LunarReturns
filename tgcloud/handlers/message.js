@@ -1,7 +1,7 @@
 import { api, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
 import { gedDrops, focusView } from '../schema.js';
-import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree, trimImport } from '../lib/parse.cjs';
+import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
 import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
@@ -13,7 +13,7 @@ import {
     recordOf, recordShownOf, recordByXref, replaceWithGedcom,
     linkPairs, personRows, weddingRows, sendGedcom, sendViewer, sendPdf, focusHead, focusMarkup,
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
-    editTrigger, hasTree, NOT_FOR_GRAFT, sendTreeBackup, clearChatTree,
+    editTrigger, hasTree, NOT_FOR_GRAFT,
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
     flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
@@ -115,8 +115,10 @@ const dropKb = (id) => ({
 
 async function downloadDoc(doc, ged, journal) {
     journal?.step('import.download', doc.file_size);
+    await journal?.progress('Файл получен. Скачиваю…');
     const bytes = await api.getFileContent(doc.file_id);
     journal?.step('import.decode', bytes.byteLength);
+    await journal?.progress('Файл скачан. Декодирую и разбираю…');
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
@@ -162,6 +164,7 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
     const old = await db.select({ ts: gedDrops.ts }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
     const bytes = journal && new TextEncoder().encode(vals.content);
     journal?.step('import.pending.write', bytes?.byteLength);
+    await journal?.progress('Файл разобран. Сохраняю заявку на импорт…');
     try {
         if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
         else await db.insert(gedDrops).values({ chatId, ...vals }).run();
@@ -169,10 +172,10 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
         journal?.error('import.pending.write', error);
         if (bytes && Number.isSafeInteger(messageId) && messageId > 0 && /\.ged\.txt$/i.test(vals.fileName)) {
             const id = messageId.toString(16).padStart(24, '0');
-            // Reserve a private diagnostic row without exposing it to old import buttons.
+            // A marked offer can only be used by its own confirmation buttons.
             const { fileName, ts, fromId } = vals;
             const pendingName = `${id}:${fileName}`;
-            const pendingMatch = [eq(gedDrops.chatId, chatId), eq(gedDrops.ts, -ts), eq(gedDrops.fileName, pendingName)];
+            await journal.progress('Полная роспись не записалась. Пробую меньшие части…');
             const partial = await probePendingWrite(bytes, async content => {
                 const pending = { fromId, fileName: pendingName, ts: -ts, content };
                 const result = old
@@ -182,28 +185,14 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
             }, journal);
             if (partial) {
                 const { tree, size } = partial;
-                journal.step('import.partial.consume');
-                const consumed = await db.delete(gedDrops).where(...pendingMatch).run();
-                if (consumed.rowsAffected !== 1) {
-                    journal.step('import.probe.superseded');
-                    await api.sendMessage({ chat_id: chatId, text: 'Запрос на частичный импорт уже заменён. Древо не изменено.' });
-                    return false;
-                }
-                journal.step('import.partial.progress');
+                journal.step('import.confirmation.partial');
+                await journal.progress('Начало росписи сохранено. Древо ещё не изменено.');
+                await journal.flush();
                 await api.sendMessage({ chat_id: chatId,
-                    text: `⚠️ ${fileName}: импортирую только начало росписи (${size} из ${bytes.byteLength} байт). Сначала сохраню резерв прежнего древа.`,
-                    reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
-                const measure = (stage, run) => { journal.step('import.partial.' + stage); return run(); };
-                const backup = await measure('backup', () => sendTreeBackup(chatId, false, measure, undefined, journal));
-                if (backup !== true) {
-                    await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить резерв. Прежнее древо не изменено.' });
-                    return false;
-                }
-                if ((await measure('settings', () => getSettings(chatId))).trim) trimImport(tree);
-                await measure('clear', () => clearChatTree(chatId));
-                const report = await measure('apply', () => applyTree(chatId, tree));
-                await measure('report', () => sendLong(chatId, 'Частичный импорт.\n' + treeReport(report), undefined, undefined, 0, false, journal));
-                journal.step('import.partial.done');
+                    text: `⚠️ ${fileName}: сохранено только начало росписи (${size} из ${bytes.byteLength} байт).\n`
+                        + `Персон ${flatPersonCount(tree)}, семей ${tree.weddings.length}, детей ${tree.children.length}.\n`
+                        + 'Заменить всё древо чата этой частью? Перед заменой бот сделает резерв.',
+                    reply_markup: dropKb(id), reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
                 return true;
             }
         }
@@ -211,6 +200,7 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
         return false;
     }
     journal?.step('import.confirmation');
+    await journal?.progress('Заявка сохранена. Древо ещё не изменено.');
     await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb() });
     return true;
 }

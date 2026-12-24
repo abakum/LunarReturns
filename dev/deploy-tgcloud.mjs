@@ -29,6 +29,13 @@ const diagnosticRelease = new Map([
     ['handlers/message.js', 'f2dcf04958fddb9fad7fd71c0f8424db51f5cc7adf6534ffdecb3327e3b7c22a'],
     ['lib/chunk-GYD5QA56.js', 'c034d8277eddb3ac840ae8c701101db0bee0ab10280cb886f2112045a9fb26ec'],
 ]);
+// Exact build of deployed revision 5 (72b46a0).
+const writeProbeRelease = new Map([
+    ['schema.js', previousRelease.get('schema.js')],
+    ['handlers/callback_query.js', 'ffe0efa06bd622fcd3fc21f6efd9fdc02fd50cccc6c4502024048c502d690291'],
+    ['handlers/message.js', '7dfa217fb540d11d3a846164b08fd2f5871def313eed33c15b75822e4f6aecbb'],
+    ['lib/chunk-E4OYPNTX.js', '4fb9b8772c3c34c720fc8e9e589e961ccef34f2a557872db61abf0f9a054b5a4'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -38,7 +45,7 @@ export function checkTarget(token, app) {
 export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === createHash('sha256').update(text).digest('hex')))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');

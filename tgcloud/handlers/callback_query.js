@@ -551,7 +551,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const emptyMarkup = { inline_keyboard: [] };
         const [, action, id] = importAction;
         const local = ctx?.local;
-        let row;
+        let row, partial = false;
         if (local) {
             const pending = id && await local.imports.match(chatId, id, cq.message.message_id, cq.from?.id, GED_TTL);
             if (!pending) {
@@ -562,11 +562,14 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }
             row = { fileName: pending.name, content: pending.text };
         } else {
-            if (id) { await answer('запрос устарел или недоступен'); return; }
             journal?.step('import.pending.read');
             row = await db.select().from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
-            if (row?.ts < 0) { await answer('запрос устарел или недоступен'); return; }
-            if (!row || Date.now() - row.ts > GED_TTL) {
+            partial = row?.ts < 0;
+            if (id ? !partial || !row.fileName.startsWith(id + ':') : partial) {
+                await answer('запрос устарел или недоступен');
+                return;
+            }
+            if (!row || Date.now() - Math.abs(row.ts) > GED_TTL) {
                 if (row) await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts)).run();
                 await answer("файл не найден — перешлите .ged заново");
                 return;
@@ -579,6 +582,10 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             const consumed = await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts),
                 eq(gedDrops.fileName, row.fileName)).run();
             if (consumed.rowsAffected !== 1) { await answer('запрос устарел или недоступен'); return; }
+            if (partial) {
+                row.fileName = row.fileName.slice(id.length + 1);
+                journal?.step('import.partial', new TextEncoder().encode(row.content).byteLength);
+            }
         }
         // ответ сразу: callback_query короткоживущий, замена большого древа
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке
@@ -593,7 +600,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         let status = 'error';
         try {
         await measure('ack', () => answer('идёт замена древа…'));
-        await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
+        await measure('progress', () => editText((partial ? 'Частичный импорт: ' : 'Идёт замена древа: ') + row.fileName, emptyMarkup));
+        await journal?.progress('Начинаю замену древа. Делаю резерв…');
         const commit = local && (run => local.replaceTree(async () => {
             if (!await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
@@ -610,23 +618,38 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         if (/\.ged\.txt$/i.test(row.fileName)) {
             const backup = await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup, journal), result => result === true);
             if (backup !== true) {
+                await journal?.progress('Замена отменена: резерв не сохранён.');
                 await measure('report', () => editText(backup === 'cancelled' ? 'Замена отменена, прежнее древо цело'
                     : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', emptyMarkup));
                 return;
             }
+            await journal?.progress('Резерв готов (или прежнее древо пусто). Разбираю сохранённую роспись…');
             const tree = await measure('parse', () => local?.parseImport
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
-            if (!tree) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
+            if (!tree) {
+                await journal?.progress('Замена отменена: не удалось разобрать сохранённую роспись.');
+                await editText('Замена отменена, прежнее древо цело', emptyMarkup);
+                return;
+            }
             if ((await getSettings(chatId)).trim) trimImport(tree);
-            const replace = async () => { await clearChatTree(chatId); return applyTree(chatId, tree); };
+            const replace = async () => {
+                journal?.step('import.clear');
+                await journal?.progress(`В росписи ${tree.persons.length} записей персон. Очищаю прежнее древо…`);
+                await clearChatTree(chatId);
+                journal?.step('import.apply');
+                await journal?.progress(`Прежнее древо очищено. Записываю ${tree.persons.length} записей персон…`);
+                return applyTree(chatId, tree, journal);
+            };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
             if (!rep) return;
-            const parts = splitText(treeReport(rep));
+            const parts = splitText((partial ? 'Частичный импорт.\n' : '') + treeReport(rep));
+            await journal?.progress('Роспись записана. Публикую итог…');
             await measure('report', async () => {
                 await editText(parts[0], emptyMarkup);
                 for (const part of parts.slice(1)) await api.sendMessage({ chat_id: chatId, text: part });
             });
             status = 'ok';
+            await journal?.progress(partial ? 'Частичный импорт завершён.' : 'Импорт завершён.');
             console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, chat", chatId);
             return;
         }
@@ -641,6 +664,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             for (const part of parts.slice(1)) await api.sendMessage({ chat_id: chatId, text: part });
         });
         status = r.ok ? 'ok' : 'error';
+        await journal?.progress(r.ok ? 'Импорт завершён.' : 'Импорт не завершён.');
         console.log("ged replace:", data, "chat", chatId);
         return;
         } finally { timing?.finish(status); }

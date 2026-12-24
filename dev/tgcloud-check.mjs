@@ -100,20 +100,36 @@ if (process.argv[2] === '--run-bundle') {
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') return new TextEncoder().encode(probeText);
             const log = params.document?.filename === 'log.txt' ? new TextDecoder().decode(params.document.bytes) : undefined;
-            trace.push({ method, text: params.text, filename: params.document?.filename, log });
+            trace.push({ method, text: params.text, markup: params.reply_markup, filename: params.document?.filename, log });
             if (mode === 'no-backup' && (params.document?.filename.endsWith('-old.ged') || params.text?.includes('Резерв прежнего древа (текстом)')))
                 throw new BotApiError('Unavailable', 403);
             return { message_id: trace.length };
         }, async () => {
             await command('Прежний 1940-01-01');
-            for (mode of ['no-write', 'no-backup', 'success', 'no-apply']) {
-                if (mode === 'no-apply') await assert.rejects(post({ document: doc }), /SQLITE_FULL/);
-                else await post({ document: doc });
-                assert.equal(await db.select().from(gedDrops).where(eq(gedDrops.chatId, chat.id)).get(), null);
-                const people = await db.select().from(indi).where(eq(indi.chatId, chat.id)).all();
+            const people = async () => (await db.select().from(indi).where(eq(indi.chatId, chat.id)).all()).map(row => row.name).sort();
+            const pending = () => db.select().from(gedDrops).where(eq(gedDrops.chatId, chat.id)).get();
+            const tap = data => deliver(callback, 'callback_query', { id: 'test', from, data, message: { chat, message_id: 25 } });
+            for (mode of ['no-write', 'cancel', 'no-backup', 'success', 'no-apply']) {
+                const start = trace.length;
+                const previous = await people();
+                await post({ document: doc });
+                assert.deepEqual(await people(), previous, 'The upload must not touch the tree');
+                assert.ok(!trace.slice(start).some(row => row.filename?.endsWith('-old.ged')));
+                const prompt = trace.slice(start).find(row => row.markup);
+                if (mode === 'no-write') assert.equal(prompt, undefined);
+                else {
+                    assert.ok(trace.slice(start, trace.indexOf(prompt)).some(row => row.log), 'Send the write log before confirmation');
+                    const buttons = prompt.markup.inline_keyboard[0];
+                    assert.match(prompt.text, /сохранено только начало росписи/);
+                    await tap('ged:rep');
+                    assert.ok((await pending()).ts < 0, 'An older button must not consume the partial offer');
+                    if (mode === 'no-apply') await assert.rejects(tap(buttons[1].callback_data), /SQLITE_FULL/);
+                    else await tap(buttons[mode === 'cancel' ? 0 : 1].callback_data);
+                }
+                assert.equal(await pending(), null);
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера'] : mode === 'no-apply' ? [] : ['Прежний'];
-                assert.deepEqual(people.map(row => row.name).sort(), expected);
-                trace.push({ probeSizes: probeSizes.splice(0) });
+                assert.deepEqual(await people(), expected);
+                trace.push({ mode, probeSizes: probeSizes.splice(0) });
             }
         });
     } else await withBotApi(async (method, params) => {
@@ -304,31 +320,37 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(params.document.filename === 'log.txt' && params.document.bytes && log.length < 1024);
         }
         assert.doesNotMatch(reports[2].log + reports[3].log, /1900000|pending\.write/);
+        assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.chat_id === 4 && row.params.message_thread_id === 14
+            && row.params.text.startsWith('log.txt\n') && row.params.text.includes('bytes=456')));
     });
 
-    test('built tgcloud probes real line prefixes and imports the accepted prefix after backing up', t => {
+    test('built tgcloud probes real line prefixes, reports write errors and uses the normal confirmation flow', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-probe-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
         const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--probe'], {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        const [failure, backupFailure, success, applyFailure] = trace.filter(row => row.log);
-        const [rejected, , accepted] = trace.filter(row => row.probeSizes).map(row => row.probeSizes);
+        const logs = trace.filter(row => row.log).map(row => row.log);
+        const failure = logs.find(log => log.includes('import.probe.no-success'));
+        const backupFailure = logs.find(log => log.includes('ERROR import.backup.upload'));
+        const success = logs.find(log => log.includes('import.probe.accepted'));
+        const applyFailure = logs.find(log => log.includes('ERROR import.apply'));
+        const rejected = trace.find(row => row.mode === 'no-write').probeSizes;
+        const accepted = trace.find(row => row.mode === 'success').probeSizes;
         assert.ok(accepted.length >= 2 && accepted[0] > 600000 && accepted.at(-1) <= 600000);
         assert.ok(rejected.length > accepted.length && rejected.length <= 12);
         assert.ok(rejected.every((size, i) => !i || size < rejected[i - 1]));
-        assert.match(success.log, new RegExp(`import\\.probe\\.accepted bytes=${accepted.at(-1)}\\b`));
-        assert.match(failure.log, /import\.probe\.no-success/);
-        assert.match(backupFailure.log, /ERROR import\.backup\.upload/);
-        assert.doesNotMatch(backupFailure.log, /import\.partial\.clear/);
-        assert.match(success.log, /import\.partial\.backup[\s\S]+import\.partial\.clear[\s\S]+import\.partial\.apply[\s\S]+import\.partial\.done/);
-        assert.match(applyFailure.log, /import\.partial\.clear[\s\S]+ERROR import\.partial\.apply: SQLITE_FULL/);
-        assert.doesNotMatch(applyFailure.log, /import\.partial\.done/);
+        assert.match(success, new RegExp(`import\\.probe\\.accepted bytes=${accepted.at(-1)}\\b`));
+        assert.match(failure, /import\.probe\.no-success/);
+        assert.match(backupFailure, /ERROR import\.backup\.upload/);
+        assert.doesNotMatch(backupFailure, /import\.clear/);
+        assert.match(applyFailure, /import\.clear[\s\S]+ERROR import\.apply: SQLITE_FULL/);
         const report = trace.findIndex(row => row.text?.startsWith('Частичный импорт.'));
-        assert.ok(report > 0 && trace[report - 1].filename?.endsWith('-old.ged'));
+        assert.ok(report > 0 && trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
         assert.match(trace[report].text, /персон 3/);
-        assert.doesNotMatch(success.log + failure.log, /Анна|Борис|Вера|Хвост/);
+        assert.ok(trace.some(row => row.text?.startsWith('Прежнее древо очищено.')));
+        assert.doesNotMatch(logs.join('\n'), /Анна|Борис|Вера|Хвост/);
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {
