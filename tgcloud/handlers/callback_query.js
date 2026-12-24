@@ -551,7 +551,6 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
     const local = ctx?.local;
     const deferred = (!local || local.platform === 'wb') && /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
     if (importAction || deferred) {
-        journal?.report();
         const emptyMarkup = { inline_keyboard: [] };
         const [, action, id] = importAction || [null, deferred[1] === 'yes' ? 'rep' : 'ign', deferred[2]];
         const panels = local?.importPanels ?? cloudImportPanels;
@@ -677,8 +676,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
         }
-        journal?.checkpoints();
-        await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
+        const progressText = 'Идёт замена древа: ' + row.fileName;
+        journal?.checkpoints(progressText);
+        await measure('progress', () => editText(progressText, emptyMarkup));
         const commit = local && (run => local.replaceTree(async () => {
             if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
@@ -711,8 +711,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await journal?.checkpoint(`import.settings persons=${tree.persons.length} families=${tree.weddings.length} children=${tree.children.length}`);
             if ((await getSettings(chatId)).trim) trimImport(tree);
             const replace = async () => {
-                await clearChatTree(chatId, journal);
-                return applyTree(chatId, tree, journal);
+                await clearChatTree(chatId);
+                return applyTree(chatId, tree, journal, !local);
             };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
             if (!rep) return;

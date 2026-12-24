@@ -111,7 +111,6 @@ const dropKb = (id) => ({
 });
 
 export async function downloadDoc(doc, ged, journal) {
-    journal?.report?.();
     journal?.step('import.download', doc.file_size);
     const bytes = await api.getFileContent(doc.file_id);
     journal?.step('import.decode', bytes.byteLength);
@@ -299,7 +298,6 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
 
     const name = message.document?.file_name ?? '';
     if ((!local || local.platform === 'wb') && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
-        journal?.report();
         if (!Number.isSafeInteger(message.message_id) || message.message_id <= 0 || !message.document.file_id) return;
         const flat = /\.ged\.txt$/i.test(name);
         const source = message.message_id;

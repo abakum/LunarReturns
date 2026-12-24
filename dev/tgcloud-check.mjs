@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -30,6 +30,7 @@ if (process.argv[2] === '--run-bundle') {
     const errors = process.argv[3] === '--errors';
     const panels = process.argv[3] === '--panels';
     const legacy = process.argv[3] === '--legacy';
+    const batches = process.argv[3] === '--batches';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -72,7 +73,73 @@ if (process.argv[2] === '--run-bundle') {
             where: () => ({ get: async () => { throw new Error('SQLITE_BUSY: private SQL'); } }),
         } : select().from(table) } : select(...fields);
     }
-    if (panels) {
+    if (batches) {
+        const { indi, fam, chil, edges } = await import(new URL('schema.js', bundle));
+        const { eq } = await import('./sdk-mock/db.js');
+        const tables = [indi, fam, chil, edges];
+        const fixtures = [
+            ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
+            ['ged', gedWithDateless.replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
+        ];
+        const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
+        const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
+        let inputText, panel, measuring = false, edits = 0, reads = 0;
+        const writes = [];
+        const insert = db.insert.bind(db), select = db.select.bind(db);
+        db.select = (...args) => {
+            const query = select(...args);
+            return { from(table) { if (measuring && tables.includes(table)) reads++; return query.from(table); } };
+        };
+        db.insert = table => {
+            const query = insert(table);
+            return { values(rows) {
+                if (measuring && tables.includes(table)) {
+                    assert.ok(Array.isArray(rows));
+                    assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
+                    assert.equal(edits, writes.length, 'Each batch after the first waits for a panel edit');
+                    writes.push([table.__name, rows.length]);
+                }
+                return query.values(rows);
+            } };
+        };
+        await withBotApi(async (method, params) => {
+            if (method === 'getFileContent') return new TextEncoder().encode(inputText);
+            if (method === 'deleteMessage') return true;
+            if (method === 'editMessageText' && /\n\.{1,3}$/.test(params.text ?? '')) { await Promise.resolve(); edits++; }
+            const row = { method, params, messageId: params.message_id ?? trace.length + 101 };
+            trace.push(row);
+            if (method === 'sendMessage' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:')) panel = row;
+            return { message_id: row.messageId };
+        }, async () => {
+            const snapshot = id => Promise.all(tables.map(async table => (await db.select().from(table).where(eq(table.chatId, id)).all())
+                .map(({ id, chatId, ...row }) => Object.fromEntries(Object.entries(row).filter(([, v]) => v != null)))));
+            const importFile = async (format, text, id) => {
+                inputText = text;
+                const target = { id, type: 'private' };
+                await post({ chat: target, document: { file_id: 'fixture', file_name: 'tree.' + format } });
+                await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
+                    message: { chat: target, message_id: panel.messageId } });
+            };
+            for (const [i, [format, text]] of fixtures.entries()) {
+                await post({ chat: { id: i + 10, type: 'private' }, text });
+                await importFile(format, text, i + 20);
+                assert.deepEqual(await snapshot(i + 20), await snapshot(i + 10));
+            }
+            edits = 0;
+            measuring = true;
+            await importFile('ged.txt', large, 30);
+            measuring = false;
+            const [people, families, children, edges] = await snapshot(30);
+            assert.equal(people.length, 5257);
+            assert.equal(people.at(-1).name, nameAt(5255));
+            assert.equal(families.length, 1);
+            assert.equal(children.length, 5256);
+            assert.equal(edges.length, 5256);
+            assert.ok(reads < 40, `Expected bounded table reads, got ${reads}`);
+            assert.ok(writes.length < 400);
+            assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt' || row.params.text?.includes('import.clear')));
+        });
+    } else if (panels) {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
         const large = new TextEncoder().encode(longText);
         let mode, pendingRace;
@@ -113,13 +180,14 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'race') { mode = undefined; await pendingRace(); }
                 return large;
             }
-            const log = params.document?.filename === 'log.txt' ? new TextDecoder().decode(params.document.bytes) : undefined;
             const messageId = params.message_id ?? trace.length + 101;
-            trace.push({ method, messageId, text: params.text, markup: params.reply_markup, filename: params.document?.filename, log });
+            trace.push({ method, messageId, text: params.text, markup: params.reply_markup, filename: params.document?.filename });
             if (mode === 'no-send' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:'))
                 throw new BotApiError('Cannot send panel', 403);
-            if (mode === 'success' && params.text?.endsWith(': import.clear.families'))
+            if (mode === 'success' && params.text?.includes(': import.write.families total='))
                 throw new BotApiError('Checkpoint unavailable', 403);
+            if (mode === 'success' && method === 'editMessageText' && /\n\.$/.test(params.text ?? ''))
+                throw new BotApiError('Panel edit unavailable', 429);
             if (method === 'deleteMessage') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
@@ -156,7 +224,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(!trace.slice(start).some(row => row.filename?.endsWith('-old.ged')));
             assert.equal((await pending()).panelId, retained.messageId);
             await deliver(callback, 'callback_query', { id: 'old', from, data: 'ged:rep', message: { chat, message_id: 25 } });
-            assert.equal(trace.at(-2).text, 'запрос устарел или недоступен');
+            assert.equal(trace.at(-1).text, 'запрос устарел или недоступен');
             const before = trace.filter(row => row.method === 'getFileContent').length;
             mode = undefined;
             const first = await offer();
@@ -207,9 +275,7 @@ if (process.argv[2] === '--run-bundle') {
         assert.ok(['sendMessage', 'editMessageText'].includes(method)
             || (fileImport || errors || legacy) && ['sendDocument', 'answerCallbackQuery', 'deleteMessage'].includes(method), `Unexpected Bot API call: ${method}`);
         if (!errors && method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
-        const log = params.document?.filename === 'log.txt' ? new TextDecoder().decode(params.document.bytes) : undefined;
-        trace.push({ method, params, messageId, log });
-        if (log && params.chat_id === 4) throw new BotApiError('Cannot send documents', 403);
+        trace.push({ method, params, messageId });
         return method === 'deleteMessage' ? true : { message_id: messageId };
     }, async () => {
         const tap = (prompt, id, user = from) => deliver(callback, 'callback_query', { id, from: user,
@@ -252,16 +318,14 @@ if (process.argv[2] === '--run-bundle') {
         if (!fileImport) return;
         for (const document of documents.slice(0, 2)) {
             await post({ document });
-            assert.match(trace.at(-1).log, /import\.pending\.ready/);
-            const prompt = trace.at(-2);
+            const prompt = trace.at(-1);
             assert.ok(prompt.params.text.includes('Файл ' + document.file_name) && !prompt.params.text.startsWith('💥'), prompt.params.text);
             await tap(prompt, document.file_id);
             await command('/bell');
         }
         await post({ document: documents[2] });
-        await tap(trace.at(-2), 'missing');
-        assert.match(trace.at(-2).params.text, /Не удалось скачать файл\. Прежнее древо цело/);
-        assert.match(trace.at(-1).log, /ERROR import\.download: code=400/);
+        await tap(trace.at(-1), 'missing');
+        assert.match(trace.at(-1).params.text, /Не удалось скачать файл\. Прежнее древо цело/);
         await command('/bell');
     });
     console.log('TRACE ' + JSON.stringify(trace));
@@ -383,33 +447,24 @@ if (process.argv[2] === '--run-bundle') {
         assert.doesNotMatch(reports[2].params.text, /Галина/);
         for (const name of names) assert.ok(reports[2].params.text.includes(name));
         assert.equal(reports[3].params.text, reports[2].params.text);
-        const logs = trace.filter(row => row.log).map(row => row.log);
-        assert.equal(logs.length, 6);
-        assert.equal(logs.filter(log => log.includes('import.done')).length, 2);
+        assert.equal(trace.filter(row => /^Импорт.*: import\.done/.test(row.params?.text ?? '')).length, 2);
+        assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt'));
     });
 
-    test('built tgcloud sends one private-data-free error log to each originating chat and topic', t => {
+    test('built tgcloud handles pre-import errors without sending log.txt or exposing error details', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-errors-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
-        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--errors'], {
+        const run = spawnSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--errors'], {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
-        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        const reports = trace.filter(row => row.log?.includes('ERROR')).sort((a, b) => a.params.chat_id - b.params.chat_id);
-        assert.deepEqual(reports.map(({ params }) => [params.chat_id, params.message_thread_id]),
-            [[1, undefined], [2, 12], [3, 13], [4, 14]]);
-        assert.match(reports[0].log, /ERROR import\.pending\.read: SQLITE_BUSY/);
-        assert.equal(reports[0].params.reply_parameters.message_id, 25);
+        assert.equal(run.status, 0, run.stderr);
+        const trace = JSON.parse(run.stdout.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         assert.ok(trace.some(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === 'failed-callback' && row.params.text));
-        assert.match(reports[1].log, /ERROR import\.panel\.save: SQLITE_TOOBIG/);
-        assert.match(reports[2].log, /ERROR import\.download: code=400/);
-        assert.match(reports[3].log, /ERROR import\.download: code=400/);
-        for (const { log, params } of reports) {
-            assert.doesNotMatch(log, /private|Tester|Галина|file_id|token/);
-            assert.ok(params.document.filename === 'log.txt' && params.document.bytes && log.length < 1024);
-        }
-        assert.doesNotMatch(reports[2].log + reports[3].log, /1900000|pending\.write/);
-        assert.ok(!trace.some(row => row.method === 'sendMessage' && row.params.text.startsWith('log.txt\n')));
+        assert.match(run.stderr, /import\.pending\.read: SQLITE_BUSY/);
+        assert.match(run.stderr, /import\.panel\.save: SQLITE_TOOBIG/);
+        assert.match(run.stderr, /import\.download: code=400/);
+        assert.doesNotMatch(run.stderr, /private|Tester|Галина|file_id|token/);
+        assert.ok(!trace.some(row => row.method === 'sendDocument'));
     });
 
     test('built tgcloud stores one file reference and imports the complete flat file after confirmation', t => {
@@ -419,22 +474,14 @@ if (process.argv[2] === '--run-bundle') {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        const logs = trace.filter(row => row.log).map(row => row.log);
-        const failure = logs.find(log => log.includes('ERROR import.panel.save'));
-        const backupFailure = logs.find(log => log.includes('ERROR import.backup.upload'));
-        const applyFailure = logs.find(log => log.includes('ERROR import.apply'));
-        assert.match(failure, /ERROR import\.panel\.save: SQLITE_FULL/);
-        assert.ok(logs.some(log => log.includes('ERROR import.panel.delete: code=403')));
-        assert.match(backupFailure, /ERROR import\.backup\.upload/);
-        assert.doesNotMatch(backupFailure, /import\.clear/);
-        assert.match(applyFailure, /import\.clear[\s\S]+ERROR import\.apply\.persons total=4: SQLITE_FULL/);
+        assert.ok(trace.some(row => row.text?.endsWith('ERROR import.write.persons total=4: SQLITE_FULL')));
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0 && trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
         assert.match(trace[report + 1].text, /: import\.done persons=4 families=2 children=2$/);
-        assert.match(trace[report + 2].log, /import\.backup\.ready[\s\S]+ERROR import\.checkpoint\.delivery: code=403[\s\S]+import\.apply\.families[\s\S]+import\.apply\.edges[\s\S]+import\.done persons=4 families=2 children=2/);
+        assert.ok(trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
-        assert.doesNotMatch(logs.join('\n'), /Анна|Борис|Вера|Хвост/);
+        assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '') || row.filename === 'log.txt'));
     });
 
     test('built tgcloud consumes a pre-upgrade import once without downloading it again', t => {
@@ -444,10 +491,18 @@ if (process.argv[2] === '--run-bundle') {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        assert.equal(trace.filter(row => row.log?.includes('import.done')).length, 1);
+        assert.equal(trace.filter(row => /^Импорт.*: import\.done$/.test(row.params?.text ?? '')).length, 1);
         assert.ok(trace.some(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === 'stale'
             && /файл не найден/.test(row.params.text)));
         assert.ok(!trace.some(row => row.method === 'getFileContent'));
+    });
+
+    test('built tgcloud preserves tree data and batches 5257 persons without per-person database reads', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-batches-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--batches'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {

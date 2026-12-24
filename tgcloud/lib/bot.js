@@ -119,20 +119,14 @@ async function getFam(chatId, xref) {
     return (await db.select().from(fam).where(and(eq(fam.chatId, chatId), eq(fam.xref, xref))).get());
 }
 
-async function nextIndiXref(chatId, pref) {
-    const rows = await indiRows(chatId);
+function nextXref(rows, pref) {
     let max = 0;
     for (const r of rows.filter(r => String(r.xref).startsWith(pref)))
         max = Math.max(max, Number(String(r.xref).slice(pref.length)) || 0);
     return pref + (max + 1);
 }
-async function nextFamXref(chatId, pref) {
-    const rows = await famRowsOf(chatId);
-    let max = 0;
-    for (const r of rows.filter(r => String(r.xref).startsWith(pref)))
-        max = Math.max(max, Number(String(r.xref).slice(pref.length)) || 0);
-    return pref + (max + 1);
-}
+const nextIndiXref = async (chatId, pref) => nextXref(await indiRows(chatId), pref);
+const nextFamXref = async (chatId, pref) => nextXref(await famRowsOf(chatId), pref);
 
 // ---- виды: «Имя Д» и «Имя+Имя Д» — выборка из древа ----
 
@@ -305,9 +299,9 @@ export async function setLinkCand(link, cand) {
 // датой обновляет (только заданные поля), с другой — отдельное событие
 // (Георгий 1910 и Георгий 1963). «Имя+Имя Д» — свадьба: пара-заглушка
 // (половины без дат рождения) с marr/div
-export async function upsertPerson(chatId, rec) {
-    if (rec.n.includes("+")) return upsertWedding(chatId, rec);
-    const existing = (await indiRows(chatId))
+export async function upsertPerson(chatId, rec, plan) {
+    if (rec.n.includes("+")) return upsertWedding(chatId, rec, plan);
+    const existing = plan ? plan.dated.get(JSON.stringify([rec.n, rec.d])) : (await indiRows(chatId))
         .find(r => r.name === rec.n && r.birtD != null && r.birtD === rec.d);
     if (existing) {
         const set = {};
@@ -324,13 +318,14 @@ export async function upsertPerson(chatId, rec) {
         if (rec.note !== undefined) set.note = rec.note || null;
         if (rec.abt !== undefined) set.birtAbt = rec.abt || 0;
         if (rec.dabt !== undefined) set.deatAbt = rec.dabt || 0;
+        if (plan) { Object.assign(existing, set); return recOfIndi(existing); }
         if (Object.keys(set).length)
             await db.update(indi).set(set)
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, existing.xref))).run();
         return (await personRows(chatId)).find(r => r.xref === existing.xref) || null;
     }
-    const xref = await nextIndiXref(chatId, "P");
-    await db.insert(indi).values({
+    const xref = plan ? plan.next('P') : await nextIndiXref(chatId, "P");
+    const row = {
         chatId, xref, name: rec.n,
         birtD: rec.d, birtH: rec.h ?? null, birtM: rec.h !== undefined ? (rec.m ?? 0) : null,
         srcH: rec.srcH ?? null, srcM: rec.srcH !== undefined ? (rec.srcM ?? 0) : null,
@@ -338,15 +333,20 @@ export async function upsertPerson(chatId, rec) {
         dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcH !== undefined ? (rec.dsrcM ?? 0) : null,
         sex: rec.sex ?? null, plac: rec.plac ?? null, deatPlac: rec.plac2 ?? null, note: rec.note ?? null,
         birtAbt: rec.abt ?? 0, deatAbt: rec.dabt ?? 0,
-    }).run();
+    };
+    if (plan) { plan.person(row); return recOfIndi(row); }
+    await db.insert(indi).values(row).run();
     return (await personRows(chatId)).find(r => r.xref === xref) || null;
 }
 
 // заглушка-половина свадьбы: персона без даты (одна на все свадьбы с именем)
-async function stubOf(chatId, name) {    const cur = (await indiRows(chatId)).find(r => r.name === name && r.birtD == null);
+async function stubOf(chatId, name, plan) {
+    const cur = plan ? plan.stubs.get(name) : (await indiRows(chatId)).find(r => r.name === name && r.birtD == null);
     if (cur) return cur.xref;
-    const xref = await nextIndiXref(chatId, "S");
-    await db.insert(indi).values({ chatId, xref, name, birtD: null }).run();
+    const xref = plan ? plan.next('S') : await nextIndiXref(chatId, "S");
+    const row = { chatId, xref, name, birtD: null };
+    if (plan) plan.person(row);
+    else await db.insert(indi).values(row).run();
     return xref;
 }
 
@@ -354,33 +354,84 @@ export async function weddingByFx(chatId, fx) {
     return (await weddingRows(chatId)).find(w => w.fx === fx) || null;
 }
 
-async function upsertWedding(chatId, rec) {
+async function upsertWedding(chatId, rec, plan) {
     const [a, b] = rec.n.split("+");
     // повторный триггер «Имя1+Имя2 Д» правит сценар: пара — якорь (без даты),
     // так что дата свадьбы тоже правится; новая пара — новая fam-заглушка
-    for (const f of (await famRowsOf(chatId))) {
-        const hn = f.husb ? (await getIndi(chatId, f.husb) || {}).name : null;
-        const wn = f.wife ? (await getIndi(chatId, f.wife) || {}).name : null;
+    const nameOf = async x => x ? (plan ? plan.people.get(x) : await getIndi(chatId, x))?.name : null;
+    for (const f of (plan ? plan.families.values() : await famRowsOf(chatId))) {
+        const hn = await nameOf(f.husb), wn = await nameOf(f.wife);
         if ((hn === a && wn === b) || (hn === b && wn === a)) {
-            await db.update(fam).set({
+            const fields = {
                 marrD: rec.d,
                 marrAbt: rec.abt ?? 0,
                 ...(rec.plac !== undefined ? { marrPlac: rec.plac || null } : {}),
                 ...(rec.note !== undefined ? { note: rec.note || null } : {}),
                 ...(rec.dd !== undefined ? { divD: rec.dd || null, divAbt: rec.dabt ?? 0 } : {}),
                 ...(rec.plac2 !== undefined ? { divPlac: rec.plac2 || null } : {}),
-            }).where(and(eq(fam.chatId, chatId), eq(fam.xref, f.xref))).run();
+            };
+            if (plan) { Object.assign(f, fields); return { fx: f.xref }; }
+            await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, f.xref))).run();
             return weddingByFx(chatId, f.xref);
         }
     }
-    const ha = await stubOf(chatId, a), hb = await stubOf(chatId, b);
-    const xref = await nextFamXref(chatId, "W");
-    await db.insert(fam).values({
+    const ha = await stubOf(chatId, a, plan), hb = await stubOf(chatId, b, plan);
+    const xref = plan ? plan.next('W') : await nextFamXref(chatId, "W");
+    const row = {
         chatId, xref, adhoc: true, husb: ha, wife: hb,
         marrD: rec.d, marrAbt: rec.abt ?? 0, marrPlac: rec.plac ?? null, note: rec.note ?? null,
         divD: rec.dd ?? null, divAbt: rec.dabt ?? 0, divPlac: rec.plac2 ?? null,
-    }).run();
+    };
+    if (plan) { plan.family(row); return { fx: xref }; }
+    await db.insert(fam).values(row).run();
     return weddingByFx(chatId, xref);
+}
+
+function flatWritePlan() {
+    const people = new Map(), named = new Map(), stubs = new Map(), dated = new Map(), families = new Map(), children = new Map();
+    const counters = { P: 0, S: 0, W: 0 };
+    return {
+        people, named, stubs, dated, families, children,
+        next: prefix => prefix + ++counters[prefix],
+        person(row) {
+            people.set(row.xref, row);
+            if (!named.has(row.name)) named.set(row.name, []);
+            named.get(row.name).push(row);
+            if (row.birtD == null) stubs.set(row.name, row);
+            else dated.set(JSON.stringify([row.name, row.birtD]), row);
+        },
+        family(row) {
+            families.set(row.xref, row);
+            if (row.xref.startsWith('W')) counters.W = Math.max(counters.W, Number(row.xref.slice(1)) || 0);
+        },
+    };
+}
+
+async function writeImportRows(table, rows, journal, label) {
+    if (!rows.length) return;
+    await journal.checkpoint(`import.write.${label} total=${rows.length}`);
+    // Stay below the classic SQLite parameter limit and bound each request's text.
+    const encoder = new TextEncoder();
+    const columns = [...new Set(rows.flatMap(Object.keys))];
+    const limit = Math.min(50, Math.floor(900 / columns.length));
+    let from = 0, batch = [], bytes = 0;
+    const flush = async () => {
+        await journal.pace();
+        await db.insert(table).values(batch).run();
+        from += batch.length;
+        if (from === batch.length || from % (limit * 20) === 0 || from === rows.length)
+            await journal.checkpoint(`import.write.${label} written=${from}/${rows.length}`);
+        batch = [];
+        bytes = 0;
+    };
+    for (const values of rows) {
+        const row = Object.fromEntries(columns.map(key => [key, values[key] ?? null]));
+        const size = encoder.encode(JSON.stringify(row)).length;
+        if (batch.length && (batch.length >= limit || bytes + size > 480 * 1024)) await flush();
+        batch.push(row);
+        bytes += size;
+    }
+    await flush();
 }
 
 // ============================== РОДОСЛОВНАЯ РОСПИСЬ -+= ==============================
@@ -390,19 +441,22 @@ async function upsertWedding(chatId, rec) {
 // Роспись самодостаточна: корень (герой ветви) — первая персона, не ребёнок
 // внутри росписи и не половина пары; его дети привязываются его семьями.
 // → { persons, fams, links, errors }
-export async function applyTree(chatId, tree, journal) {
+export async function applyTree(chatId, tree, journal, cleared = false) {
+    const plan = cleared && journal?.pace ? flatWritePlan() : null;
     const rep = { persons: 0, fams: 0, links: 0, errors: tree.errors.map(e => ({ ...e })) };
     const sexN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].sex : null);
     const nameN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].rec.n : "");
     const usedSolo = new Set(), weddingXrefs = [], implicitXrefs = new Map();
     // Every wedding consumes a distinct family; aliases are checked against spouses.
     const famForPair = async (mx, fx, md, alias) => {
-        const rows = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
+        const rows = plan ? [...plan.families.values()] : (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
         const match = familyXref(rows, mx, fx, alias, md, usedSolo);
-        const x = match || await nextFamXref(chatId, "W");
+        const x = match || (plan ? plan.next('W') : await nextFamXref(chatId, "W"));
         usedSolo.add(x);
         if (rows.some(f => f.xref === x)) return x;
-        await db.insert(fam).values({ chatId, xref: x, adhoc: true, husb: mx || null, wife: fx || null }).run();
+        const row = { chatId, xref: x, adhoc: true, husb: mx || null, wife: fx || null };
+        if (plan) plan.family(row);
+        else await db.insert(fam).values(row).run();
         rep.fams++;
         if (mx === null || fx === null) usedSolo.add(x);
         return x;
@@ -410,32 +464,36 @@ export async function applyTree(chatId, tree, journal) {
     const xr = []; // индекс persons → xref
     const seen = new Set(); // реально учтённые записи: повторный «Имя Д»
     // (выкладка среди супругов + у родителей) входит в счёт один раз
-    await journal?.checkpoint?.(`import.apply.persons total=${tree.persons.length}`);
+    await journal?.checkpoint?.(`import.${plan ? 'prepare' : 'apply'}.persons total=${tree.persons.length}`);
     const personInterval = Math.max(250, Math.ceil(tree.persons.length / 8));
     for (let i = 0; i < tree.persons.length; i++) {
         const p = tree.persons[i], rec = p.rec;
         let x;
         if (rec.d === undefined && !rec.n.includes("+")) {
-            const named = p.spouseLine ? (await indiRows(chatId)).filter(r => r.name === rec.n) : [];
-            x = named.length === 1 ? named[0].xref : await stubOf(chatId, rec.n);
-            await db.update(indi).set({ sex: p.sex || null, ...(p.note ? { note: p.note } : {}), ...(rec.plac ? { plac: rec.plac } : {}) })
-                .where(and(eq(indi.chatId, chatId), eq(indi.xref, x))).run();
-            if (rec.dd || rec.dabt === DEAT_Y_ABT) await db.update(indi).set({ deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
-                dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcM ?? null, deatPlac: rec.plac2 ?? null, deatAbt: rec.dabt ?? 0 })
-                .where(and(eq(indi.chatId, chatId), eq(indi.xref, x))).run();
+            const named = !p.spouseLine ? [] : plan ? (plan.named.get(rec.n) ?? []) : (await indiRows(chatId)).filter(r => r.name === rec.n);
+            x = named.length === 1 ? named[0].xref : await stubOf(chatId, rec.n, plan);
+            const fields = { sex: p.sex || null, ...(p.note ? { note: p.note } : {}), ...(rec.plac ? { plac: rec.plac } : {}) };
+            const death = rec.dd || rec.dabt === DEAT_Y_ABT ? { deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
+                dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcM ?? null, deatPlac: rec.plac2 ?? null, deatAbt: rec.dabt ?? 0 } : null;
+            if (plan) Object.assign(plan.people.get(x), fields, death);
+            else {
+                const match = and(eq(indi.chatId, chatId), eq(indi.xref, x));
+                await db.update(indi).set(fields).where(match).run();
+                if (death) await db.update(indi).set(death).where(match).run();
+            }
         } else {
-            const r = await upsertPerson(chatId, Object.assign({ sex: p.sex, note: p.note }, rec));
+            const r = await upsertPerson(chatId, Object.assign({ sex: p.sex, note: p.note }, rec), plan);
             x = r ? r.xref : null;
         }
         xr.push(x);
         if (x != null && !seen.has(x)) { seen.add(x); rep.persons++; }
         if (journal && i + 1 < tree.persons.length && (i === 24 || i === 99 || (i + 1) % personInterval === 0)) {
-            const stage = `import.apply.persons processed=${i + 1}/${tree.persons.length} persons=${rep.persons}`;
+            const stage = `import.${plan ? 'prepare' : 'apply'}.persons processed=${i + 1}/${tree.persons.length} persons=${rep.persons}`;
             if (journal.checkpoint) await journal.checkpoint(stage);
             else journal.step(stage);
         }
     }
-    if (journal?.checkpoint) await journal.checkpoint(`import.apply.families persons=${rep.persons}`);
+    if (journal?.checkpoint) await journal.checkpoint(`import.${plan ? 'prepare' : 'apply'}.families persons=${rep.persons}`);
     else journal?.step(`import.apply.families persons=${rep.persons}`);
     for (const ch of tree.children) {
         if (ch.w != null || implicitXrefs.has(ch.o)) continue;
@@ -448,16 +506,18 @@ export async function applyTree(chatId, tree, journal) {
         if (!mx && !fx) continue;
         const fxx = await famForPair(mx, fx, w.rec.d, w.xref);
         weddingXrefs[wi] = fxx;
-        await db.update(fam).set({
+        const fields = {
             marrD: w.rec.d ?? null, marrAbt: w.rec.abt ?? 0, marrPlac: w.rec.plac ?? null, note: w.note || null,
             divD: w.rec.dd ?? null, divAbt: w.rec.dabt ?? 0, divPlac: w.rec.plac2 ?? null,
-        }).where(and(eq(fam.chatId, chatId), eq(fam.xref, fxx))).run();
+        };
+        if (plan) Object.assign(plan.families.get(fxx), fields);
+        else await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, fxx))).run();
     }
-    await journal?.checkpoint?.(`import.apply.children families=${rep.fams}`);
+    await journal?.checkpoint?.(`import.${plan ? 'prepare' : 'apply'}.children families=${rep.fams}`);
     const childInterval = Math.max(250, Math.ceil(tree.children.length / 8));
     for (const [index, ch] of tree.children.entries()) {
         if (journal?.checkpoint && index > 0 && index % childInterval === 0)
-            await journal.checkpoint(`import.apply.children processed=${index}/${tree.children.length} children=${rep.links}`);
+            await journal.checkpoint(`import.${plan ? 'prepare' : 'apply'}.children processed=${index}/${tree.children.length} children=${rep.links}`);
         const cx = xr[ch.c];
         if (!cx) continue;
         const cd = tree.persons[ch.c].rec.d ?? null;
@@ -485,18 +545,28 @@ export async function applyTree(chatId, tree, journal) {
                 await famForPair(ps[0].sex === "M" ? ps[0].x : null, ps[0].sex !== "M" ? ps[0].x : null));
             fxx = implicitXrefs.get(key);
         }
-        const has = await db.select().from(chil)
-            .where(and(eq(chil.chatId, chatId), eq(chil.fam, fxx), eq(chil.indi, cx))).all();
-        if (!has.length) {
-            await db.insert(chil).values({ chatId, fam: fxx, indi: cx }).run();
+        const key = JSON.stringify([fxx, cx]);
+        const has = plan ? plan.children.has(key) : await db.select().from(chil)
+            .where(and(eq(chil.chatId, chatId), eq(chil.fam, fxx), eq(chil.indi, cx))).get();
+        if (!has) {
+            const row = { chatId, fam: fxx, indi: cx };
+            if (plan) plan.children.set(key, row);
+            else await db.insert(chil).values(row).run();
             rep.links++;
         }
     }
     // роспись без гедкома тоже восстанавливает интерактивные связи (edges) — иначе
     // /gedcom после импорта росписи .txt не видит связей
-    if (journal?.checkpoint) await journal.checkpoint(`import.apply.edges children=${rep.links}`);
+    if (journal?.checkpoint) await journal.checkpoint(`import.${plan ? 'prepare' : 'apply'}.edges children=${rep.links}`);
     else journal?.step('import.apply.edges');
-    await restoreEdges(chatId);
+    if (plan) {
+        const people = [...plan.people.values()], families = [...plan.families.values()], children = [...plan.children.values()];
+        const links = [...missingEdges(chatId, people, families, children, [])];
+        await writeImportRows(indi, people, journal, 'persons');
+        await writeImportRows(fam, families, journal, 'families');
+        await writeImportRows(chil, children, journal, 'children');
+        await writeImportRows(edges, links, journal, 'edges');
+    } else await restoreEdges(chatId);
     await journal?.checkpoint?.('import.apply.chart');
     rep.chartWarnings = await importChartWarnings(chatId);
     return rep;
@@ -753,19 +823,29 @@ export async function cutAndGraft(chatId, anchorKey, tree, trim = false) {
 // (родитель → ребёнок) уже есть где-либо в чате — не дублируем
 // (ВК-копия: lunarreturns.js, restoreEdges)
 async function restoreEdges(chatId) {
-    const rows = await indiRows(chatId);
+    const families = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
+    for (const edge of missingEdges(chatId, await indiRows(chatId), families, await chilRows(chatId), await edgeRows(chatId)))
+        await db.insert(edges).values(edge).run();
+}
+
+function* missingEdges(chatId, rows, families, children, existing) {
     const keyOf = new Map(rows.filter(r => r.birtD != null).map(r => [r.xref, r.name + " " + r.birtD]));
-    const edges_ = await edgeRows(chatId);
-    for (const f of (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
-        const kids = (await db.select().from(chil).where(and(eq(chil.chatId, chatId), eq(chil.fam, f.xref))).all())
-            .map(r => r.indi).filter(x => keyOf.get(x));
+    const seen = new Set(existing.map(l => JSON.stringify([l.parent, l.child])));
+    const byFamily = new Map();
+    for (const child of children) {
+        if (!byFamily.has(child.fam)) byFamily.set(child.fam, []);
+        if (keyOf.has(child.indi)) byFamily.get(child.fam).push(keyOf.get(child.indi));
+    }
+    for (const f of families) {
+        const kids = byFamily.get(f.xref) ?? [];
         if (!kids.length) continue;
         for (const h of [f.husb, f.wife].filter(Boolean)) {
             if (!keyOf.get(h)) continue;
             for (const k of kids) {
-                if (edges_.some(l => l.parent === keyOf.get(h) && l.child === keyOf.get(k))) continue;
-                await db.insert(edges).values({ chatId, parent: keyOf.get(h), child: keyOf.get(k), who: "p", famXref: f.xref }).run();
-                edges_.push({ parent: keyOf.get(h), child: keyOf.get(k) });
+                const parent = keyOf.get(h), key = JSON.stringify([parent, k]);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                yield { chatId, parent, child: k, who: 'p', famXref: f.xref };
             }
         }
     }
@@ -939,19 +1019,12 @@ export async function confirmPair(chatId, link, cand) {
 }
 
 // очистить древо чата (замена при импорте; настройки остаются)
-export async function clearChatTree(chatId, journal) {
-    await journal?.checkpoint?.('import.clear');
-    await journal?.checkpoint?.('import.clear.views');
+export async function clearChatTree(chatId) {
     await clearDatelessViews(chatId);
-    await journal?.checkpoint?.('import.clear.persons');
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
-    await journal?.checkpoint?.('import.clear.families');
     await db.delete(fam).where(eq(fam.chatId, chatId)).run();
-    await journal?.checkpoint?.('import.clear.children');
     await db.delete(chil).where(eq(chil.chatId, chatId)).run();
-    await journal?.checkpoint?.('import.clear.edges');
     await db.delete(edges).where(eq(edges.chatId, chatId)).run();
-    await journal?.checkpoint?.('import.clear.done');
 }
 
 export const isDatelessView = row => row?.pkey?.startsWith('dateless:[') && row.pkey.endsWith(']');
@@ -2007,12 +2080,15 @@ export { focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKey
 // дописывания нет. Для фиктивных дат (yearly) — прежний сдвиг +1 год
 // (ВК-копия: lunarreturns.js, uniqueKeyOf)
 export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
+    return uniqueImportKey(name, birtD, yearly, xref, (n, d) => db.select({ id: indi.id }).from(indi)
+        .where(and(eq(indi.chatId, chatId), eq(indi.name, n), eq(indi.birtD, d))).get());
+}
+
+async function uniqueImportKey(name, birtD, yearly, xref, exists) {
     let attempt = 0;
     const base = name.replace(/ ~\S+$/, '') + ' ~' + gedText(xref);
     while (true) {
-        const same = await db.select({ id: indi.id }).from(indi)
-            .where(and(eq(indi.chatId, chatId), eq(indi.name, name), eq(indi.birtD, birtD))).get();
-        if (!same) return { name, birtD };
+        if (!await exists(name, birtD)) return { name, birtD };
         if (yearly) {
             // фиктивные даты (второй проход): не близнецы — разводим по годам
             const dt = new Date(birtD + "T00:00:00Z");
@@ -2035,7 +2111,17 @@ export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
 export async function importGedcom(chatId, g, journal) {
     await journal?.checkpoint?.('import.prepare.ged');
     g = mskGedcom(g);
-    await clearChatTree(chatId, journal);
+    await clearChatTree(chatId);
+    const batched = Boolean(journal?.pace);
+    const people = [], families = [], children = new Map(), links = [], keys = new Set();
+    const insertPerson = async row => {
+        if (!batched) return db.insert(indi).values(row).run();
+        people.push(row);
+        if (row.birtD != null) keys.add(JSON.stringify([row.name, row.birtD]));
+    };
+    const unique = (name, date, yearly, xref) => batched
+        ? uniqueImportKey(name, date, yearly, xref, (n, d) => keys.has(JSON.stringify([n, d])))
+        : uniqueKeyOf(chatId, name, date, false, yearly, xref);
     const byX = new Map(); // xref файла → xref в базе (совпавшие «Имя Д» — один)
     const datedKeys = new Map();
     const famRefs = new Set(); // xref'ы, упомянутые в семьях (супруги/дети)
@@ -2051,15 +2137,14 @@ export async function importGedcom(chatId, g, journal) {
     await journal?.checkpoint?.(`import.apply.persons total=${g.indis.length}`);
     for (const ind of g.indis) {
         if (!ind.name || !(ind.birt && ind.birt.date)) continue;
-        const approx = !!ind.birt.abt;
-        const u = await uniqueKeyOf(chatId, ind.name, ind.birt.date, approx, false, ind.__xref);
+        const u = await unique(ind.name, ind.birt.date, false, ind.__xref);
         // дубль не сдвигается — abt исходный (дата сохранена, суффикс «~xref»)
         const uabt = ind.birt.abt || 0;
         resolved.set(ind.__xref, u.birtD);
         if (u.name !== ind.name || u.birtD !== ind.birt.date)
             dups.push({ from: ind.name + " " + approxOut(ind.birt.date, ind.birt.abt),
                 to: u.name + " " + approxOut(u.birtD, uabt) });
-        await db.insert(indi).values({
+        await insertPerson({
             chatId, xref: ind.__xref, name: u.name, birtD: u.birtD,
             birtH: ind.birt.h ?? null, birtM: ind.birt.m ?? null,
             srcH: ind.birt.time ? Number(ind.birt.time.slice(0, 2)) : null,
@@ -2073,7 +2158,7 @@ export async function importGedcom(chatId, g, journal) {
             note: ind.note ?? null,
             birtAbt: uabt, // дубль — суффикс «~xref», дата и abt исходные
             deatAbt: (ind.deat && ind.deat.abt) || 0,
-        }).run();
+        });
         byX.set(ind.__xref, ind.__xref);
         datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
@@ -2098,7 +2183,7 @@ export async function importGedcom(chatId, g, journal) {
             // стабильная идентичность round-trip'а
             const base = ind.name.replace(/ ~\S+$/, "");
             const sname = base + " ~" + gedText(ind.__xref);
-            await db.insert(indi).values({
+            await insertPerson({
                 chatId, xref: ind.__xref, name: sname, birtD: null,
                 birtH: null, birtM: null, srcH: null, srcM: null,
                 deatD: ind.deat?.date ?? null, deatH: ind.deat?.h ?? null, deatM: ind.deat?.m ?? null,
@@ -2109,17 +2194,17 @@ export async function importGedcom(chatId, g, journal) {
                 note: ind.note ?? null,
                 birtAbt: 0,
                 deatAbt: (ind.deat && ind.deat.abt) || 0,
-            }).run();
+            });
             byX.set(ind.__xref, ind.__xref);
             persons++;
             continue;
         }
         const { date: full, precision } = estimated;
-        const u = await uniqueKeyOf(chatId, ind.name, full, true, !dateProtectedRefs.has(ind.__xref), ind.__xref);
+        const u = await unique(ind.name, full, !dateProtectedRefs.has(ind.__xref), ind.__xref);
         const uabt = 15 + precision;
         if (u.name !== ind.name || u.birtD !== full)
             dups.push({ from: ind.name, to: u.name + " " + approxOut(u.birtD, uabt) });
-        await db.insert(indi).values({
+        await insertPerson({
             chatId, xref: ind.__xref, name: u.name, birtD: u.birtD,
             birtH: null, birtM: null, srcH: null, srcM: null,
             deatD: ind.deat?.date ?? null, deatH: ind.deat?.h ?? null, deatM: ind.deat?.m ?? null,
@@ -2130,7 +2215,7 @@ export async function importGedcom(chatId, g, journal) {
             note: ind.note ?? null,
             birtAbt: uabt,
             deatAbt: (ind.deat && ind.deat.abt) || 0,
-        }).run();
+        });
         byX.set(ind.__xref, ind.__xref);
         datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
@@ -2142,7 +2227,7 @@ export async function importGedcom(chatId, g, journal) {
     for (const f of g.fams) {
         const h = f.husb && byX.get(f.husb), w = f.wife && byX.get(f.wife);
         const hasMarr = f.marr && f.marr.date;
-        await db.insert(fam).values({
+        const family = {
             chatId, xref: f.__xref, adhoc: false, husb: h ?? null, wife: w ?? null,
             marrD: hasMarr ? f.marr.date : null,
             marrAbt: hasMarr && f.marr.abt || 0,
@@ -2151,14 +2236,19 @@ export async function importGedcom(chatId, g, journal) {
             divD: f.div && f.div.date ? f.div.date : null,
             divAbt: f.div?.date ? f.div.abt ?? 0 : f.div?.yes ? DIV_Y_ABT : 0,
             divPlac: f.div && f.div.plac ? f.div.plac : null,
-        }).run(); // тот же FAM zweimal — не бывает в валидном гедкоме
+        };
+        if (batched) families.push(family);
+        else await db.insert(fam).values(family).run();
         famCount++;
         for (const cx of childrenByFamily.get(f)) {
             const c = byX.get(cx);
             if (!c) continue;
             try {
-                await db.insert(chil).values({ chatId, fam: f.__xref, indi: c, adopted: f.adopted.includes(cx) }).run();
-                childCount++;
+                const row = { chatId, fam: f.__xref, indi: c, adopted: f.adopted.includes(cx) };
+                if (batched) {
+                    const key = JSON.stringify([f.__xref, c]);
+                    if (!children.has(key)) { children.set(key, row); childCount++; }
+                } else { await db.insert(chil).values(row).run(); childCount++; }
             } catch (error) {
                 if (journal && !/UNIQUE constraint failed|SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)/i.test(error?.code + ' ' + error?.message)) {
                     journal.error('import.children.write', error);
@@ -2170,7 +2260,9 @@ export async function importGedcom(chatId, g, journal) {
                 if (!pk || !ck) continue;
                 const edge = JSON.stringify([pk, ck]);
                 if (importedEdges.has(edge)) continue;
-                await db.insert(edges).values({ chatId, parent: pk, child: ck, who: "c", famXref: f.__xref }).run();
+                const row = { chatId, parent: pk, child: ck, who: 'c', famXref: f.__xref };
+                if (batched) links.push(row);
+                else await db.insert(edges).values(row).run();
                 importedEdges.add(edge);
             }
         }
@@ -2184,10 +2276,21 @@ export async function importGedcom(chatId, g, journal) {
         const c = byX.get(ind.__xref);
         if (!c) continue;
         for (const fx of ind.adopFams) {
+            if (batched) {
+                const child = children.get(JSON.stringify([fx, c]));
+                if (child) child.adopted = true;
+                continue;
+            }
             if (!(await getFam(chatId, fx))) continue;
             await db.update(chil).set({ adopted: true })
                 .where(and(eq(chil.chatId, chatId), eq(chil.fam, fx), eq(chil.indi, c))).run();
         }
+    }
+    if (batched) {
+        await writeImportRows(indi, people, journal, 'persons');
+        await writeImportRows(fam, families, journal, 'families');
+        await writeImportRows(chil, [...children.values()], journal, 'children');
+        await writeImportRows(edges, links, journal, 'edges');
     }
     await journal?.checkpoint?.('import.apply.chart');
     return { persons, fams: famCount, links: childCount, errors: [], dups, birthOrderErrors,

@@ -1,4 +1,4 @@
-import { api, InputFile } from 'sdk';
+import { api } from 'sdk';
 
 function errorCode(error) {
     const code = error?.code;
@@ -22,34 +22,40 @@ export function withUpdateLog(kind, handle) {
         if (ctx?.local) return handle(payload, ctx);
         const message = kind === 'callback_query' ? payload.message : payload;
         const chatId = message?.chat?.id;
-        const started = Date.now(), lines = [];
-        let failed = false, report = false, answered = false, skipped = 0, stage = kind;
+        const started = Date.now();
+        let answered = false, stage = kind, dots = 0, firstBatch = true, canPace = true;
         const target = {
             chat_id: chatId,
             ...(message?.is_topic_message && message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
             ...(message?.message_id > 0 ? { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } } : {}),
         };
-        const append = text => {
-            if (lines.length === 48) { lines.splice(1, 1); skipped++; }
-            lines.push(`+${Date.now() - started}ms ${text}`);
-        };
-        append(kind);
         const journal = {
             answered() { answered = true; },
-            report() { report = true; },
             step(name, size) {
                 stage = name;
-                append(name + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''));
+                console.log(`tgcloud ${kind} +${Date.now() - started}ms: ${name}`
+                    + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''));
             },
             error(name, error) {
-                failed = true;
-                append(`ERROR ${name ?? stage}: ${errorCode(error)}`);
+                console.error(`tgcloud ${kind}: ${name ?? stage}: ${errorCode(error)}`);
             },
-            checkpoints() {
+            checkpoints(progressText) {
                 journal.checkpoint = async name => {
                     journal.step(name);
                     try { await api.sendMessage({ ...target, text: `Импорт +${Date.now() - started}мс: ${name}` }); }
                     catch (error) { journal.error('import.checkpoint.delivery', error); }
+                };
+                journal.pace = async () => {
+                    if (firstBatch) { firstBatch = false; return; }
+                    if (!canPace) return;
+                    dots = dots % 3 + 1;
+                    try {
+                        await api.editMessageText({ chat_id: chatId, message_id: message.message_id,
+                            text: progressText + '\n' + '.'.repeat(dots), reply_markup: { inline_keyboard: [] } });
+                    } catch (error) {
+                        canPace = false;
+                        journal.error('import.pace.delivery', error);
+                    }
                 };
             },
         };
@@ -57,21 +63,12 @@ export function withUpdateLog(kind, handle) {
             return await handle(payload, ctx, journal);
         } catch (error) {
             journal.error(null, error);
-            console.error('tgcloud handler:', stage, errorCode(error));
             await journal.checkpoint?.(`ERROR ${stage}: ${errorCode(error)}`);
             if (kind === 'callback_query' && !answered) {
                 try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: 'Не удалось выполнить действие.' }); }
                 catch { /* The button may already have been answered. */ }
             }
             throw error;
-        } finally {
-            if ((failed || report) && Number.isSafeInteger(chatId) && chatId !== 0) {
-                const text = `${new Date(started).toISOString()}\n${skipped ? `Skipped steps: ${skipped}\n` : ''}${lines.join('\n')}\n`;
-                try {
-                    const document = new InputFile(new TextEncoder().encode(text), 'log.txt', { type: 'text/plain' });
-                    await api.sendDocument({ ...target, document });
-                } catch (error) { console.error('tgcloud log delivery:', errorCode(error)); }
-            }
         }
     };
 }

@@ -101,7 +101,7 @@ const select = fields => ({
 });
 
 let patchDb;
-function applyInsert(t, rec) {
+function applyInsert(t, rec, persist = true) {
     const list = rows(t);
     const conflict = rec.__conflict;
     if (conflict) {
@@ -117,14 +117,14 @@ function applyInsert(t, rec) {
                 return [key, row.value];
             });
             Object.assign(found, Object.fromEntries(updates));
-            save();
+            if (persist) save();
             return { ...found };
         }
     }
     if (rec.__ignore) {
         const props = Array.isArray(rec.__ignoreTarget) ? rec.__ignoreTarget.map(x => x.__prop) : [rec.__ignoreTarget.__prop];
         const found = list.find(r => props.every(p => r[p] === rec[p]));
-        if (found) { save(); return null; }
+        if (found) return null;
     }
     const maxId = list.reduce((m, r) => Math.max(m, r.id || 0), 0);
     const row = { ...rec };
@@ -133,24 +133,28 @@ function applyInsert(t, rec) {
     delete row.__ignoreTarget;
     row.id = maxId + 1;
     list.push(row);
-    save();
+    if (persist) save();
     return { ...row };
 }
 
 const insert = t => ({
     values(v) {
-        const rec = { ...v };
+        const recs = (Array.isArray(v) ? v : [v]).map(row => ({ ...row }));
         const wrap = (row, fields) => {
             // .returning().run() — как в реальном sdk: промис с методом run()
-            const p = Promise.resolve(row ? [project(row, fields)] : []);
+            const p = Promise.resolve(row.map(r => project(r, fields)));
             p.run = () => p;
             return p;
         };
         return {
-            onConflictDoUpdate({ target, set }) { rec.__conflict = { target, set }; return this; },
-            onConflictDoNothing({ target }) { rec.__ignore = true; rec.__ignoreTarget = target; return this; },
-            returning(fields) { return wrap(applyInsert(t, rec), fields); },
-            async run() { return { rowsAffected: applyInsert(t, rec) ? 1 : 0 }; },
+            onConflictDoUpdate({ target, set }) { for (const rec of recs) rec.__conflict = { target, set }; return this; },
+            onConflictDoNothing({ target }) { for (const rec of recs) { rec.__ignore = true; rec.__ignoreTarget = target; } return this; },
+            returning(fields) { return wrap(recs.map(rec => applyInsert(t, rec)).filter(Boolean), fields); },
+            async run() {
+                const rowsAffected = recs.map(rec => applyInsert(t, rec, false)).filter(Boolean).length;
+                if (rowsAffected) save();
+                return { rowsAffected };
+            },
         };
     },
 });
