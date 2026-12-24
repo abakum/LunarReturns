@@ -1606,7 +1606,10 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
             errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
             return;
         }
-        if (isCurrent()) await measure('publish', editHold, result => result === 1 || result === true, { format });
+        if (isCurrent()) {
+            const result = await measure('publish', editHold, result => result === 1 || result === true, { format });
+            if (offload && (result === 1 || result === true)) offload.control.published = [...atts];
+        }
     };
     const run = async () => {
         const started = timing && performance.now();

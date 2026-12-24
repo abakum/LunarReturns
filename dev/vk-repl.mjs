@@ -69,6 +69,7 @@ const trace = entry => {
 };
 let rejectedConfirmation = false;
 let backupRetried = false;
+let backupCancelQueued = false;
 let lastDna;
 let cursor = 1, pollReply, bot, botClosed, closing = false;
 const updates = [], awaiting = new Map(), posted = new Set();
@@ -120,6 +121,22 @@ const srv = http.createServer((req, res) => {
             const bytes = Buffer.concat(chunks);
             body = bytes.toString('utf8');
             trace({ method: 'upload', body, base64: bytes.toString('base64') });
+            if (process.env.LR_PARITY_EXPORT_CANCEL && body.includes('.zip"')) {
+                const panel = msgs.findLast(msg => !msg.deleted && msg.fromBot && msg.text.includes('⏳')
+                    && JSON.parse(msg.kb ?? '{}').buttons?.flat().some(button => button.action.label === '❌'));
+                const cancel = JSON.parse(panel.kb).buttons.flat().find(button => button.action.label === '❌');
+                res.on('close', () => { if (!res.writableEnded) trace({ method: 'export_aborted' }); });
+                const pending = enqueue('message_event', { peer_id: panel.peer, conversation_message_id: panel.cmid,
+                    user_id: USER, event_id: 'parity-export-cancel', payload: cancel.action.payload }).catch(fail);
+                posted.add(pending);
+                void pending.finally(() => posted.delete(pending));
+                return;
+            }
+            if (process.env.LR_PARITY_EXPORT_REJECT && body.includes('.zip"')) {
+                trace({ method: 'export_rejected' });
+                res.writeHead(403);
+                return res.end('injected export rejection');
+            }
             if (process.env.LR_BACKUP_FAIL && body.includes('-old.ged"'))
                 return json({ error: 'injected backup upload failure' });
             if (process.env.LR_CSV_FAIL && body.includes('.ged.csv"'))
@@ -189,6 +206,13 @@ const srv = http.createServer((req, res) => {
                     if (p.keyboard !== undefined) m.kb = p.keyboard;
                     if (p.attachment !== undefined) m.attachment = p.attachment;
                     showBot(m, true);
+                    if (process.env.LR_PARITY_BACKUP_CANCEL && backupRetried && !backupCancelQueued
+                        && /^🧬 Резерв прежнего дерева ⏳\.+$/.test(p.message)) {
+                        const cancel = JSON.parse(m.kb).buttons.flat().find(button => button.action.label === '❌');
+                        backupCancelQueued = true;
+                        if (cancel) void enqueue('message_event', { peer_id: m.peer, conversation_message_id: m.cmid,
+                            user_id: USER, event_id: 'parity-backup-cancel', payload: cancel.action.payload }).catch(fail);
+                    }
                     return json({ response: 1 });
                 }
                 if (p.keyboard !== undefined) m.kb = p.keyboard;
@@ -534,6 +558,8 @@ async function exec(line) {
         const replyMsg = { from_id: msg.fromBot ? -99 : USER, text: msg.text,
             peer_id: msg.peer, conversation_message_id: msg.cmid, keyboard: msg.kb,
             ...(msg.attachment ? { attachments: [{ type: 'doc', doc: {} }] } : {}) };
+        if (msg.attachment && process.env.LR_PARITY_QUOTE === 'other-chat') replyMsg.peer_id += 1;
+        if (msg.attachment && process.env.LR_PARITY_QUOTE === 'other-bot') replyMsg.from_id = -98;
         await handleMessageText(m[2], replyMsg);
         return;
     }

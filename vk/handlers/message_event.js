@@ -128,6 +128,14 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         const job = cancelDnaExport(peerId, o.conversation_message_id);
         await answerEvent(o.event_id || o.id, o.user_id, peerId, job ? 'Отменяю' : 'Закрываю');
         await job?.progressTail;
+        if (job?.published?.length) {
+            try {
+                await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: o.conversation_message_id,
+                    message: 'Выгрузка отменена.', attachment: job.published.join(','),
+                    keyboard: JSON.stringify({ inline: true, buttons: [] }) });
+            } catch (err) { console.error('DNA cancel panel:', err.message); }
+            return;
+        }
         const result = await deleteByCmid(peerId, o.conversation_message_id);
         if (result === 'keyboard_removed' || result === 'failed') await messagesSend(peerId, result === 'keyboard_removed'
             ? 'Клавиатура убрана, но сообщение удалить не удалось.' : 'Не удалось удалить сообщение.');

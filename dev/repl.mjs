@@ -85,6 +85,7 @@ function tgRender(text) {
 }
 
 let backupRetried = false;
+let backupCancelQueued = false;
 globalThis.__tgdev = {
     role: ADMIN ? 'administrator' : 'member',
     onApi(method, params) {
@@ -95,6 +96,11 @@ globalThis.__tgdev = {
                 base64: (document ?? media?.media)?.bytes && Buffer.from((document ?? media?.media).bytes).toString('base64') }) + '\n');
         }
         if (method === 'deleteMessage' && process.env.LR_PARITY_DELETE_FAIL) throw new BotApiError('injected delete rejection', 403);
+        if (method === 'editMessageMedia' && process.env.LR_PARITY_EXPORT_REJECT
+            && params.media?.media?.filename?.endsWith('.html')) {
+            if (process.env.LR_DEV_TRACE) fs.appendFileSync(process.env.LR_DEV_TRACE, '{"method":"export_rejected"}\n');
+            throw new BotApiError('injected export rejection', 403);
+        }
         if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_REJECT
             && params.media?.media?.filename?.endsWith('-old.ged')) throw new BotApiError('injected backup rejection', 403);
         if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_RETRY && !backupRetried
@@ -216,8 +222,8 @@ globalThis.__tgdev = {
 const messageHandler = (await import(path.join(ROOT, 'tgcloud/handlers/message.js'))).default;
 const callbackHandler = (await import(path.join(ROOT, 'tgcloud/handlers/callback_query.js'))).default;
 const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPollingHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs, platform: WB ? 'wb' : 'tg',
-    ...(process.env.LR_PARITY_BACKUP_RETRY ? { wait: async () => {} } : {}),
-    async call(method, body) {
+    ...(process.env.LR_PARITY_BACKUP_RETRY && !process.env.LR_PARITY_BACKUP_CANCEL ? { wait: async () => {} } : {}),
+    async call(method, body, signal) {
         let params = body;
         if (body instanceof FormData) {
             params = Object.fromEntries(body);
@@ -229,6 +235,27 @@ const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPoll
             else params.document = doc;
         }
         if (method === 'getFile') return { file_path: params.file_id };
+        if (process.env.LR_PARITY_EXPORT_CANCEL && method === 'editMessageMedia' && params.media?.media?.filename.endsWith('.html')) {
+            const panel = messages.findLast(msg => !msg.deleted && !msg.user && msg.flat.some(btn => btn.label === '❌') && msg.text.includes('⏳')
+                && msg.n !== params.message_id);
+            const cancel = panel.flat.find(btn => btn.label === '❌');
+            const aborted = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            const tap = dispatch({ update_id: ++updSeq, callback_query: { id: 'parity-export-cancel', data: cancel.data,
+                from: { id: 1 }, message: { message_id: panel.n, chat: { id: CHAT, type: CHAT_TYPE } } } });
+            await Promise.all([aborted, tap]);
+            if (process.env.LR_DEV_TRACE) fs.appendFileSync(process.env.LR_DEV_TRACE, '{"method":"export_aborted"}\n');
+            signal.throwIfAborted();
+        }
+        if (process.env.LR_PARITY_BACKUP_CANCEL && backupRetried && !backupCancelQueued && method === 'editMessageText'
+            && /^🧬 Резерв прежнего дерева ⏳\.+$/.test(params.text)) {
+            backupCancelQueued = true;
+            const cancel = params.reply_markup?.inline_keyboard?.flat().find(button => button.text === '❌');
+            if (cancel) queueMicrotask(() => {
+                void dispatch({ update_id: ++updSeq, callback_query: { id: 'parity-backup-cancel', data: cancel.callback_data,
+                    from: { id: 1 }, message: { message_id: params.message_id, chat: { id: CHAT, type: CHAT_TYPE } } } })
+                    .catch(err => console.error('ERROR:', err.message));
+            });
+        }
         return globalThis.__tgdev.onApi(method, params ?? {});
     },
     download: async id => {
@@ -360,6 +387,8 @@ const handle = async raw => {
             ...m.updateMsg,        // chat + автор (бот или пользователь)
             message_id: m.n,
             ...(m.document ? { caption: m.caption, document: { file_name: m.document.filename } } : { text: m.text }),
+            ...(m.document && process.env.LR_PARITY_QUOTE === 'other-chat' ? { chat: { id: CHAT + 1, type: CHAT_TYPE } } : {}),
+            ...(m.document && process.env.LR_PARITY_QUOTE === 'other-bot' ? { from: { id: 998, is_bot: true } } : {}),
             entities: m.entities || [],
             reply_markup: m.markup,
         };
