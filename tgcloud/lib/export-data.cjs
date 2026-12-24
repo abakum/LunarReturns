@@ -1,11 +1,10 @@
 'use strict';
-const reqLib = name => require('./' + name + '.cjs');
-const { famsByGenerations, focusKeys } = reqLib('tree');
-const { gedNoteLines, NOT_FOR_GRAFT } = reqLib('parse');
-const { localRecord, DEAT_Y_ABT, familyEvent } = reqLib('event-time');
-const { flatTreeText, subsetBranch } = reqLib('flat');
-const { checkChartLimit, chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = reqLib('chart');
-const { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } = reqLib('annotations');
+const { famsByGenerations, focusKeys } = require('./tree.cjs');
+const { gedNoteLines, NOT_FOR_GRAFT } = require('./parse.cjs');
+const { localRecord, DEAT_Y_ABT, familyEvent } = require('./event-time.cjs');
+const { flatTreeText, subsetBranch } = require('./flat.cjs');
+const { checkChartLimit, chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = require('./chart.cjs');
+const { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } = require('./annotations.cjs');
 const pkey = r => r.n + ' ' + r.d;
 const ckey = k => k;
 const personFromRow = r => {
@@ -47,7 +46,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
     const pairsOf = () => pairs;
     let privacy;
     const privacyOf = () => publicExport && settings.hide
-        ? privacy ??= reqLib('export-privacy').exportPrivacy(flatRows()) : undefined;
+        ? privacy ??= require('./export-privacy.cjs').exportPrivacy(flatRows()) : undefined;
     function publicHead(head, heroKey, heroXref) {
         const privacy = privacyOf();
         return privacy ? privacy.head(head, heroKey, heroXref) : head;
@@ -243,7 +242,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
         out.push("0 TRLR");
         const ged = out.join("\n");
         const privacy = privacyOf();
-        return privacy ? reqLib('export-privacy').redactGedcom(ged, privacy) : ged;
+        return privacy ? require('./export-privacy.cjs').redactGedcom(ged, privacy) : ged;
     }
 
     function flatRows() {
@@ -433,7 +432,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
     }
 
     function exportChart(keys, head, heroKey, range, fynny, heroXref) {
-        const { epubChart } = reqLib('epub');
+        const { epubChart } = require('./epub.cjs');
         return epubChart(() => prepareChart(
             heroKey && !keys?.xrefs ? focusKeys(pairsOf(), heroKey, range, spousesOf()) : keys,
             publicHead(head, heroKey, heroXref).replace(/^\d\s+/, ''),
@@ -441,8 +440,8 @@ function createExportData({ people, families, children, pairs, settings }, publi
     }
 
     function exportViewer(g, heroKey, heroTargetXref, radius, s, chart, progress, rawHtml = false) {
-        const { viewerEpub, viewerWithChart, epubBase, zipFiles } = reqLib('epub');
-        const { viewerAnnotations } = reqLib('viewer');
+        const { viewerEpub, viewerWithChart, epubBase, zipFiles } = require('./epub.cjs');
+        const { viewerAnnotations } = require('./viewer.cjs');
         const snapshot = flatRows();
         heroTargetXref ??= heroKey && personsOf().find(r => pkey(r) === heroKey)?.xref;
         const heroXref = heroTargetXref && g.split('\n').includes('0 @' + heroTargetXref + '@ INDI') ? heroTargetXref : null;

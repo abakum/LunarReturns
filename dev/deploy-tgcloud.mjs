@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const project = fileURLToPath(new URL('../.tgcloud/build', import.meta.url));
+const cli = fileURLToPath(new URL('../node_modules/@tgcloud/cli/bin/tgcloud.js', import.meta.url));
+const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/templates/schema.js', import.meta.url), 'utf8');
+
+export function checkTarget(token, app) {
+    assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
+        'Set TGCLOUD_TOKEN and matching TGCLOUD_APP_ID for the test app');
+}
+
+export function checkSnapshot(remote, local, count, exact = false) {
+    if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
+    assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
+        'Unresolved or unexpected cloud modules; refusing to deploy');
+    assert.ok(remote.size === local.size || !exact && (remote.size === 0 || remote.size === 1 && remote.has('schema.js')),
+        'Cloud has a different module set; refusing to deploy');
+}
+
+export function checkMigration(output, schema, local = false) {
+    const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
+    if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
+    assert.ok(local, 'Cloud database is not in sync after migration');
+    const tables = new Set([...schema.matchAll(/\btable\('([\w]+)'/g)].map(match => match[1]));
+    const indexes = new Set([...schema.matchAll(/\b(?:uniqueIndex|index)\('([\w]+)'/g)].map(match => match[1]));
+    const lines = output.split('\n');
+    const brief = lines.findIndex(line => /^Schema out of sync .+ \d+ changes?:$/.test(line));
+    const count = Number(lines[brief]?.match(/(\d+) changes?:$/)?.[1]);
+    const rows = lines.slice(brief + 1, brief + 1 + count);
+    const cards = lines.filter(line => line.startsWith('@@ '));
+    assert.ok(count > 0 && cards.length === count && rows.length === count && rows.every((row, i) => {
+        const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index)$/.exec(row);
+        if (!match || cards[i] !== `@@ ${match[1]}: new ${match[2]} @@`) return false;
+        const [table, index] = match[1].split('.');
+        return tables.has(table) && (match[2] === 'table' ? !index : indexes.has(index));
+    }) && !lines.some(line => /^\s*(?:warning:|action:)/i.test(line)), 'Unexpected initial migration changes; refusing to deploy');
+}
+
+export function checkWebhook(output) {
+    const allowed = output.match(/^  allowed updates:\s+(.*)$/m)?.[1].split(', ').sort().join(',');
+    assert.ok(/^  ✓ in sync with your deployed handlers$/m.test(output) && allowed === 'callback_query,message',
+        'Webhook is not in sync with the expected update types');
+}
+
+export function deploy(root = project) {
+    const { TGCLOUD_TOKEN: token, TGCLOUD_APP_ID: app, GITHUB_SHA: sha } = process.env;
+    checkTarget(token, app);
+    const conceal = text => text?.toString().replaceAll(token, '[redacted]').replaceAll(app, '[app]') ?? '';
+    function run(...args) {
+        let stdout;
+        try {
+            stdout = execFileSync(process.execPath, [cli, ...args], { cwd: root, encoding: 'utf8', timeout: 60000,
+                env: { ...process.env, FORCE_COLOR: '0', TGCLOUD_ASSUME_TTY: '0', TGCLOUD_DEBUG: '0' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (err) {
+            console.error(conceal(err.stdout) + conceal(err.stderr));
+            throw new Error(`tgcloud ${args.join(' ')} failed (exit ${err.status ?? 'unknown'})`);
+        }
+        console.log(conceal(stdout).trim());
+        return stdout;
+    }
+    const modules = dir => new Map(readdirSync(dir, { recursive: true, withFileTypes: true })
+        .filter(entry => !entry.isDirectory()).map(entry => {
+            assert.ok(entry.isFile(), 'Unexpected module entry');
+            const file = join(entry.parentPath, entry.name);
+            return [file.slice(dir.length + 1), readFileSync(file, 'utf8')];
+        }));
+    const local = modules(join(root, 'tgcloud'));
+    const state = join(root, '.tgcloud');
+    const fetchSnapshot = exact => {
+        const fetched = run('fetch');
+        const match = fetched.match(/^Snapshot updated .+ (\d+) modules? \(revision (\d+)\)$/m);
+        assert.ok(match && !fetched.includes('the server sent no source for'), 'Could not verify the cloud snapshot and revision');
+        assert.ok(!existsSync(join(state, 'static.json')), 'Unexpected cloud Mini App');
+        if (existsSync(join(state, 'schedules.json')))
+            assert.equal(Object.keys(JSON.parse(readFileSync(join(state, 'schedules.json'), 'utf8'))).length, 0, 'Unexpected cloud schedules');
+        checkSnapshot(modules(join(state, 'remote')), local, Number(match[1]), exact);
+        return match[2];
+    };
+    fetchSnapshot(false);
+    checkMigration(run('migrate', '--local', '--dry-run'), local.get('schema.js'), true);
+    run('push', 'schema');
+    run('migrate', '--safe');
+    checkMigration(run('migrate', '--dry-run'));
+    run('push');
+    const revision = fetchSnapshot(true);
+    checkWebhook(run('webhook'));
+    console.log(`tgcloud deployed: checkout ${sha ?? 'unknown'}, cloud revision ${revision}; schema and webhook in sync`);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) deploy();

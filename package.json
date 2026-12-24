@@ -10,6 +10,8 @@
   },
   "scripts": {
     "build:viewer": "node dev/build-viewer.mjs",
+    "build:tgcloud": "node dev/build-tgcloud.mjs",
+    "test:tgcloud": "node --test dev/tgcloud-check.mjs",
     "test:viewer": "node dev/viewer-check.mjs && node dev/viewer-repl-check.mjs",
     "test:parity": "node --test dev/runtime-check.mjs dev/card-button-check.mjs dev/local-schema-check.mjs dev/local-daily-check.mjs dev/vk-group-approval-check.mjs dev/vk-inbox-check.mjs dev/tg-local-check.mjs dev/wb-check.mjs && node --test --test-concurrency=1 dev/repl-parity-check.mjs dev/command-interface-check.mjs && node dev/sync-check.mjs",
     "start": "node lunarreturns.js",
@@ -21,6 +23,7 @@
   "license": "MIT",
   "devDependencies": {
     "@playwright/test": "1.59.1",
+    "@tgcloud/cli": "0.3.0",
     "esbuild": "0.28.2",
     "fflate": "0.8.3",
     "topola": "3.11.1"
