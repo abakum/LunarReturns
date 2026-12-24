@@ -28,6 +28,7 @@ if (process.argv[2] === '--run-bundle') {
     const fileImport = process.argv[3] === '--files';
     const dateless = process.argv[3] === '--dateless';
     const errors = process.argv[3] === '--errors';
+    const probe = process.argv[3] === '--probe';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -63,7 +64,59 @@ if (process.argv[2] === '--run-bundle') {
             where: () => ({ get: async () => { throw new Error('SQLITE_BUSY: private SQL'); } }),
         } : select().from(table) } : select(...fields);
     }
-    await withBotApi(async (method, params) => {
+    if (probe) {
+        const probeText = `${tree.replaceAll('\n', '\r\n')}\r\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
+        const probeSizes = [];
+        let mode = 'success';
+        const { gedDrops, indi } = await import(new URL('schema.js', bundle));
+        const { eq } = await import('./sdk-mock/db.js');
+        const insert = db.insert.bind(db);
+        db.insert = table => {
+            const query = insert(table);
+            if (table === indi && mode === 'no-apply') return {
+                values: () => ({ run: async () => { throw new Error('SQLITE_FULL'); } }),
+            };
+            if (table === gedDrops) {
+                const values = query.values;
+                query.values = row => {
+                    const size = new TextEncoder().encode(row.content).byteLength;
+                    const statement = values(row);
+                    const run = statement.run;
+                    statement.run = async () => {
+                        if (row.ts < 0) {
+                            assert.equal(row.chatId, chat.id);
+                            assert.ok(probeText.startsWith(row.content) && row.content.endsWith('\r\n'));
+                            probeSizes.push(size);
+                        }
+                        if (size > (mode === 'no-write' ? 0 : 600000)) throw new Error('SQLITE_TOOBIG');
+                        return run();
+                    };
+                    return statement;
+                };
+            }
+            return query;
+        };
+        const doc = { file_id: 'large', file_name: 'probe.ged.txt' };
+        await withBotApi(async (method, params) => {
+            if (method === 'getFileContent') return new TextEncoder().encode(probeText);
+            const log = params.document?.filename === 'log.txt' ? new TextDecoder().decode(params.document.bytes) : undefined;
+            trace.push({ method, text: params.text, filename: params.document?.filename, log });
+            if (mode === 'no-backup' && (params.document?.filename.endsWith('-old.ged') || params.text?.includes('Резерв прежнего древа (текстом)')))
+                throw new BotApiError('Unavailable', 403);
+            return { message_id: trace.length };
+        }, async () => {
+            await command('Прежний 1940-01-01');
+            for (mode of ['no-write', 'no-backup', 'success', 'no-apply']) {
+                if (mode === 'no-apply') await assert.rejects(post({ document: doc }), /SQLITE_FULL/);
+                else await post({ document: doc });
+                assert.equal(await db.select().from(gedDrops).where(eq(gedDrops.chatId, chat.id)).get(), null);
+                const people = await db.select().from(indi).where(eq(indi.chatId, chat.id)).all();
+                const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера'] : mode === 'no-apply' ? [] : ['Прежний'];
+                assert.deepEqual(people.map(row => row.name).sort(), expected);
+                trace.push({ probeSizes: probeSizes.splice(0) });
+            }
+        });
+    } else await withBotApi(async (method, params) => {
         const messageId = params.message_id ?? 101 + trace.length;
         if ((fileImport || errors) && method === 'getFileContent') {
             trace.push({ method, params });
@@ -83,7 +136,7 @@ if (process.argv[2] === '--run-bundle') {
                 is_topic_message: true, message_thread_id: 10 + chatId,
                 document: { ...file, file_name: 'private name.ged', file_size: size } });
             await Promise.all([
-                assert.rejects(incoming(2, documents[0], 1900000), /SQLITE_TOOBIG/),
+                incoming(2, documents[0], 1900000),
                 incoming(3, documents[2], 123),
                 incoming(4, documents[2], 456),
             ]);
@@ -251,6 +304,31 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(params.document.filename === 'log.txt' && params.document.bytes && log.length < 1024);
         }
         assert.doesNotMatch(reports[2].log + reports[3].log, /1900000|pending\.write/);
+    });
+
+    test('built tgcloud probes real line prefixes and imports the accepted prefix after backing up', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-probe-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--probe'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
+        const [failure, backupFailure, success, applyFailure] = trace.filter(row => row.log);
+        const [rejected, , accepted] = trace.filter(row => row.probeSizes).map(row => row.probeSizes);
+        assert.ok(accepted.length >= 2 && accepted[0] > 600000 && accepted.at(-1) <= 600000);
+        assert.ok(rejected.length > accepted.length && rejected.length <= 12);
+        assert.ok(rejected.every((size, i) => !i || size < rejected[i - 1]));
+        assert.match(success.log, new RegExp(`import\\.probe\\.accepted bytes=${accepted.at(-1)}\\b`));
+        assert.match(failure.log, /import\.probe\.no-success/);
+        assert.match(backupFailure.log, /ERROR import\.backup\.upload/);
+        assert.doesNotMatch(backupFailure.log, /import\.partial\.clear/);
+        assert.match(success.log, /import\.partial\.backup[\s\S]+import\.partial\.clear[\s\S]+import\.partial\.apply[\s\S]+import\.partial\.done/);
+        assert.match(applyFailure.log, /import\.partial\.clear[\s\S]+ERROR import\.partial\.apply: SQLITE_FULL/);
+        assert.doesNotMatch(applyFailure.log, /import\.partial\.done/);
+        const report = trace.findIndex(row => row.text?.startsWith('Частичный импорт.'));
+        assert.ok(report > 0 && trace[report - 1].filename?.endsWith('-old.ged'));
+        assert.match(trace[report].text, /персон 3/);
+        assert.doesNotMatch(success.log + failure.log, /Анна|Борис|Вера|Хвост/);
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {

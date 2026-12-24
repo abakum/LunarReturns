@@ -565,8 +565,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             if (id) { await answer('запрос устарел или недоступен'); return; }
             journal?.step('import.pending.read');
             row = await db.select().from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
+            if (row?.ts < 0) { await answer('запрос устарел или недоступен'); return; }
             if (!row || Date.now() - row.ts > GED_TTL) {
-                if (row) await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId)).run();
+                if (row) await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts)).run();
                 await answer("файл не найден — перешлите .ged заново");
                 return;
             }
@@ -575,7 +576,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
             journal?.step('import.pending.delete');
-            await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId)).run();
+            const consumed = await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, row.ts),
+                eq(gedDrops.fileName, row.fileName)).run();
+            if (consumed.rowsAffected !== 1) { await answer('запрос устарел или недоступен'); return; }
         }
         // ответ сразу: callback_query короткоживущий, замена большого древа
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке

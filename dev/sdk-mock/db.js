@@ -150,7 +150,7 @@ const insert = t => ({
             onConflictDoUpdate({ target, set }) { rec.__conflict = { target, set }; return this; },
             onConflictDoNothing({ target }) { rec.__ignore = true; rec.__ignoreTarget = target; return this; },
             returning(fields) { return wrap(applyInsert(t, rec), fields); },
-            async run() { applyInsert(t, rec); return { rowsAffected: 1 }; },
+            async run() { return { rowsAffected: applyInsert(t, rec) ? 1 : 0 }; },
         };
     },
 });

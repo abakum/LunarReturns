@@ -1,7 +1,7 @@
 import { api, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
 import { gedDrops, focusView } from '../schema.js';
-import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
+import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree, trimImport } from '../lib/parse.cjs';
 import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
@@ -13,7 +13,7 @@ import {
     recordOf, recordShownOf, recordByXref, replaceWithGedcom,
     linkPairs, personRows, weddingRows, sendGedcom, sendViewer, sendPdf, focusHead, focusMarkup,
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
-    editTrigger, hasTree, NOT_FOR_GRAFT,
+    editTrigger, hasTree, NOT_FOR_GRAFT, sendTreeBackup, clearChatTree,
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
     flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
@@ -120,6 +120,34 @@ async function downloadDoc(doc, ged, journal) {
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
+async function probePendingWrite(bytes, save, journal) {
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    let size = bytes.byteLength;
+    for (let attempt = 0; attempt < 12; attempt++) {
+        const halfway = Math.floor(size / 2);
+        let boundary = halfway ? bytes.lastIndexOf(10, halfway - 1) : -1;
+        if (boundary < 0) boundary = bytes.indexOf(10);
+        if (boundary < 0 || boundary + 1 >= size) break;
+        size = boundary + 1;
+        const content = decoder.decode(bytes.subarray(0, size));
+        const tree = parseTree(content);
+        if (!tree?.persons.length) break;
+        journal.step('import.probe.write', size);
+        try {
+            if (!await save(content)) {
+                journal.step('import.probe.superseded');
+                return;
+            }
+        } catch (error) {
+            journal.error('import.probe.write', error);
+            continue;
+        }
+        journal.step('import.probe.accepted', size);
+        return { size, tree };
+    }
+    journal.step('import.probe.no-success');
+}
+
 async function promptImport(chatId, vals, text, local, messageId, journal) {
     if (local) {
         const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
@@ -131,13 +159,63 @@ async function promptImport(chatId, vals, text, local, messageId, journal) {
         return;
     }
     journal?.step('import.pending.read');
-    const old = await db.select({ chatId: gedDrops.chatId }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
-    journal?.step('import.pending.write');
-    if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
-    else await db.insert(gedDrops).values({ chatId, ...vals }).run();
+    const old = await db.select({ ts: gedDrops.ts }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
+    const bytes = journal && new TextEncoder().encode(vals.content);
+    journal?.step('import.pending.write', bytes?.byteLength);
+    try {
+        if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
+        else await db.insert(gedDrops).values({ chatId, ...vals }).run();
+    } catch (error) {
+        journal?.error('import.pending.write', error);
+        if (bytes && Number.isSafeInteger(messageId) && messageId > 0 && /\.ged\.txt$/i.test(vals.fileName)) {
+            const id = messageId.toString(16).padStart(24, '0');
+            // Reserve a private diagnostic row without exposing it to old import buttons.
+            const { fileName, ts, fromId } = vals;
+            const pendingName = `${id}:${fileName}`;
+            const pendingMatch = [eq(gedDrops.chatId, chatId), eq(gedDrops.ts, -ts), eq(gedDrops.fileName, pendingName)];
+            const partial = await probePendingWrite(bytes, async content => {
+                const pending = { fromId, fileName: pendingName, ts: -ts, content };
+                const result = old
+                    ? await db.update(gedDrops).set(pending).where(eq(gedDrops.chatId, chatId), eq(gedDrops.ts, old.ts)).run()
+                    : await db.insert(gedDrops).values({ chatId, ...pending }).onConflictDoNothing({ target: gedDrops.chatId }).run();
+                return result.rowsAffected === 1;
+            }, journal);
+            if (partial) {
+                const { tree, size } = partial;
+                journal.step('import.partial.consume');
+                const consumed = await db.delete(gedDrops).where(...pendingMatch).run();
+                if (consumed.rowsAffected !== 1) {
+                    journal.step('import.probe.superseded');
+                    await api.sendMessage({ chat_id: chatId, text: 'Запрос на частичный импорт уже заменён. Древо не изменено.' });
+                    return false;
+                }
+                journal.step('import.partial.progress');
+                await api.sendMessage({ chat_id: chatId,
+                    text: `⚠️ ${fileName}: импортирую только начало росписи (${size} из ${bytes.byteLength} байт). Сначала сохраню резерв прежнего древа.`,
+                    reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
+                const measure = (stage, run) => { journal.step('import.partial.' + stage); return run(); };
+                const backup = await measure('backup', () => sendTreeBackup(chatId, false, measure, undefined, journal));
+                if (backup !== true) {
+                    await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить резерв. Прежнее древо не изменено.' });
+                    return false;
+                }
+                if ((await measure('settings', () => getSettings(chatId))).trim) trimImport(tree);
+                await measure('clear', () => clearChatTree(chatId));
+                const report = await measure('apply', () => applyTree(chatId, tree));
+                await measure('report', () => sendLong(chatId, 'Частичный импорт.\n' + treeReport(report), undefined, undefined, 0, false, journal));
+                journal.step('import.partial.done');
+                return true;
+            }
+        }
+        await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить заявку на импорт. Древо не изменено.' });
+        return false;
+    }
     journal?.step('import.confirmation');
     await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb() });
+    return true;
 }
+
+const flatPersonCount = tree => new Set(tree.persons.map(p => p.rec.n + '|' + (p.rec.d ?? ''))).size;
 
 async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
     const name = doc.file_name || "gedcom.ged";
@@ -159,9 +237,9 @@ async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
     }
     const s = gedStats(g);
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
+    const offered = await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
         + ", детей " + s.links + ". Заменить события чата древом?", local, messageId, journal);
-    if (!local) console.log("ged drop:", name, "chat", chatId);
+    if (!local && offered) console.log("ged drop:", name, "chat", chatId);
 }
 
 // дроп .txt-документа с родословной росписью -+= (см. txtDrop ниже в коде)
@@ -212,11 +290,10 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         return;
     }
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + new Set(tree.persons
-            .map(p => p.rec.n + "|" + (p.rec.d ?? ""))).size
+    const offered = await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + flatPersonCount(tree)
             + ", семей " + tree.weddings.length + ", детей " + tree.children.length
             + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId, journal);
-    if (!local) console.log("txt drop:", name, "chat", chatId);
+    if (!local && offered) console.log("txt drop:", name, "chat", chatId);
 }
 
 // фокус-сообщение: «/» ответом на триггер, радиус 1 сразу; ключ персоны —
