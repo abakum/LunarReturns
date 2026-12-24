@@ -64,7 +64,7 @@ function approxOut(d, abt) {
 
 // Mark converted full dates so copying a displayed event preserves its key.
 function eventDate(d, abt = 0) {
-    if (abt === DEAT_Y_ABT) return 'смерть без даты';
+    if (abt === DEAT_Y_ABT) return '/';
     const shown = newStyleDate(d), text = approxOut(shown, abt);
     return shown !== d && abt % 3 === 0 ? text.replace(/-/g, "_") : text;
 }

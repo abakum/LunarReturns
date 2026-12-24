@@ -6,10 +6,12 @@ import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
+import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 
 const exportPool = createExportPool();
+const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
 
 export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool }) {
@@ -130,6 +132,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         }
     }
     return function dispatch(update) {
+        const event = pollingEvent(update);
+        if (!router.accepts(event.type)) return;
         const incoming = update.message ?? update.callback_query?.message;
         const thread = incoming?.message_thread_id;
         const cq = update.callback_query;
@@ -339,8 +343,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         }, async () => {
             const timer = cq?.id && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);
             try {
-                if (update.message) return await message(update.message, { update, local: context });
-                return await callback(cq, { update, local: context });
+                return await router.invoke(event, { update, local: context });
             } finally {
                 if (dna) { await dnaProgress?.flush(); exports.delete(panelKey(cq)); stopDna?.(); }
                 if (exportWork) {

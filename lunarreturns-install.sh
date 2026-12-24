@@ -85,6 +85,8 @@ install -d -m 755 /var/lib/lunarreturns/vk/handlers /var/lib/lunarreturns/vk/lib
 install -m 644 "$DIR"/vk/*.js /var/lib/lunarreturns/vk/
 install -m 644 "$DIR"/vk/handlers/*.js /var/lib/lunarreturns/vk/handlers/
 install -m 644 "$DIR"/vk/lib/*.js /var/lib/lunarreturns/vk/lib/
+install -d -m 755 /var/lib/lunarreturns/runtime
+install -m 644 "$DIR"/runtime/*.cjs /var/lib/lunarreturns/runtime/
 # общий канон логики (план .kilo/plans/20261107-shared-modules-plan.md,
 # волна A2 — 20261108): lunarreturns.js требует tgcloud/lib/<мод>.cjs
 # (kinship, astro, religion, text, parse, chart, font-cyr, tree, flat);

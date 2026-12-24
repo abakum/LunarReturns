@@ -5,12 +5,22 @@ const require = createRequire(import.meta.url);
 const { eventToMsk, localEvent, localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, undatedDeathBound } = require('../tgcloud/lib/event-time.cjs');
 const { parseTrigger, parseTreeLine, parseGedcom } = require('../tgcloud/lib/parse.cjs');
 const { flatTreeText } = require('../tgcloud/lib/flat.cjs');
+const { jubileeText, resolveReplyRecord } = require('../tgcloud/lib/text.cjs');
 let checks = 0;
 function check(name, run) {
     run();
     checks++;
     console.log('OK ' + name);
 }
+
+check('jubilee shows a slash for death without a date and still resolves as a reply', () => {
+    const person = { n: 'Имя', d: '1950-01-02', dd: undatedDeathBound('1950-01-02'), dabt: DEAT_Y_ABT };
+    const card = jubileeText(person, '');
+    assert.match(card, /^Имя 1950-01-02 \/(?=\s|$)/);
+    assert.equal(resolveReplyRecord([person], card, true, null, true), person);
+    assert.match(jubileeText({ ...person, dd: '2000-01-02', dabt: 0 }, ''), /^Имя 1950-01-02 2000-01-02\b/);
+    assert.doesNotMatch(jubileeText({ n: person.n, d: person.d }, '').split('\n')[0], /\//);
+});
 
 check('Julian leap day survives timed conversion without a place', () => {
     assert.deepEqual(eventToMsk({ date: '1900-02-29', time: '12:00' }),

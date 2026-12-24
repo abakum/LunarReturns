@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 
 test('installed Telegram handlers persist chat data and cursor in SQLite', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
@@ -14,6 +15,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     await cp(new URL('./poll.mjs', import.meta.url), join(app, 'dev/poll.mjs'));
     await cp(new URL('./polling-handlers.mjs', import.meta.url), join(app, 'dev/polling-handlers.mjs'));
     await cp(new URL('../tgcloud/', import.meta.url), join(app, 'tgcloud'), { recursive: true });
+    await cp(new URL('../runtime/', import.meta.url), join(app, 'runtime'), { recursive: true });
     await cp(new URL('./sdk-mock/', import.meta.url), sdk, { recursive: true });
     await cp(new URL('./tg-sqlite.mjs', import.meta.url), join(sdk, 'db.js'));
     const { poll, loadLocalHandlers } = await import(pathToFileURL(join(app, 'dev/poll.mjs')));
@@ -58,7 +60,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
                 return ok(result);
             }
             replies.push([method, body]);
-            await onReply?.(method, body);
+            await onReply?.(method, body, options.signal);
             return ok({ message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
         };
         t.mock.method(globalThis, 'fetch', mock);
@@ -185,4 +187,17 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         if (method === 'sendMessage' && body.text.startsWith('После')) order.push('same chat');
     } });
     assert.deepEqual(order, ['other chat', 'replacement', 'same chat']);
+
+    await run({ updates: [message(32, 33, 'Анна 1970-01-07')] });
+    const scenario = pollingRuntimeScenario({ chat: 33, otherChat: 22, user: 33, firstId: 33, message,
+        messageId: () => 100 + replies.length,
+        contents: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR',
+        people: () => {
+            const db = new DatabaseSync(file, { readOnly: true });
+            try { return db.prepare('SELECT name FROM indi WHERE chat=33 ORDER BY name').all().map(row => row.name); }
+            finally { db.close(); }
+        },
+    });
+    await run(scenario);
+    await scenario.verify();
 });

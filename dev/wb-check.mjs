@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import test from 'node:test';
+import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runBot } from '../lunarreturns-wb.js';
 
@@ -25,6 +26,7 @@ async function setup(t) {
     await cp(new URL('../lunarreturns-wb.js', import.meta.url), join(app, 'lunarreturns-wb.js'));
     await cp(new URL('./polling-handlers.mjs', import.meta.url), join(app, 'dev/polling-handlers.mjs'));
     await cp(new URL('../tgcloud/', import.meta.url), join(app, 'tgcloud'), { recursive: true });
+    await cp(new URL('../runtime/', import.meta.url), join(app, 'runtime'), { recursive: true });
     await cp(new URL('./sdk-mock/', import.meta.url), join(app, 'node_modules/sdk'), { recursive: true });
     await cp(new URL('./tg-sqlite.mjs', import.meta.url), join(app, 'node_modules/sdk/db.js'));
     const { runBot } = await import(pathToFileURL(join(app, 'lunarreturns-wb.js')));
@@ -404,6 +406,35 @@ test('WB confirms a large GEDCOM replacement, backs up and resumes queued comman
     assert.match(sent.filter(([method, p]) => method === 'editMessageText' && p.message_id === sent[progress][1].message_id).at(-1)[1].text, /4993/);
     assert.ok(sent.some(([method, p]) => method === 'editMessageText' && /^1 Person4993 2000-01-01/.test(p.text)));
     assert.equal((await s.cursor()).offset, 7);
+});
+
+test('WB keeps chat order while accepting urgent backup cancellation from a later poll', { timeout: 15000 }, async t => {
+    const s = await setup(t);
+    let id = 100;
+    const scenario = pollingRuntimeScenario({ chat: 55, otherChat: 66, user: 11, firstId: 2,
+        message(update, chat, text) { const item = message(update, text); item.message.chat.id = chat; return item; },
+        messageId: () => id,
+        contents: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR',
+        people: () => {
+            const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+            try { return db.prepare('SELECT name FROM indi WHERE chat=55 ORDER BY name').all().map(row => row.name); }
+            finally { db.close(); }
+        },
+    });
+    await s.run(async (method, params, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, 'Анна 1970-01-07'), ...scenario.updates]);
+            const batch = await scenario.next(params.offset);
+            if (batch) return ok(batch);
+            stop.abort();
+            return ok([]);
+        }
+        if (method === 'getFile') return ok({ file_path: 'docs/tree.ged' });
+        id++;
+        await scenario.onReply(method, params, signal);
+        return ok({ message_id: id });
+    }, { fileContent: scenario.document });
+    await scenario.verify();
 });
 
 test('WB accepts backup cancellation from the next poll while upload waits', { timeout: 15000 }, async t => {

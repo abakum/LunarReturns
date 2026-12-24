@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createStore, ensureSchema } from '../tgcloud/lib/local-sqlite.cjs';
 import { importStore } from '../tgcloud/lib/local-state.cjs';
-import { pollingInbox, runPollingInbox } from '../tgcloud/lib/local-inbox.cjs';
+import { pollingInbox, runPollingInbox } from '../runtime/polling-inbox.cjs';
 
 test('polling leaves room for urgent updates and does not lose accepted work at capacity', { timeout: 2000 }, async () => {
     const store = createStore(':memory:');

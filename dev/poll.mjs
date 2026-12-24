@@ -8,10 +8,10 @@ import { createPollingGroupApproval } from '../tgcloud/lib/group-approval.cjs';
 import { logPollingCallback } from '../tgcloud/lib/callback-log.cjs';
 import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
 import { reportStartup } from '../tgcloud/lib/event-conflicts.cjs';
-import { pollingInbox, runPollingInbox } from '../tgcloud/lib/local-inbox.cjs';
+import { runLocalPolling } from '../runtime/polling-inbox.cjs';
+import { runRuntime, validateUpdates, startProcess } from '../runtime/local-bot.cjs';
 
 const root = new URL('../', import.meta.url);
-const validOffset = n => Number.isSafeInteger(n) && n >= 0;
 
 export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log = console, loadHandlers, daily = true }) {
     if (!token) throw new Error('Set TG_TOKEN before starting local Telegram');
@@ -50,7 +50,7 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
 
     const stopSignal = signal;
     let handlers;
-    try {
+    async function run() {
         const bot = await call('getMe');
         if (!Number.isSafeInteger(bot?.id) || bot.id <= 0) throw new Error('Invalid Telegram getMe response');
         const webhook = await call('getWebhookInfo');
@@ -73,7 +73,6 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
             },
         });
         let offset = state?.offset ?? 0;
-        const inbox = state && pollingInbox(state.connection);
         const isGroup = chat => Number.isSafeInteger(chat?.id) && chat.id < 0 && ['group', 'supergroup'].includes(chat.type);
         const groupCall = async (method, params) => {
             try { return await call(method, params); }
@@ -106,33 +105,24 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
                     log.warn(`Telegram local: handler failed${code} for update ${update.update_id}; skipping`);
                 }
         }
-        async function read(pollSignal = signal, limit) {
-            const updates = await call('getUpdates', { offset, timeout: 25,
-                ...(limit && { limit }),
-                allowed_updates: state ? ['message', 'callback_query', 'my_chat_member'] : ['message', 'callback_query'] }, pollSignal);
-            if (!Array.isArray(updates) || updates.some(u => !validOffset(u?.update_id) || !validOffset(u.update_id + 1)))
-                throw new Error('Invalid Telegram getUpdates response');
-            return updates;
-        }
-        if (inbox) return await runPollingInbox({ state, inbox, signal, logCancel: query => logPollingCallback(log, 'tg', query),
+        const invalidResponse = 'Invalid Telegram getUpdates response';
+        if (state) return await runLocalPolling({ state, call, timeout: 25, invalidResponse, signal, logCancel: query => logPollingCallback(log, 'tg', query),
             dispatch: dispatchUpdate, startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial }) : null,
-            async receive(pollSignal, limit) {
-                const updates = await read(pollSignal, limit);
-                offset = await state.isolated(() => inbox.receive(updates, offset));
-            },
         });
         while (!signal.aborted) {
-            for (const update of (await read()).sort((a, b) => a.update_id - b.update_id)) {
+            const updates = validateUpdates(await call('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] }), invalidResponse);
+            for (const update of updates.sort((a, b) => a.update_id - b.update_id)) {
                 if (signal.aborted) break;
                 if (update.update_id < offset) continue;
                 await dispatchUpdate(update);
                 offset = update.update_id + 1;
             }
         }
+    }
+    try {
+        return await runRuntime({ run, stop: () => handlers?.state?.close() });
     } catch (err) {
         if (!signal.aborted || err !== signal.reason && err?.name !== 'AbortError') throw err;
-    } finally {
-        handlers?.state?.close();
     }
 }
 
@@ -143,7 +133,7 @@ export async function loadLocalHandlers(botId, database) {
     return { message, callback, state };
 }
 
-async function main() {
+async function main(signal) {
     const system = process.argv.includes('--systemd');
     let token = process.env.TG_TOKEN?.trim();
     if (!system && !token) {
@@ -153,19 +143,16 @@ async function main() {
     if (!token) throw new Error('Set TG_TOKEN before starting local Telegram');
     process.env.TG_TOKEN = token;
     if (!system) cpSync(new URL('sdk-mock', import.meta.url), new URL('node_modules/sdk', root), { recursive: true });
-    const stop = new AbortController();
-    process.once('SIGTERM', () => stop.abort());
-    process.once('SIGINT', () => stop.abort());
-    await poll({ token, signal: stop.signal,
+    await poll({ token, signal,
         loadHandlers: botId => loadLocalHandlers(botId, system ? resolve(existsSync('tg.db') && !existsSync('lunarreturns.db')
             ? 'tg.db' : 'lunarreturns.db') : undefined) });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-    main().catch(err => {
+    void startProcess(main, { onError: err => {
         const token = process.env.TG_TOKEN;
         const message = err.message || 'Local Telegram failed';
         console.error(token ? message.replaceAll(token, '[redacted]') : message);
         process.exitCode = 1;
-    });
+    } });
 }

@@ -7,7 +7,8 @@ const { createPollingGroupApproval } = require('./tgcloud/lib/group-approval.cjs
 const { logPollingCallback } = require('./tgcloud/lib/callback-log.cjs');
 const { startPollingDaily } = require('./tgcloud/lib/local-daily.cjs');
 const { reportStartup } = require('./tgcloud/lib/event-conflicts.cjs');
-const { pollingInbox, runPollingInbox } = require('./tgcloud/lib/local-inbox.cjs');
+const { runLocalPolling } = require('./runtime/polling-inbox.cjs');
+const { runRuntime, startProcess } = require('./runtime/local-bot.cjs');
 
 const pollTimeout = 30;
 const validId = id => Number.isSafeInteger(id) && id !== 0;
@@ -69,7 +70,7 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
     }
 
     let handlers;
-    try {
+    async function run() {
         const bot = await call('getMe', {});
         if (!validId(bot?.id)) throw new Error('WB Chat: invalid getMe result');
         log.log(`WB Chat: getMe ${JSON.stringify({ id: bot.id, username: preview(bot.username),
@@ -106,8 +107,6 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
             }
         };
         const { state } = handlers;
-        const inbox = pollingInbox(state.connection);
-        let offset = state.offset;
         const groupApproval = createPollingGroupApproval({ bot: { id: bot.id, username: preview(bot.username) }, isGroup, call: groupCall,
             ...state, owner: state.ownerId,
             leave: chat_id => groupCall('leaveChat', { chat_id }),
@@ -160,29 +159,23 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
                     log.warn(`WB Chat: handler failed for update ${update_id}${Number.isInteger(err.code) ? ` (${err.code})` : ''}`);
                 }
         }
-        async function receive(pollSignal, limit) {
-            const updates = await call('getUpdates', { allowed_updates: ['message', 'my_chat_member', 'callback_query'], timeout: pollTimeout, offset, limit }, pollSignal);
-            if (!Array.isArray(updates) || updates.some(update => !validOffset(update?.update_id + 1)
-                || !validOffset(update?.update_id))) throw new Error('WB Chat: invalid getUpdates result');
-            offset = await state.isolated(() => inbox.receive(updates, offset));
-        }
-        await runPollingInbox({ state, inbox, receive, signal, logCancel: query => logPollingCallback(log, 'wb', query), dispatch: dispatchUpdate,
+        await runLocalPolling({ state, call, timeout: pollTimeout, invalidResponse: 'WB Chat: invalid getUpdates result',
+            allowedUpdates: ['message', 'my_chat_member', 'callback_query'],
+            signal, logCancel: query => logPollingCallback(log, 'wb', query), dispatch: dispatchUpdate,
             startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial }) : null });
+    }
+    try {
+        await runRuntime({ run, stop: () => handlers?.state.close() });
     } catch (err) {
         if (!signal.aborted) throw err;
-    } finally {
-        handlers?.state.close();
     }
 }
 
 if (require.main === module) {
-    const stop = new AbortController();
-    process.once('SIGINT', () => stop.abort());
-    process.once('SIGTERM', () => stop.abort());
-    runBot({ token: process.env.WBCHAT_BOT_TOKEN, signal: stop.signal }).catch(err => {
+    void startProcess(signal => runBot({ token: process.env.WBCHAT_BOT_TOKEN, signal }), { onError: err => {
         console.error(err.message);
         process.exitCode = 1;
-    });
+    } });
 }
 
 module.exports = { runBot };

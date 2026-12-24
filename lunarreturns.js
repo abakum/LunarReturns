@@ -2161,10 +2161,10 @@ async function longPollInit() {
 // Синхронные участки БД-мутаций не перемежаются await'ами — гонок
 // между чатами нет; узкое место (event loop на sync-SQLite) смягчают
 // транзакция и WAL
-const peerChains = new Map(); // peerId -> промис последней задачи чата
+const dispatchPeer = require('./runtime/dispatcher.cjs').createMemoryQueue();
+const { runRuntime, runReceiver, startProcess } = require('./runtime/local-bot.cjs');
 const byPeer = (peerId, run, trace, urgent = false) => {
-    const tail = peerChains.get(peerId) || Promise.resolve();
-    const next = (urgent ? Promise.resolve() : tail).then(trace ? async () => {
+    return dispatchPeer(peerId, trace ? async () => {
         const { received, ...fields } = trace;
         const started = performance.now();
         vkTiming('handler_start', { ...fields, queue_ms: elapsedMs(received, started) });
@@ -2175,9 +2175,7 @@ const byPeer = (peerId, run, trace, urgent = false) => {
         } finally {
             vkTiming('handler_done', { ...fields, status, ms: elapsedMs(started) });
         }
-    } : run);
-    peerChains.set(peerId, urgent ? Promise.allSettled([tail, next]) : next.catch(() => {}));
-    return next.catch(e => {
+    } : run, urgent).catch(e => {
         if (!isWorkerCancelled(e)) console.error("handle:", e.message, "\n", (e.stack || "").split("\n").slice(1, 4).join("\n"));
     });
 };
@@ -2951,6 +2949,16 @@ async function main() {
         console.error("нет токена: задайте VK_TOKEN (env или .env рядом с lunarreturns.js)");
         process.exit(1);
     }
+    return runRuntime({ start: startVk, run: () => runReceiver(longPollStep, { async onError(e, errors) {
+        console.error("long poll:", e.message);
+        const reinit = errors >= 10;
+        if (reinit) await longPollInit();
+        await sleep(5000);
+        return reinit;
+    } }) });
+}
+
+async function startVk() {
     if (LOG_VK_TIMINGS) watchVkLoop();
     sq(); // открыть/создать базу
     await longPollInit();
@@ -2977,20 +2985,6 @@ async function main() {
         try { await dailyCheck(); } catch (e) { console.error("daily:", e.message); }
     }
     scheduleDaily();
-    let errors = 0;
-    for (;;) {
-        try {
-            await longPollStep();
-            errors = 0;
-        } catch (e) {
-            console.error("long poll:", e.message);
-            if (++errors >= 10) {
-                await longPollInit();
-                errors = 0;
-            }
-            await sleep(5000);
-        }
-    }
 }
 
 const { createUpdateRouter } = reqVk('updates');
@@ -3017,11 +3011,8 @@ const updateRouter = createUpdateRouter({
 }, byPeer);
 
 if (require.main === module) {
-    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => {
-        closeExportPool();
-        process.exit(0);
-    });
-    main().catch(e => { closeExportPool(); console.error("fatal:", e); process.exit(1); });
+    void startProcess(main, { stop: closeExportPool, immediateExit: true,
+        onError: e => { console.error('fatal:', e); process.exit(1); } });
 }
 
 // Offline CLI shares the bot adapters, but must never open a persistent store.

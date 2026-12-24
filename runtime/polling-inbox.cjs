@@ -1,6 +1,8 @@
 'use strict';
 
-const { decodeCard } = require('./card-buttons.cjs');
+const { decodeCard } = require('../tgcloud/lib/card-buttons.cjs');
+const { createDispatcher } = require('./dispatcher.cjs');
+const { runReceiver, validateUpdates } = require('./local-bot.cjs');
 
 function route(update) {
     const cq = update.callback_query;
@@ -70,9 +72,10 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
     concurrency = 4, buffer = 500, reserve = 100 }) {
     const stop = new AbortController();
     const running = AbortSignal.any([signal, stop.signal]);
-    const active = new Map(), timers = new Map(), urgent = new Set();
+    const timers = new Map(), urgent = new Set();
     let changed = Promise.withResolvers(), failure, daily;
     const wake = () => { const previous = changed; changed = Promise.withResolvers(); previous.resolve(); };
+    const executor = createDispatcher({ concurrency, onSettled: wake });
     const fail = err => { if (!running.aborted) { failure = err; stop.abort(); } };
     const complete = id => state.isolated(() => inbox.complete(id));
     running.addEventListener('abort', wake, { once: true });
@@ -97,18 +100,23 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
             for (const row of page) {
                 last = row.update_id;
                 if (running.aborted) return;
-                if (urgent.has(last) || [...active.values()].includes(last)) continue;
+                if (urgent.has(last) || executor.hasUpdate(last)) continue;
                 urgent.add(last);
                 const query = JSON.parse(row.payload).callback_query;
                 try {
-                    if (await state.cancelWork(query, true)) { logCancel(query); await complete(last); }
+                    if (await executor.launch(null, () => state.cancelWork(query, true), { urgent: true })) {
+                        logCancel(query);
+                        await complete(last);
+                    }
                 } finally { urgent.delete(last); }
             }
         }
     }
     function launch(chat, id, action) {
-        active.set(chat, id);
-        Promise.resolve().then(action).catch(fail).finally(() => { active.delete(chat); wake(); });
+        // Report fatal errors before releasing the slot for the next ready task.
+        executor.launch(chat, async () => {
+            try { await action(); } catch (err) { fail(err); }
+        }, { id });
     }
     async function worker() {
         while (!running.aborted) {
@@ -116,14 +124,14 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
             await dispatchUrgent();
             let checkpoint = -1, checkpointChat = 0;
             const waitingChats = new Set();
-            while (!running.aborted && active.size < concurrency) {
+            while (!running.aborted && executor.size < concurrency) {
                 const page = await state.isolated(() => inbox.ready(checkpoint, checkpointChat));
                 if (running.aborted || !page.length) break;
                 for (const row of page) {
                     checkpoint = row.update_id;
                     checkpointChat = row.route;
                     waitingChats.add(row.route);
-                    if (active.has(row.route) || urgent.has(row.update_id)) continue;
+                    if (executor.hasChat(row.route) || urgent.has(row.update_id)) continue;
                     launch(row.route, row.update_id, async () => {
                         if (running.aborted) return;
                         const update = await state.isolated(() => inbox.update(row.update_id));
@@ -131,40 +139,40 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
                         await dispatch(update);
                         if (!running.aborted) await complete(row.update_id);
                     });
-                    if (active.size >= concurrency) break;
+                    if (executor.size >= concurrency) break;
                 }
             }
             for (const [chat, job] of timers) {
-                if (running.aborted || active.size >= concurrency) break;
-                if (active.has(chat) || waitingChats.has(chat)) continue;
+                if (running.aborted || executor.size >= concurrency) break;
+                if (executor.hasChat(chat) || waitingChats.has(chat)) continue;
                 timers.delete(chat);
                 launch(chat, null, async () => {
                     try { job.resolve(await job.action()); }
                     catch (err) { job.reject(err); }
                 });
             }
-            if (startDaily && !daily && !active.size && !running.aborted && !await state.isolated(inbox.count) && !running.aborted)
+            if (startDaily && !daily && !executor.size && !running.aborted && !await state.isolated(inbox.count) && !running.aborted)
                 daily = startDaily?.(serial, running);
             await waiting;
         }
     }
     const dispatcher = worker().catch(fail);
     try {
-        while (!running.aborted) {
+        await runReceiver(async () => {
             const waiting = changed.promise;
             const count = await state.isolated(inbox.count);
             const limit = Math.min(100, buffer + (watched ? reserve : 0) - count);
-            if (limit <= 0) { await waiting; continue; }
+            if (limit <= 0) { await waiting; return; }
             await receive(running, limit);
             wake();
-        }
+        }, { signal: running });
     } catch (err) { fail(err); }
     finally {
         stop.abort();
         await dispatcher;
         for (const job of timers.values()) job.resolve();
         await daily?.();
-        while (active.size) await changed.promise;
+        await executor.drain();
         delete state.watchWork;
         delete state.pollSignal;
         running.removeEventListener('abort', wake);
@@ -172,4 +180,16 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
     if (failure) throw failure;
 }
 
-module.exports = { pollingInbox, runPollingInbox };
+function runLocalPolling({ call, state, timeout, invalidResponse,
+    allowedUpdates = ['message', 'callback_query', 'my_chat_member'], ...options }) {
+    const inbox = pollingInbox(state.connection);
+    let offset = state.offset;
+    return runPollingInbox({ ...options, state, inbox, async receive(signal, limit) {
+        const updates = validateUpdates(await call('getUpdates', {
+            offset, timeout, allowed_updates: allowedUpdates, limit,
+        }, signal), invalidResponse);
+        offset = await state.isolated(() => inbox.receive(updates, offset));
+    } });
+}
+
+module.exports = { pollingInbox, runPollingInbox, runLocalPolling };

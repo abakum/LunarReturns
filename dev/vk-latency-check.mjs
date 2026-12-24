@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../tgcloud/lib/local-sqlite.cjs';
+import { checkRuntimeScenario } from './runtime-scenario.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const A = 2000000001, B = 2000000002;
@@ -276,6 +277,32 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         await rm(tmp, { recursive: true, force: true });
     }
 }
+
+if (!dualOnly && !uploadOnly) await bench('runtime orders the chat but accepts urgent cancellation during backup upload', async s => {
+    await s.push(message(A, 1, 'Анна 1970-01-01'));
+    await s.handler('handler_done', A, 1);
+    await s.push(s.importFile(2, 'tree.ged', '0 HEAD\n0 @I1@ INDI\n1 NAME Import\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR'));
+    const prompt = await s.wait('send', e => e.text.startsWith('🧬 Файл'));
+    const confirmation = prompt.keyboard.buttons.flat().find(b => b.action.label === 'Да');
+    const tap = (panel, button, event_id) => s.push({ type: 'message_event', group_id: 99, object: {
+        peer_id: A, user_id: 123, conversation_message_id: panel.cmid, event_id, payload: button.action.payload,
+    } });
+    s.holdUpload();
+    await tap(prompt, confirmation, 'replace');
+    const backup = await s.wait('send', e => e.text === '🧬 Резерв прежнего дерева ⏳');
+    const upload = await s.wait('upload', e => e.filename.endsWith('-old.ged'));
+    await s.push(message(A, 3, 'После 2000-01-01'), message(B, 1, '/'));
+    const other = await s.wait('send', e => e.peer === B && e.text.startsWith('Отправьте событие'));
+    assert.deepEqual(s.people(A), ['Анна']);
+    await tap(backup, backup.keyboard.buttons[0][0], 'cancel-backup');
+    const stopped = await s.wait('toast', e => e.event_id === 'cancel-backup');
+    await s.wait('upload_aborted', e => e.file === upload.file);
+    s.releaseUpload();
+    const same = await s.wait('send', e => e.peer === A && e.text.startsWith('После'));
+    await s.handler('handler_done', A, 3);
+    const order = [[other, 'other chat'], [stopped, 'cancelled'], [same, 'same chat']].sort(([a], [b]) => a.index - b.index).map(([, label]) => label);
+    checkRuntimeScenario({ toast: stopped.text, order, people: s.people(A) });
+});
 
 if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation and publication', async s => {
     const ged = name => `0 HEAD\n0 @I1@ INDI\n1 NAME ${name}\n1 BIRT\n2 DATE 1 JAN 1950\n0 TRLR`;
