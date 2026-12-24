@@ -57,6 +57,8 @@ function ensureSchema(sdb, platform = 'vk') {
         sdb.exec(`
     CREATE TABLE IF NOT EXISTS lr_import(chat INTEGER PRIMARY KEY, id TEXT NOT NULL, from_id INTEGER NOT NULL,
         name TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL, message_id INTEGER);
+    CREATE TABLE IF NOT EXISTS lr_import_panel(chat INTEGER NOT NULL, panel INTEGER NOT NULL, source INTEGER NOT NULL,
+        from_id INTEGER NOT NULL, file_id TEXT NOT NULL, file_name TEXT NOT NULL, PRIMARY KEY(chat,panel));
     CREATE TABLE IF NOT EXISTS lr_delete(chat INTEGER PRIMARY KEY, id TEXT NOT NULL, from_id INTEGER NOT NULL,
         name TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL, message_id INTEGER);
     CREATE TABLE IF NOT EXISTS ged_drops(chat_id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL,

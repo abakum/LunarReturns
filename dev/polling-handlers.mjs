@@ -14,13 +14,13 @@ const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
 
-export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool }) {
+export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool, log }) {
     const { openState } = await import('sdk/db');
     const state = openState(file, bot.id, loadSnapshot);
-    return { dispatch: createPollingDispatch({ bot, call, download, state, platform, wait, pool }), state };
+    return { dispatch: createPollingDispatch({ bot, call, download, state, platform, wait, pool, log }), state };
 }
 
-export function createPollingDispatch({ bot, call, download, state, platform = 'tg', wait = delay, pool = exportPool }) {
+export function createPollingDispatch({ bot, call, download, state, platform = 'tg', wait = delay, pool = exportPool, log = console }) {
     const backups = new Map();
     const exports = new Map();
     const standalone = new Map();
@@ -61,7 +61,9 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             text: valid ? 'Замена отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
         return true;
     };
-    const local = { ...state, cards, eventConflicts, importTiming: context => createImportTiming({ platform, ...context }),
+    const local = { ...state, platform, cards, eventConflicts,
+        importLog: (stage, fields) => log.log('WB Chat: import ' + JSON.stringify({ stage, ...fields })),
+        importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
     async function openExport(chat, settings, input, signal, onProgress) {
         signal.throwIfAborted();

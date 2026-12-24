@@ -113,8 +113,8 @@ const dropKb = (id) => ({
 // дроп выигрывает); «Да» — ЗАМЕНА древа (сначала прежнее древо файлом
 // <имя>-old.ged перед очисткой)
 
-async function downloadDoc(doc, ged, journal) {
-    journal?.report();
+export async function downloadDoc(doc, ged, journal) {
+    journal?.report?.();
     journal?.step('import.download', doc.file_size);
     const bytes = await api.getFileContent(doc.file_id);
     journal?.step('import.decode', bytes.byteLength);
@@ -144,7 +144,7 @@ async function probePendingWrite(bytes, save, journal) {
             continue;
         }
         journal.step('import.probe.accepted', size);
-        return { size, tree };
+        return tree;
     }
     journal.step('import.probe.no-success');
 }
@@ -219,7 +219,7 @@ async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
     }
     const s = gedStats(g);
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    const offered = await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
+    const offered = await promptImport(chatId, vals, () => "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
         + ", детей " + s.links + ". Заменить события чата древом?", local, messageId, journal);
     if (!local && offered) console.log("ged drop:", name, "chat", chatId);
 }
@@ -368,6 +368,42 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     }
     const replyTo = local && message.message_id;
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+
+    const name = message.document?.file_name ?? '';
+    if (local?.platform === 'wb' && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
+        if (!Number.isSafeInteger(message.message_id) || message.message_id <= 0 || !message.document.file_id) return;
+        const flat = /\.ged\.txt$/i.test(name);
+        const source = message.message_id;
+        local.importLog('panel', { source });
+        let panel, replaced;
+        try {
+            const sent = await api.sendMessage({ chat_id: chatId, reply_parameters: { message_id: source, allow_sending_without_reply: false },
+                ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
+                text: flat ? `📄 Файл ${name}. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.`
+                    : `🧬 Файл ${name}. Заменить события чата древом?`,
+                reply_markup: { inline_keyboard: [[{ text: 'Нет', callback_data: `doc:no:${source}` },
+                    { text: 'Да', callback_data: `doc:yes:${source}` }]] } });
+            panel = sent?.message_id;
+            if (!Number.isSafeInteger(panel) || panel <= 0) throw new Error('Import panel not confirmed');
+            replaced = await local.importPanels.save(chatId, panel, source, message.from?.id ?? 0, message.document.file_id, name);
+        } catch (error) {
+            local.importLog('panel.error', { source, code: Number.isInteger(error?.code) ? error.code : undefined });
+            if (Number.isSafeInteger(panel) && panel > 0) {
+                try { await api.deleteMessage({ chat_id: chatId, message_id: panel }); }
+                catch { local.importLog('panel.delete.error'); }
+            }
+            throw error;
+        }
+        for (const { panel: old } of replaced) {
+            try {
+                if (await api.deleteMessage({ chat_id: chatId, message_id: old }) !== true)
+                    local.importLog('panel.delete.unconfirmed', { panel: old });
+            } catch (error) {
+                local.importLog('panel.delete.error', { panel: old, code: Number.isInteger(error?.code) ? error.code : undefined });
+            }
+        }
+        return;
+    }
 
     // дроп .ged-документа → вопрос «Нет / Да» (до разбора
     // команд/триггеров; сообщение может быть без текста, caption не разбираем)

@@ -241,21 +241,28 @@ for (const platform of Object.keys(platforms)) {
 
     test(`${platform}: outdated import buttons do not replace the current tree`, async t => {
         const { sent, trace, dbPath } = await run(t, platform,
-            'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n!txt dev/fixtures/Romanov_family.ged.txt\n/4 2\n/4 1\n/6 1\n');
+            'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n!txt dev/fixtures/Romanov_family.ged.txt\n'
+            + (platform === 'wb' ? '/6 1\n!retap\n' : '/4 2\n/4 1\n/6 1\n'));
         const newer = sent('📄 Файл ');
         const toasts = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method))
             .map(({ params }) => params.event_data ? JSON.parse(params.event_data).text : params.text);
-        assert.deepEqual(toasts.map(text => text.toLowerCase()), [
-            'запрос устарел или недоступен', 'запрос устарел или недоступен', 'не добавлено',
-        ]);
-        assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
+        assert.deepEqual(toasts.map(text => text.toLowerCase()), platform === 'wb'
+            ? ['не добавлено', 'запрос устарел или недоступен']
+            : ['запрос устарел или недоступен', 'запрос устарел или недоступен', 'не добавлено']);
+        if (platform !== 'wb') assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
             && Number(row.params.conversation_message_id ?? row.params.message_id) === newer.message_id
             && (row.params.message ?? row.params.text).startsWith('Файл не добавлен:')));
+        if (platform === 'wb') {
+            assert.deepEqual(trace.filter(row => row.method === 'deleteMessage').map(row => row.params.message_id), [sent('🧬 Файл ').message_id, newer.message_id]);
+            assert.ok(!trace.some(row => row.method === 'getFile'));
+        }
         assert.ok(!trace.some(row => row.file || row.method === 'upload'));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try {
-            assert.deepEqual(db.prepare('SELECT name FROM indi').all().map(row => row.name), ['Анна']);
+            const people = db.prepare('SELECT name FROM indi').all().map(row => row.name);
+            assert.deepEqual(people, ['Анна']);
             assert.equal(db.prepare('SELECT count(*) AS n FROM lr_import').get().n, 0);
+            if (platform === 'wb') assert.equal(db.prepare('SELECT count(*) AS n FROM lr_import_panel').get().n, 0);
         } finally { db.close(); }
     });
 

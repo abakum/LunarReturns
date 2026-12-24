@@ -89,7 +89,7 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
                 } catch (err) {
                     if (err.code !== 'ENOENT') throw new Error('WB Chat: cannot read legacy update cursor');
                 }
-            }, call, wait, pool, async download(path) {
+            }, call, wait, pool, log, async download(path) {
             const parts = typeof path === 'string' ? path.split('/') : [];
             if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid WB file path');
             return downloadDocument(`https://chat.wb.ru/v3/api/file/bot${encodedToken}/${parts.map(encodeURIComponent).join('/')}`,

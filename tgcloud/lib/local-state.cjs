@@ -1,6 +1,7 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { inboxTransaction } = require('../../runtime/sqlite-inbox.cjs');
 
 function importStore(db, deletion = false) {
     const table = deletion ? 'lr_delete' : 'lr_import';
@@ -22,6 +23,28 @@ function importStore(db, deletion = false) {
         },
         consume(chat, id) {
             return db.prepare(`DELETE FROM ${table} WHERE chat=? AND id=?`).run(chat, id).changes === 1;
+        },
+    };
+}
+
+function importPanelStore(db) {
+    return {
+        save(chat, panel, source, from, fileId, fileName) {
+            return inboxTransaction(db, () => {
+                const replaced = db.prepare('DELETE FROM lr_import_panel WHERE chat=? RETURNING panel').all(chat);
+                const previous = db.prepare('DELETE FROM lr_import WHERE chat=? RETURNING message_id AS panel').get(chat);
+                if (previous?.panel > 0 && !replaced.some(old => old.panel === previous.panel)) replaced.push(previous);
+                db.prepare('INSERT INTO lr_import_panel (chat,panel,source,from_id,file_id,file_name) VALUES (?,?,?,?,?,?)')
+                    .run(chat, panel, source, from, fileId, fileName);
+                return replaced.filter(old => old.panel !== panel);
+            });
+        },
+        match(chat, panel, source) {
+            return db.prepare(`SELECT from_id AS fromId, file_id AS fileId, file_name AS fileName
+                FROM lr_import_panel WHERE chat=? AND panel=? AND source=?`).get(chat, panel, source);
+        },
+        remove(chat, panel) {
+            return db.prepare('DELETE FROM lr_import_panel WHERE chat=? AND panel=?').run(chat, panel).changes === 1;
         },
     };
 }
@@ -79,4 +102,4 @@ function initState(db, botId) {
     };
 }
 
-module.exports = { groupStore, importStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator };
+module.exports = { groupStore, importStore, importPanelStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator };

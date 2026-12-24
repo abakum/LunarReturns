@@ -117,6 +117,7 @@ globalThis.__tgdev = {
             console.log('    injected backup failure: ' + method);
             throw new Error('injected backup failure');
         }
+        if (method === 'getFile') return { file_path: params.file_id };
         if (method === 'sendMessage') {
             const reply = params.reply_parameters;
             const target = reply && messages.find(x => x.n === reply.message_id);
@@ -125,7 +126,8 @@ globalThis.__tgdev = {
             const { text, entities } = tgRender(params.text);
             const n = ++counter;
             const m = { n, text, entities, markup: params.reply_markup,
-                updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true } } };
+                updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 999, is_bot: true }, date: Math.floor(Date.now() / 1000) },
+                replyId: target?.n };
             m.flat = flatButtons(m.markup);
             messages.push(m);
             if (process.env.LR_DEV_TRACE) fs.appendFileSync(process.env.LR_DEV_TRACE,
@@ -140,6 +142,8 @@ globalThis.__tgdev = {
         } else if (method === 'editMessageReplyMarkup') {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) { console.log(`    editMessageReplyMarkup: нет сообщения ${params.message_id}`); return; }
+            if (WB && m.replyId && JSON.stringify(m.markup) === JSON.stringify(params.reply_markup)
+                && !m.flat.length) throw new BotApiError('message is not modified', 400);
             m.markup = params.reply_markup;
             m.flat = flatButtons(m.markup);
             if (m.flat.length) {
@@ -148,6 +152,7 @@ globalThis.__tgdev = {
             } else {
                 console.log(`[${m.n}] клавиатура убрана`);
             }
+            return { message_id: m.n, reply_markup: m.markup };
         } else if (method === 'editMessageText') {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) throw new BotApiError('message to edit not found', 400);
@@ -234,7 +239,6 @@ const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPoll
             if (params.media) params.media.media = doc;
             else params.document = doc;
         }
-        if (method === 'getFile') return { file_path: params.file_id };
         if (process.env.LR_PARITY_EXPORT_CANCEL && method === 'editMessageMedia' && params.media?.media?.filename.endsWith('.html')) {
             const panel = messages.findLast(msg => !msg.deleted && !msg.user && msg.flat.some(btn => btn.label === '❌') && msg.text.includes('⏳')
                 && msg.n !== params.message_id);
@@ -293,11 +297,14 @@ const press = async (n, m, uid, replay) => {
     const msg = messages.find(x => x.n === n);
     const btn = msg && msg.flat[m - 1];
     if (replay ? !lastTap : !btn) { console.log(`ERROR: нет кнопки [${n}.${m}]`); return; }
+    const source = msg?.replyId && messages.find(x => x.n === msg.replyId);
     const cq = { ...(replay ? lastTap : {
         from: { id: uid || 1, first_name: 'dev' },
         data: btn.data,
-        message: { chat: { id: CHAT, type: CHAT_TYPE }, message_id: n, text: msg.text, entities: msg.entities || [], reply_markup: msg.markup },
+        message: { ...msg.updateMsg, message_id: n, text: msg.text, entities: msg.entities || [], reply_markup: msg.markup,
+            ...(source ? { reply_to_message: { ...source.updateMsg, message_id: source.n } } : {}) },
     }), id: String(++updSeq) };
+    if (WB && cq.data?.startsWith('doc:')) cq.message = { chat: cq.message.chat, message_id: cq.message.message_id };
     lastTap = cq;
     try {
         await dispatch({ update_id: updSeq, callback_query: cq });
@@ -331,10 +338,10 @@ const handle = async raw => {
         const msg = {
             chat: { id: CHAT, type: CHAT_TYPE },
             from: { id: 1, first_name: 'dev' },
-            document: { file_id: fid, file_name: fileName },
+            document: { file_id: fid, file_name: fileName, file_size: content.length },
         };
         const m = { n: ++counter, text: '📎 ' + fileName, entities: [], markup: undefined, flat: [], user: true,
-            updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 1 } } };
+            updateMsg: msg };
         messages.push(m);
         console.log(`[${m.n}] ты:`);
         console.log('    📎 ' + fileName);
@@ -361,11 +368,11 @@ const handle = async raw => {
         const msg = {
             chat: { id: CHAT, type: CHAT_TYPE },
             from: { id: 1, first_name: 'dev' },
-            document: { file_id: fid, file_name: docName },
+            document: { file_id: fid, file_name: docName, file_size: globalThis.__tgdev.files[fid].length },
             ...(src ? { reply_to_message: { ...src.updateMsg, message_id: src.n, text: src.text, entities: src.entities || [], reply_markup: src.markup } } : {}),
         };
         const m = { n: ++counter, text: '📎 ' + docName, entities: [], markup: undefined, flat: [], user: true,
-            updateMsg: { chat: { id: CHAT, type: CHAT_TYPE }, from: { id: 1 } } };
+            updateMsg: msg };
         messages.push(m);
         console.log(`[${m.n}] ты:`);
         console.log('    📎 ' + docName + (src ? ` (ответ на [${src.n}])` : ''));

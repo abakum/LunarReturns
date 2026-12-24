@@ -1,7 +1,7 @@
 // Local implementation of the sdk/db subset used by tgcloud.
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { groupStore, importStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
+import { groupStore, importStore, importPanelStore, initState, groupsSql, legacyGroupsSql, stateSql, legacy, withCreator } from '../../tgcloud/lib/local-state.cjs';
 import { ensureSchema } from '../../tgcloud/lib/local-sqlite.cjs';
 
 const quote = name => `"${name.replaceAll('"', '""')}"`;
@@ -113,6 +113,7 @@ export function openState(file, botId, loadSnapshot) {
         const guard = methods => Object.fromEntries(Object.entries(methods).map(([key, fn]) => [key, (...args) => isolated(() => fn(...args))]));
         return { ...state, ...guard(groupStore(connection)), ownerId: () => isolated(state.ownerId),
             claimOwner: id => isolated(() => state.claimOwner(id)), connection, imports: guard(importStore(connection)), deletions: guard(importStore(connection, true)),
+            importPanels: guard(importPanelStore(connection)),
             isolated,
             quiet,
             async replaceTree(run) {

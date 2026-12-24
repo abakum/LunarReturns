@@ -19,7 +19,7 @@ import {
     applyTree, cutAndGraft, treeReport, chatFlatText, flatRows,
     isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage,
 } from '../lib/bot.js';
-import { sendFocus, sendJubilee } from './message.js';
+import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
@@ -547,13 +547,29 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
     // ged:bak остаётся для уже отправленных подтверждений живого дропа.
     // (в группе — только отправивший файл)
     const importAction = /^ged:(rep|bak|ign)(?::([a-f0-9]{24}))?$/.exec(data);
-    if (importAction) {
+    const deferred = ctx?.local?.platform === 'wb' && /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
+    if (importAction || deferred) {
         journal?.report();
         const emptyMarkup = { inline_keyboard: [] };
-        const [, action, id] = importAction;
+        const [, action, id] = importAction || [null, deferred[1] === 'yes' ? 'rep' : 'ign', deferred[2]];
         const local = ctx?.local;
-        let row, partial = false;
-        if (local) {
+        let row, parsed, partial = false;
+        if (deferred) {
+            const panel = cq.message;
+            const source = Number(id);
+            row = Number.isSafeInteger(source) && await local.importPanels.match(chatId, panel.message_id, source);
+            if (!row) {
+                local.importLog('reference.stale');
+                await answer('запрос устарел или недоступен');
+                return;
+            }
+            if (panel.chat.type !== 'private' && (!row.fromId || row.fromId !== cq.from?.id)) {
+                local.importLog('reference.forbidden');
+                await answer('только отправивший файл');
+                return;
+            }
+            local.importLog('reference.ready', { source });
+        } else if (local) {
             const pending = id && await local.imports.match(chatId, id, cq.message.message_id, cq.from?.id, GED_TTL);
             if (!pending) {
                 console.log('кнопка: запрос устарел или недоступен', JSON.stringify({ action: `ged:${action}`,
@@ -588,23 +604,68 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 journal?.step('import.partial', new TextEncoder().encode(row.content).byteLength);
             }
         }
+        const consumePanel = async () => {
+            try {
+                const result = await api.editMessageReplyMarkup({ chat_id: chatId, message_id: cq.message.message_id, reply_markup: emptyMarkup });
+                if (result === true || result?.message_id === cq.message.message_id && !result.reply_markup?.inline_keyboard?.length) return true;
+                local.importLog('panel.remove.unconfirmed');
+            } catch (error) { local.importLog('panel.remove.error', { code: Number.isInteger(error?.code) ? error.code : undefined }); }
+            return false;
+        };
+        const deletePanel = async messageId => {
+            try {
+                if (await api.deleteMessage({ chat_id: chatId, message_id: messageId }) === true) return;
+                local.importLog('panel.delete.unconfirmed', { panel: messageId });
+            } catch (error) {
+                if (!missingWorkMessage(error)) local.importLog('panel.delete.error', { panel: messageId,
+                    code: Number.isInteger(error?.code) ? error.code : undefined });
+            }
+        };
         // ответ сразу: callback_query короткоживущий, замена большого древа
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке
         if (action === "ign") {
+            if (deferred) {
+                const removed = await local.importPanels.remove(chatId, cq.message.message_id);
+                await answer(removed ? 'не добавлено' : 'запрос устарел или недоступен');
+                if (removed) { await deletePanel(cq.message.message_id); local.importLog('cancelled'); }
+                return;
+            }
             await answer('не добавлено');
             await local?.imports.consume(chatId, id);
             await editText("Файл не добавлен: " + row.fileName, emptyMarkup);
             journal?.step('import.cancelled');
             return;
         }
-        const timing = local?.importTiming?.({ chat: chatId, request: id, file: row.fileName });
+        const timing = local?.importTiming?.({ chat: chatId, request: id, ...(deferred ? {} : { file: row.fileName }) });
         const measure = timing?.measure ?? ((stage, run) => { journal?.step('import.' + stage); return run(); });
+        const flat = /\.ged\.txt$/i.test(row.fileName);
         let status = 'error';
         try {
         await measure('ack', () => answer('идёт замена древа…'));
+        if (deferred) {
+            const notice = text => api.sendMessage({ chat_id: chatId, text,
+                reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: true } });
+            const readLog = { step: (stage, bytes) => local.importLog(stage, { bytes }) };
+            let content;
+            try { content = await measure('download', () => downloadDoc({ file_id: row.fileId }, !flat, readLog)); }
+            catch { await notice('💥 Не удалось скачать файл. Прежнее древо цело.'); return; }
+            try {
+                parsed = await measure('parse', () => flat ? local.parseImport('parse_flat', content, parseTree)
+                    : local.parseImport('parse_gedcom', content, parseGedcom), result => !!result);
+            } catch { await notice('💥 Не удалось разобрать файл. Прежнее древо цело.'); return; }
+            if (!(flat ? parsed?.persons.length : parsed?.indis.length)) {
+                if (parsed !== undefined) await notice('💥 Не удалось разобрать файл. Прежнее древо цело.');
+                return;
+            }
+            if (!await measure('consume_panel', consumePanel, Boolean)
+                || !await local.importPanels.remove(chatId, cq.message.message_id)) {
+                await notice('Запрос устарел или недоступен. Древо не изменено.');
+                return;
+            }
+        }
         await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
         const commit = local && (run => local.replaceTree(async () => {
-            if (!await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
+            if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
         }));
         const replaceLocal = async run => {
@@ -616,7 +677,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }
         };
         // роспись .ged.txt: ЗАМЕНА древа чата (с резервом сначала файлом)
-        if (/\.ged\.txt$/i.test(row.fileName)) {
+        if (flat) {
             const backup = await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup, journal), result => result === true);
             if (backup !== true) {
                 journal?.step('import.backup.incomplete');
@@ -625,7 +686,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
             journal?.step('import.backup.ready');
-            const tree = await measure('parse', () => local?.parseImport
+            const tree = parsed ?? await measure('parse', () => local?.parseImport
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
             if (!tree) {
                 journal?.step('import.parse.invalid');
@@ -652,7 +713,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, chat", chatId);
             return;
         }
-        const g = await measure('parse', () => local?.parseImport
+        const g = parsed ?? await measure('parse', () => local?.parseImport
             ? local.parseImport('parse_gedcom', row.content, parseGedcom) : parseGedcom(row.content), Boolean);
         if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
         const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, true, commit || undefined, measure, local?.publishBackup, journal));

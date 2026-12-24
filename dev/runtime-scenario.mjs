@@ -8,20 +8,20 @@ export function checkRuntimeScenario({ toast, order, people }) {
 }
 
 // The local polling tests have the same Bot API wire format.
-export function pollingRuntimeScenario({ chat, otherChat, user, message, firstId, contents, messageId, people }) {
+export function pollingRuntimeScenario({ chat, otherChat, user, message, firstId, contents, messageId, people, importPanel }) {
     const prompt = Promise.withResolvers(), uploading = Promise.withResolvers(), other = Promise.withResolvers();
     const abortUpload = Promise.withResolvers();
     const order = [];
     let backup, toast;
     const tap = (update_id, panel, id) => ({ update_id, callback_query: {
         id, data: panel.data, from: { id: user, is_bot: false },
-        message: { chat: { id: chat, type: 'private' }, message_id: panel.messageId },
+        message: panel.message ?? { chat: { id: chat, type: 'private' }, message_id: panel.messageId },
     } });
     const updates = [{ update_id: firstId, message: { ...message(firstId, chat, undefined).message,
         document: { file_id: 'file', file_name: 'tree.ged' } } }];
     const onReply = async (method, args, signal) => {
         if (method === 'sendMessage' && args.text.startsWith('🧬 Файл')) prompt.resolve({ messageId: messageId(),
-            data: args.reply_markup.inline_keyboard[0][1].callback_data });
+            message: importPanel?.(messageId(), args, updates[0].message), data: args.reply_markup.inline_keyboard[0][1].callback_data });
         if (method === 'sendMessage' && args.text === '🧬 Резерв прежнего древа ⏳') backup = {
             messageId: messageId(), data: args.reply_markup.inline_keyboard[0][0].callback_data,
         };
