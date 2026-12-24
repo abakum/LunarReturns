@@ -96,7 +96,8 @@ if (process.argv[2] === '--run-bundle') {
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
                     assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
-                    assert.equal(edits, writes.length, 'Each batch after the first waits for a panel edit');
+                    assert.equal(edits, writes.length ? writes.length + 1 : 0,
+                        'The second batch waits for two edits; subsequent batches wait for one');
                     writes.push([table.__name, rows.length]);
                 }
                 return query.values(rows);
@@ -138,6 +139,10 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(reads < 40, `Expected bounded table reads, got ${reads}`);
             assert.ok(writes.length < 400);
             assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt' || row.params.text?.includes('import.clear')));
+            assert.ok(!trace.some(row => /import\.(?:prepare\.|apply\.(?:persons|estimated|families|children|edges|adoptions)\b)/.test(row.params.text ?? '')));
+            assert.ok(trace.some(row => row.params.text?.includes('import.write.persons written=47/5257')));
+            assert.deepEqual(trace.filter(row => row.params.chat_id === 30 && row.method === 'editMessageText'
+                && /\n\.{1,3}$/.test(row.params.text ?? '')).slice(0, 3).map(row => row.params.text.split('\n').at(-1)), ['.', '..', '...']);
         });
     } else if (panels) {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;

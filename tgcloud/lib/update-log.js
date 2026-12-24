@@ -23,7 +23,7 @@ export function withUpdateLog(kind, handle) {
         const message = kind === 'callback_query' ? payload.message : payload;
         const chatId = message?.chat?.id;
         const started = Date.now();
-        let answered = false, stage = kind, dots = 0, firstBatch = true, canPace = true;
+        let answered = false, stage = kind;
         const target = {
             chat_id: chatId,
             ...(message?.is_topic_message && message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
@@ -40,21 +40,24 @@ export function withUpdateLog(kind, handle) {
                 console.error(`tgcloud ${kind}: ${name ?? stage}: ${errorCode(error)}`);
             },
             checkpoints(progressText) {
+                let batch = 0, dots = 0, canPace = true;
                 journal.checkpoint = async name => {
                     journal.step(name);
                     try { await api.sendMessage({ ...target, text: `Импорт +${Date.now() - started}мс: ${name}` }); }
                     catch (error) { journal.error('import.checkpoint.delivery', error); }
                 };
                 journal.pace = async () => {
-                    if (firstBatch) { firstBatch = false; return; }
-                    if (!canPace) return;
-                    dots = dots % 3 + 1;
-                    try {
-                        await api.editMessageText({ chat_id: chatId, message_id: message.message_id,
-                            text: progressText + '\n' + '.'.repeat(dots), reply_markup: { inline_keyboard: [] } });
-                    } catch (error) {
-                        canPace = false;
-                        journal.error('import.pace.delivery', error);
+                    if (++batch === 1) return;
+                    const edits = batch === 2 ? 2 : 1;
+                    for (let i = 0; i < edits && canPace; i++) {
+                        dots = dots % 3 + 1;
+                        try {
+                            await api.editMessageText({ chat_id: chatId, message_id: message.message_id,
+                                text: progressText + '\n' + '.'.repeat(dots), reply_markup: { inline_keyboard: [] } });
+                        } catch (error) {
+                            canPace = false;
+                            journal.error('import.pace.delivery', error);
+                        }
                     }
                 };
             },
