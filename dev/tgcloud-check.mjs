@@ -118,6 +118,8 @@ if (process.argv[2] === '--run-bundle') {
             trace.push({ method, messageId, text: params.text, markup: params.reply_markup, filename: params.document?.filename, log });
             if (mode === 'no-send' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:'))
                 throw new BotApiError('Cannot send panel', 403);
+            if (mode === 'success' && params.text?.endsWith(': import.clear.families'))
+                throw new BotApiError('Checkpoint unavailable', 403);
             if (method === 'deleteMessage') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
@@ -367,6 +369,12 @@ if (process.argv[2] === '--run-bundle') {
                 && row.params.text.startsWith('✅ древо: персон ' + (i ? 3 : 1)));
             assert.match(trace[toast]?.params.text, /идёт замена/);
             assert.ok(toast >= 0 && toast < backup && backup < applied);
+            const checkpoints = trace.slice(toast, applied).filter(row => row.params?.text?.startsWith('Импорт +'));
+            assert.ok(checkpoints.length > 0);
+            assert.equal(checkpoints[0].params.reply_parameters.message_id, trace[applied].params.message_id);
+            assert.match(checkpoints[0].params.text, /import\.backup\.ready$/);
+            assert.ok(trace.indexOf(checkpoints[0]) > backup);
+            assert.match(checkpoints.at(-1).params.text, /import\.report$/);
         }
         const reports = trace.filter(row => row.method === 'editMessageText' && /^Галина |^Анна |^Борис |^Вера /.test(row.params.text));
         assert.equal(reports.length, 4);
@@ -419,11 +427,12 @@ if (process.argv[2] === '--run-bundle') {
         assert.ok(logs.some(log => log.includes('ERROR import.panel.delete: code=403')));
         assert.match(backupFailure, /ERROR import\.backup\.upload/);
         assert.doesNotMatch(backupFailure, /import\.clear/);
-        assert.match(applyFailure, /import\.clear[\s\S]+ERROR import\.apply: SQLITE_FULL/);
+        assert.match(applyFailure, /import\.clear[\s\S]+ERROR import\.apply\.persons total=4: SQLITE_FULL/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0 && trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
-        assert.match(trace[report + 1].log, /import\.backup\.ready[\s\S]+import\.clear[\s\S]+import\.apply\.families[\s\S]+import\.apply\.edges[\s\S]+import\.done persons=4 families=2 children=2/);
+        assert.match(trace[report + 1].text, /: import\.done persons=4 families=2 children=2$/);
+        assert.match(trace[report + 2].log, /import\.backup\.ready[\s\S]+ERROR import\.checkpoint\.delivery: code=403[\s\S]+import\.apply\.families[\s\S]+import\.apply\.edges[\s\S]+import\.done persons=4 families=2 children=2/);
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
         assert.doesNotMatch(logs.join('\n'), /Анна|Борис|Вера|Хвост/);
     });

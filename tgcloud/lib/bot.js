@@ -410,6 +410,8 @@ export async function applyTree(chatId, tree, journal) {
     const xr = []; // индекс persons → xref
     const seen = new Set(); // реально учтённые записи: повторный «Имя Д»
     // (выкладка среди супругов + у родителей) входит в счёт один раз
+    await journal?.checkpoint?.(`import.apply.persons total=${tree.persons.length}`);
+    const personInterval = Math.max(250, Math.ceil(tree.persons.length / 8));
     for (let i = 0; i < tree.persons.length; i++) {
         const p = tree.persons[i], rec = p.rec;
         let x;
@@ -427,10 +429,14 @@ export async function applyTree(chatId, tree, journal) {
         }
         xr.push(x);
         if (x != null && !seen.has(x)) { seen.add(x); rep.persons++; }
-        if (journal && (i + 1) % 250 === 0 && i + 1 < tree.persons.length)
-            journal.step('import.apply.persons.' + (i + 1));
+        if (journal && i + 1 < tree.persons.length && (i === 24 || i === 99 || (i + 1) % personInterval === 0)) {
+            const stage = `import.apply.persons processed=${i + 1}/${tree.persons.length} persons=${rep.persons}`;
+            if (journal.checkpoint) await journal.checkpoint(stage);
+            else journal.step(stage);
+        }
     }
-    if (journal) journal.step(`import.apply.families persons=${rep.persons}`);
+    if (journal?.checkpoint) await journal.checkpoint(`import.apply.families persons=${rep.persons}`);
+    else journal?.step(`import.apply.families persons=${rep.persons}`);
     for (const ch of tree.children) {
         if (ch.w != null || implicitXrefs.has(ch.o)) continue;
         const parent = tree.persons[ch.m ?? ch.f]?.rec, child = tree.persons[ch.c].rec;
@@ -447,7 +453,11 @@ export async function applyTree(chatId, tree, journal) {
             divD: w.rec.dd ?? null, divAbt: w.rec.dabt ?? 0, divPlac: w.rec.plac2 ?? null,
         }).where(and(eq(fam.chatId, chatId), eq(fam.xref, fxx))).run();
     }
-    for (const ch of tree.children) {
+    await journal?.checkpoint?.(`import.apply.children families=${rep.fams}`);
+    const childInterval = Math.max(250, Math.ceil(tree.children.length / 8));
+    for (const [index, ch] of tree.children.entries()) {
+        if (journal?.checkpoint && index > 0 && index % childInterval === 0)
+            await journal.checkpoint(`import.apply.children processed=${index}/${tree.children.length} children=${rep.links}`);
         const cx = xr[ch.c];
         if (!cx) continue;
         const cd = tree.persons[ch.c].rec.d ?? null;
@@ -484,8 +494,10 @@ export async function applyTree(chatId, tree, journal) {
     }
     // роспись без гедкома тоже восстанавливает интерактивные связи (edges) — иначе
     // /gedcom после импорта росписи .txt не видит связей
-    journal?.step('import.apply.edges');
+    if (journal?.checkpoint) await journal.checkpoint(`import.apply.edges children=${rep.links}`);
+    else journal?.step('import.apply.edges');
     await restoreEdges(chatId);
+    await journal?.checkpoint?.('import.apply.chart');
     rep.chartWarnings = await importChartWarnings(chatId);
     return rep;
 }
@@ -927,12 +939,19 @@ export async function confirmPair(chatId, link, cand) {
 }
 
 // очистить древо чата (замена при импорте; настройки остаются)
-export async function clearChatTree(chatId) {
+export async function clearChatTree(chatId, journal) {
+    await journal?.checkpoint?.('import.clear');
+    await journal?.checkpoint?.('import.clear.views');
     await clearDatelessViews(chatId);
+    await journal?.checkpoint?.('import.clear.persons');
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
+    await journal?.checkpoint?.('import.clear.families');
     await db.delete(fam).where(eq(fam.chatId, chatId)).run();
+    await journal?.checkpoint?.('import.clear.children');
     await db.delete(chil).where(eq(chil.chatId, chatId)).run();
+    await journal?.checkpoint?.('import.clear.edges');
     await db.delete(edges).where(eq(edges.chatId, chatId)).run();
+    await journal?.checkpoint?.('import.clear.done');
 }
 
 export const isDatelessView = row => row?.pkey?.startsWith('dateless:[') && row.pkey.endsWith(']');
@@ -2014,8 +2033,9 @@ export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
 // бездатные супруги вне CHIL могут остаться заглушками (birtD null).
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
 export async function importGedcom(chatId, g, journal) {
+    await journal?.checkpoint?.('import.prepare.ged');
     g = mskGedcom(g);
-    await clearChatTree(chatId);
+    await clearChatTree(chatId, journal);
     const byX = new Map(); // xref файла → xref в базе (совпавшие «Имя Д» — один)
     const datedKeys = new Map();
     const famRefs = new Set(); // xref'ы, упомянутые в семьях (супруги/дети)
@@ -2027,6 +2047,8 @@ export async function importGedcom(chatId, g, journal) {
     let persons = 0;
     const dups = []; // разруленные коллизии ключа «Имя Д»
     const resolved = new Map(); // xref → итоговая дата дубля (наследование ДР супругой)
+    const personInterval = Math.max(250, Math.ceil(g.indis.length / 8));
+    await journal?.checkpoint?.(`import.apply.persons total=${g.indis.length}`);
     for (const ind of g.indis) {
         if (!ind.name || !(ind.birt && ind.birt.date)) continue;
         const approx = !!ind.birt.abt;
@@ -2055,13 +2077,18 @@ export async function importGedcom(chatId, g, journal) {
         byX.set(ind.__xref, ind.__xref);
         datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
+        if (journal?.checkpoint && (persons === 25 || persons === 100 || persons % personInterval === 0))
+            await journal.checkpoint(`import.apply.persons persons=${persons}`);
     }
+    await journal?.checkpoint?.(`import.apply.estimated persons=${persons}`);
     const { dateOf, birthOrderErrors, childrenByFamily } = gedFictiveDates(g, famRefs, resolved);
     const dateProtectedRefs = new Set(g.fams.flatMap(f => [...f.chil, ...(f.chil.length ? [f.husb, f.wife] : [])]));
     // Второй проход: бездатным супругам и детям — EST с точностью опоры.
     for (const ind of g.indis) {
         if (!ind.name || (ind.birt && ind.birt.date)) continue;
         if (!famRefs.has(ind.__xref)) continue;
+        if (journal?.checkpoint && persons && persons % personInterval === 0)
+            await journal.checkpoint(`import.apply.estimated persons=${persons}`);
         const estimated = dateOf.get(ind.__xref);
         if (!estimated) {
             // имя заглушки — всегда «Имя ~xref»: уникальный ключ «Имя ~xref»
@@ -2110,6 +2137,8 @@ export async function importGedcom(chatId, g, journal) {
     }
     let famCount = 0, childCount = 0;
     const importedEdges = new Set();
+    const familyInterval = Math.max(250, Math.ceil(g.fams.length / 8));
+    await journal?.checkpoint?.(`import.apply.families persons=${persons} total=${g.fams.length}`);
     for (const f of g.fams) {
         const h = f.husb && byX.get(f.husb), w = f.wife && byX.get(f.wife);
         const hasMarr = f.marr && f.marr.date;
@@ -2145,8 +2174,11 @@ export async function importGedcom(chatId, g, journal) {
                 importedEdges.add(edge);
             }
         }
+        if (journal?.checkpoint && famCount % familyInterval === 0 && famCount < g.fams.length)
+            await journal.checkpoint(`import.apply.families families=${famCount}/${g.fams.length} children=${childCount}`);
     }
     // ADOP + FAMC у персоны: усыновление в указанной семье (PEDI мог не быть)
+    await journal?.checkpoint?.(`import.apply.adoptions families=${famCount} children=${childCount}`);
     for (const ind of g.indis) {
         if (!ind.adopFams || !ind.adopFams.length) continue;
         const c = byX.get(ind.__xref);
@@ -2157,6 +2189,7 @@ export async function importGedcom(chatId, g, journal) {
                 .where(and(eq(chil.chatId, chatId), eq(chil.fam, fx), eq(chil.indi, c))).run();
         }
     }
+    await journal?.checkpoint?.('import.apply.chart');
     return { persons, fams: famCount, links: childCount, errors: [], dups, birthOrderErrors,
         chartWarnings: await importChartWarnings(chatId) };
 }
@@ -2201,6 +2234,7 @@ export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure 
     const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(replaceTree), measure, publish, journal), result => result === true) : true;
     if (saved !== true) return { ok: false, head: saved === 'cancelled' ? 'Замена отменена, прежнее древо цело'
         : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело' };
+    if (backup) await journal?.checkpoint?.('import.backup.ready');
     const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g, journal)) });
     return measure('transaction', () => replaceTree ? replaceTree(apply) : apply());
 }

@@ -44,6 +44,13 @@ const normalImportRelease = new Map([
     ['lib/chunk-K2C35RND.js', '81273b98267aa3482f2da924cebbeed021918f48a09aa46a645dd19b80c3d816'],
 ]);
 const importPanelSchemaHash = '7b1974ba712b142b7b4ecd5a48fbc391d93f738f6b8a863ba4cd5e3462d683a5';
+// Exact build of deployed revision 8 (ee42ba2).
+const importPanelRelease = new Map([
+    ['schema.js', importPanelSchemaHash],
+    ['handlers/callback_query.js', '138eae8353325d4b243813ee1e874a932c9eb6e09257250a777297c727227920'],
+    ['handlers/message.js', '49c7db5c6007c3a9cfb4ed18aa17314c6bfa305ad736d730f1d53ff6346b2046'],
+    ['lib/chunk-NAC6WKWL.js', '06952647c41b3dda5b4b2eb7eaac0bb8a4baab58cae85b1f0a865450205e3bd7'],
+]);
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 
 export function checkTarget(token, app) {
@@ -58,7 +65,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
             (name === 'schema.js' && text === local.get(name)) || normalImportRelease.get(name) === sha256(text)))
         return 'import-panel-upgrade';
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');

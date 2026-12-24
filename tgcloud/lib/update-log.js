@@ -45,12 +45,20 @@ export function withUpdateLog(kind, handle) {
                 failed = true;
                 append(`ERROR ${name ?? stage}: ${errorCode(error)}`);
             },
+            checkpoints() {
+                journal.checkpoint = async name => {
+                    journal.step(name);
+                    try { await api.sendMessage({ ...target, text: `Импорт +${Date.now() - started}мс: ${name}` }); }
+                    catch (error) { journal.error('import.checkpoint.delivery', error); }
+                };
+            },
         };
         try {
             return await handle(payload, ctx, journal);
         } catch (error) {
             journal.error(null, error);
             console.error('tgcloud handler:', stage, errorCode(error));
+            await journal.checkpoint?.(`ERROR ${stage}: ${errorCode(error)}`);
             if (kind === 'callback_query' && !answered) {
                 try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: 'Не удалось выполнить действие.' }); }
                 catch { /* The button may already have been answered. */ }

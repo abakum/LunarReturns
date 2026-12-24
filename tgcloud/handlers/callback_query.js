@@ -677,6 +677,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
         }
+        journal?.checkpoints();
         await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
         const commit = local && (run => local.replaceTree(async () => {
             if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
@@ -699,7 +700,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                     : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', emptyMarkup));
                 return;
             }
-            journal?.step('import.backup.ready');
+            await journal?.checkpoint('import.backup.ready');
             const tree = parsed ?? await measure('parse', () => local?.parseImport
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
             if (!tree) {
@@ -707,23 +708,22 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 await editText('Замена отменена, прежнее древо цело', emptyMarkup);
                 return;
             }
+            await journal?.checkpoint(`import.settings persons=${tree.persons.length} families=${tree.weddings.length} children=${tree.children.length}`);
             if ((await getSettings(chatId)).trim) trimImport(tree);
             const replace = async () => {
-                if (journal) journal.step('import.persons.planned.' + tree.persons.length);
-                journal?.step('import.clear');
-                await clearChatTree(chatId);
-                journal?.step('import.apply');
+                await clearChatTree(chatId, journal);
                 return applyTree(chatId, tree, journal);
             };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
             if (!rep) return;
             const parts = splitText(treeReport(rep));
+            await journal?.checkpoint('import.report');
             await measure('report', async () => {
                 await editText(parts[0], emptyMarkup);
                 for (const part of parts.slice(1)) await api.sendMessage({ chat_id: chatId, text: part });
             });
             status = 'ok';
-            if (journal) journal.step(`import.done persons=${rep.persons} families=${rep.fams} children=${rep.links}`);
+            await journal?.checkpoint(`import.done persons=${rep.persons} families=${rep.fams} children=${rep.links}`);
             console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, chat", chatId);
             return;
         }
@@ -733,12 +733,14 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, true, commit || undefined, measure, local?.publishBackup, journal));
         if (!r) return;
         const parts = splitText(r.head);
+        if (r.ok) await journal?.checkpoint('import.report');
         await measure('report', async () => {
             await editText(parts[0], emptyMarkup);
             for (const part of parts.slice(1)) await api.sendMessage({ chat_id: chatId, text: part });
         });
         status = r.ok ? 'ok' : 'error';
-        journal?.step(r.ok ? 'import.done' : 'import.incomplete');
+        if (r.ok) await journal?.checkpoint('import.done');
+        else journal?.step('import.incomplete');
         console.log("ged replace:", data, "chat", chatId);
         return;
         } finally { timing?.finish(status); }
