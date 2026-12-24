@@ -27,8 +27,9 @@ const documents = [
 if (process.argv[2] === '--run-bundle') {
     const fileImport = process.argv[3] === '--files';
     const dateless = process.argv[3] === '--dateless';
+    const errors = process.argv[3] === '--errors';
     delete process.env.TG_TOKEN;
-    const { withBotApi } = await import('./sdk-mock/index.js');
+    const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
     const { registerHooks } = await import('node:module');
     registerHooks({ resolve(specifier, context, nextResolve) {
@@ -51,19 +52,46 @@ if (process.argv[2] === '--run-bundle') {
     const deliver = (handler, field, payload) => handler(payload, { update: { update_id: ++updateId, [field]: payload } });
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
+    if (errors) {
+        const schema = await import(new URL('schema.js', bundle));
+        const insert = db.insert.bind(db);
+        db.insert = table => table === schema.gedDrops ? {
+            values: () => ({ run: async () => { throw new Error('SQLITE_TOOBIG: private SQL and names'); } }),
+        } : insert(table);
+        const select = db.select.bind(db);
+        db.select = (...fields) => !fields.length ? { from: table => table === schema.gedDrops ? {
+            where: () => ({ get: async () => { throw new Error('SQLITE_BUSY: private SQL'); } }),
+        } : select().from(table) } : select(...fields);
+    }
     await withBotApi(async (method, params) => {
         const messageId = params.message_id ?? 101 + trace.length;
-        if (fileImport && method === 'getFileContent') {
+        if ((fileImport || errors) && method === 'getFileContent') {
             trace.push({ method, params });
-            if (params === 'missing') throw new Error('Unavailable');
+            if (params === 'missing') throw new BotApiError('private file_id or token', 400);
             return new TextEncoder().encode(params === 'ged' ? gedTree : '\uFEFF' + tree);
         }
         assert.ok(['sendMessage', 'editMessageText'].includes(method)
-            || fileImport && ['sendDocument', 'answerCallbackQuery'].includes(method), `Unexpected Bot API call: ${method}`);
-        if (method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
-        trace.push({ method, params, messageId });
+            || (fileImport || errors) && ['sendDocument', 'answerCallbackQuery'].includes(method), `Unexpected Bot API call: ${method}`);
+        if (!errors && method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
+        const log = params.document?.filename === 'log.txt' ? new TextDecoder().decode(params.document.bytes) : undefined;
+        trace.push({ method, params, messageId, log });
+        if (log && params.chat_id === 4) throw new BotApiError('Cannot send documents', 403);
         return { message_id: messageId };
     }, async () => {
+        if (errors) {
+            const incoming = (chatId, file, size) => post({ chat: { id: chatId, type: 'supergroup' },
+                is_topic_message: true, message_thread_id: 10 + chatId,
+                document: { ...file, file_name: 'private name.ged', file_size: size } });
+            await Promise.all([
+                assert.rejects(incoming(2, documents[0], 1900000), /SQLITE_TOOBIG/),
+                incoming(3, documents[2], 123),
+                incoming(4, documents[2], 456),
+            ]);
+            await assert.rejects(deliver(callback, 'callback_query', { id: 'failed-callback', from, data: 'ged:rep',
+                message: { chat, message_id: 25 } }), /SQLITE_BUSY/);
+            await post({ document: { file_id: 'txt', file_name: 'ignored.txt' } });
+            return;
+        }
         if (dateless) {
             await command(gedWithDateless);
             await command('/Бездатный ~I42');
@@ -82,7 +110,8 @@ if (process.argv[2] === '--run-bundle') {
             await command('/bell');
         }
         await post({ document: documents[2] });
-        assert.match(trace.at(-1).params.text, /Не удалось скачать файл Недоступен\.ged\. Повторите отправку/);
+        assert.match(trace.at(-2).params.text, /Не удалось скачать файл Недоступен\.ged\. Повторите отправку/);
+        assert.match(trace.at(-1).log, /ERROR import\.download: code=400/);
         await command('/bell');
     });
     console.log('TRACE ' + JSON.stringify(trace));
@@ -198,6 +227,30 @@ if (process.argv[2] === '--run-bundle') {
         assert.doesNotMatch(reports[2].params.text, /Галина/);
         for (const name of names) assert.ok(reports[2].params.text.includes(name));
         assert.equal(reports[3].params.text, reports[2].params.text);
+        assert.equal(trace.filter(row => row.log).length, 1);
+    });
+
+    test('built tgcloud sends one private-data-free error log to each originating chat and topic', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-errors-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--errors'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
+        const reports = trace.filter(row => row.log).sort((a, b) => a.params.chat_id - b.params.chat_id);
+        assert.deepEqual(reports.map(({ params }) => [params.chat_id, params.message_thread_id]),
+            [[1, undefined], [2, 12], [3, 13], [4, 14]]);
+        assert.match(reports[0].log, /ERROR import\.pending\.read: SQLITE_BUSY/);
+        assert.equal(reports[0].params.reply_parameters.message_id, 25);
+        assert.ok(trace.some(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === 'failed-callback' && row.params.text));
+        assert.match(reports[1].log, /import\.download bytes=1900000[\s\S]+import\.decode[\s\S]+import\.parse\.ged[\s\S]+ERROR import\.pending\.write: SQLITE_TOOBIG/);
+        assert.match(reports[2].log, /import\.download bytes=123[\s\S]+ERROR import\.download: code=400/);
+        assert.match(reports[3].log, /import\.download bytes=456[\s\S]+ERROR import\.download: code=400/);
+        for (const { log, params } of reports) {
+            assert.doesNotMatch(log, /private|Tester|Галина|file_id|token/);
+            assert.ok(params.document.filename === 'log.txt' && params.document.bytes && log.length < 1024);
+        }
+        assert.doesNotMatch(reports[2].log + reports[3].log, /1900000|pending\.write/);
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {

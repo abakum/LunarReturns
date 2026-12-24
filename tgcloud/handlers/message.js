@@ -17,15 +17,16 @@ import {
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
     flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
+import { withUpdateLog } from '../lib/update-log.js';
 
-async function resolveReply(chatId, reply, cards, exact = false, conflicts) {
+async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
         || reply.from.id <= 0 || reply.sender_chat) return null;
     const bot = !!reply.from?.is_bot;
     let context = null;
     if (bot) {
         let me;
-        try { me = await api.getMe({}); } catch { return null; }
+        try { me = await api.getMe({}); } catch (error) { journal?.error('reply.getMe', error); return null; }
         if (reply.from.id !== me.id) return null;
         if (cards) {
             const payloads = (reply.reply_markup?.inline_keyboard ?? []).flat().map(button => button.callback_data)
@@ -73,7 +74,7 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts) {
 // 👀/🌙, 🔔/🧬/-+=/❌; фок-кнопки работают через строку focus_view —
 // вставляем её по message_id отправленного сообщения (радиус 1);
 // replyTo — реплай на запрос поиска (как фокус-панель раньше)
-export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards) => {
+export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, journal) => {
     const key = rec.n + " " + rec.d;
     const depth = Math.max(1, await focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
     // xref персоны, у свадьбы — fx fam-пары (recordByXref резолвит оба);
@@ -86,7 +87,7 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards) =>
         markup = cards.pollingMarkup(markup, card);
         if (!markup.inline_keyboard.length) text = cards.replyHint(card, text);
     }
-    const sent = await sendLong(chatId, text, markup, undefined, replyTo, true);
+    const sent = await sendLong(chatId, text, markup, undefined, replyTo, true, journal);
     if (!cards && sent && sent.message_id) {
         // чистка устаревших строк чата (старше 7 суток) + запись текущей
         const weekAgo = Date.now() - 7 * 24 * 3600000;
@@ -112,12 +113,14 @@ const dropKb = (id) => ({
 // дроп выигрывает); «Да» — ЗАМЕНА древа (сначала прежнее древо файлом
 // <имя>-old.ged перед очисткой)
 
-async function downloadDoc(doc, ged = false) {
+async function downloadDoc(doc, ged, journal) {
+    journal?.step('import.download', doc.file_size);
     const bytes = await api.getFileContent(doc.file_id);
+    journal?.step('import.decode', bytes.byteLength);
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
-async function promptImport(chatId, vals, text, local, messageId) {
+async function promptImport(chatId, vals, text, local, messageId, journal) {
     if (local) {
         const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
         const sent = await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb(id),
@@ -127,22 +130,27 @@ async function promptImport(chatId, vals, text, local, messageId) {
             JSON.stringify({ request: id, file: vals.fileName, prompt_message_id: sent?.message_id ?? null, chat: chatId }));
         return;
     }
-    const old = await db.select().from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
+    journal?.step('import.pending.read');
+    const old = await db.select({ chatId: gedDrops.chatId }).from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
+    journal?.step('import.pending.write');
     if (old) await db.update(gedDrops).set(vals).where(eq(gedDrops.chatId, chatId)).run();
     else await db.insert(gedDrops).values({ chatId, ...vals }).run();
+    journal?.step('import.confirmation');
     await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb() });
 }
 
-async function gedDrop(chatId, doc, fromId, local, messageId) {
+async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
     const name = doc.file_name || "gedcom.ged";
     let content;
     try {
-        content = await downloadDoc(doc, true);
+        content = await downloadDoc(doc, true, journal);
     } catch (e) {
+        journal?.error(null, e);
         console.error("ged download:", e.message);
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат." });
         return;
     }
+    journal?.step('import.parse.ged');
     const g = local?.parseImport ? await local.parseImport('parse_gedcom', content, parseGedcom) : parseGedcom(content);
     if (g === undefined && local?.parseImport) return;
     if (!g) {
@@ -152,13 +160,13 @@ async function gedDrop(chatId, doc, fromId, local, messageId) {
     const s = gedStats(g);
     const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
     await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId);
+        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId, journal);
     if (!local) console.log("ged drop:", name, "chat", chatId);
 }
 
 // дроп .txt-документа с родословной росписью -+= (см. txtDrop ниже в коде)
-async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
-    const resolved = await resolveReply(chatId, replyTo);
+async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) {
+    const resolved = await resolveReply(chatId, replyTo, undefined, false, undefined, journal);
     if (replyTo && !resolved) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
@@ -166,15 +174,17 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
     const name = doc.file_name || "пачка.ged.txt";
     let content;
     try {
-        content = await downloadDoc(doc);
+        content = await downloadDoc(doc, false, journal);
     } catch (e) {
+        journal?.error(null, e);
         console.error("txt download:", e.message);
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат." });
         return;
     }
+    journal?.step('import.parse.flat');
     const tree = local?.parseImport ? await local.parseImport('parse_flat', content, parseTree) : parseTree(content);
     if (!tree) return;
-    if (replyTo && (await resolveReply(chatId, replyTo))?.xref !== resolved?.xref) {
+    if (replyTo && (await resolveReply(chatId, replyTo, undefined, false, undefined, journal))?.xref !== resolved?.xref) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
     }
@@ -195,8 +205,9 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
             console.log("txt drop reply: триггера нет, мимо, чат", chatId);
             return;
         }
+        journal?.step('import.graft');
         const rep = await cutAndGraft(chatId, anchor, tree, (await getSettings(chatId)).trim);
-        await sendLong(chatId, treeReport(rep));
+        await sendLong(chatId, treeReport(rep), undefined, undefined, 0, false, journal);
         console.log("txt tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.links, "детей, чат", chatId);
         return;
     }
@@ -204,7 +215,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
     await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + new Set(tree.persons
             .map(p => p.rec.n + "|" + (p.rec.d ?? ""))).size
             + ", семей " + tree.weddings.length + ", детей " + tree.children.length
-            + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId);
+            + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId, journal);
     if (!local) console.log("txt drop:", name, "chat", chatId);
 }
 
@@ -214,7 +225,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId) {
 // (список 🔔, единственное попадание поиска) — сразу с панелью, не после тапа;
 // ng — вести тело с меткой «не для прививки» (перед головой: реплай на такое
 // сообщение прививкой не идёт); xref — для единых кнопок 👎/👀 (focusMarkup)
-export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null, dabt, cards, rec) {
+export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body = "", ng = false, xref = null, dabt, cards, rec, journal) {
     // тело (список/гедком) — после тапа по кнопке; цифры радиуса — по глубине предков
     const head = focusHead(key, radius, dd, dabt);
     if (cards && rec) {
@@ -253,6 +264,7 @@ export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body
     await api.editMessageText({ chat_id: chatId, message_id: first.message_id,
         text: head + (ng ? "\n" + NOT_FOR_GRAFT : "") + (body ? "\n" + body : ""), reply_markup: markup });
     } catch (e) {
+        journal?.error('focus.panel', e);
         console.error("focus panel:", e);
         await api.editMessageText({ chat_id: chatId, message_id: first.message_id,
             text: head + "\n💥 Не удалось подготовить кнопки: " + e.message });
@@ -264,7 +276,7 @@ export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body
 // прицеп .txt/.ged.txt ответом на сообщение с ⏳ (панель, поиск): документ +
 // правка текста (⏳ снят); провал — правка «…✂️💥 err» (часы сняты)
 // (правило метки NOT_FOR_GRAFT — коммент у константы в lib/bot.js)
-async function holdReply(chatId, first, holdTxt, finalTxt, content, name) {
+async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journal) {
     try {
         await api.sendDocument({
             chat_id: chatId,
@@ -278,15 +290,16 @@ async function holdReply(chatId, first, holdTxt, finalTxt, content, name) {
             await api.editMessageText({ chat_id: chatId,
                 message_id: first.message_id, text: finalTxt });
     } catch (e) {
+        journal?.error('reply.document', e);
         console.error("hold document:", e.message);
         if (first && first.message_id)
             await api.editMessageText({ chat_id: chatId,
                 message_id: first.message_id,
-                text: holdTxt.replace("\n✂️⏳", "\n✂️💥 " + e.message) }).catch(() => {});
+                text: holdTxt.replace("\n✂️⏳", "\n✂️💥 " + e.message) }).catch(error => journal?.error('reply.status', error));
     }
 }
 
-export default async function (message, ctx) {
+export default withUpdateLog('message', async function (message, ctx, journal) {
     const chatId = message.chat.id;
     const text = (message.text || "").trim();
     const local = ctx?.local;
@@ -300,14 +313,14 @@ export default async function (message, ctx) {
     // дроп .ged-документа → вопрос «Нет / Да» (до разбора
     // команд/триггеров; сообщение может быть без текста, caption не разбираем)
     if (message.document && /\.ged$/i.test(message.document.file_name || "")) {
-        await gedDrop(chatId, message.document, message.from?.id, ctx?.local, message.message_id);
+        await gedDrop(chatId, message.document, message.from?.id, local, message.message_id, journal);
         return;
     }
     // .ged.txt-документ (тексты бота) = родословная роспись -+=: в ответе на
     // триггер — сразу применяем (ветвь цитируемого срезана, роспись привита);
     // просто дроп — то же подтверждение замены, что у .ged
     if (message.document && /\.ged\.txt$/i.test(message.document.file_name || "")) {
-        await txtDrop(chatId, message.document, message.from?.id, message.reply_to_message, ctx?.local, message.message_id);
+        await txtDrop(chatId, message.document, message.from?.id, message.reply_to_message, local, message.message_id, journal);
         return;
     }
 
@@ -405,7 +418,7 @@ export default async function (message, ctx) {
         || (text.split(/\r?\n/).length === 1 && parseTrigger(text)));
     let resolved = null;
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
-        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts);
+        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
         if (resolved?.d == null) resolved = null;
         if (!resolved) {
@@ -425,11 +438,11 @@ export default async function (message, ctx) {
             if (rec) {
                 // показанный ключ → хранимый
                 await sendFocus(message.chat, chatId, rec.n + " " + rec.d, 1, rec.dd, message.message_id,
-                    "", false, rec.xref ?? rec.fx ?? null, rec.dabt, local?.cards, rec);
+                    "", false, rec.xref ?? rec.fx ?? null, rec.dabt, local?.cards, rec, journal);
                 return;
             }
         }
-        const admin = await chatAdmin(message.chat, message.from?.id);
+        const admin = await chatAdmin(message.chat, message.from?.id, journal);
         await api.sendMessage({
             chat_id: chatId, text: helpText(await getSettings(chatId), Boolean(local)),
             reply_markup: startMarkup(message.chat, admin, chatId, await getSettings(chatId), Boolean(local)),
@@ -439,7 +452,7 @@ export default async function (message, ctx) {
 
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
     if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text)) {
-        for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true);
+        for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
         return;
     }
 
@@ -481,8 +494,12 @@ export default async function (message, ctx) {
         console.log("bell chat:", (list ? list.split("\n").length : 0) + "->" + shownList.split("\n").length, "строк, chat", chatId);
         return;
         } catch (e) {
+            journal?.error('bell', e);
             console.error("bell text:", e.message);
-            await finish("Не удалось подготовить список. Попробуйте ещё раз.").catch(err => console.error('bell status:', err.message));
+            await finish("Не удалось подготовить список. Попробуйте ещё раз.").catch(err => {
+                journal?.error('bell.status', err);
+                console.error('bell status:', err.message);
+            });
             return;
         }
     }
@@ -504,16 +521,16 @@ export default async function (message, ctx) {
             const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
-                await sendPdf(chatId, head, skey, r, message, hero.xref, local);
+                await sendPdf(chatId, head, skey, r, message, hero.xref, local, journal);
                 return;
             }
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
             const keys = focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
             if (format === 'epub' || format === 'html') {
-                await sendViewer(format, chatId, keys, head, skey, hero.xref, message, local);
+                await sendViewer(format, chatId, keys, head, skey, hero.xref, message, local, journal);
                 return;
             }
-            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local);
+            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal);
             console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
@@ -522,16 +539,17 @@ export default async function (message, ctx) {
             return;
         }
         if (format === 'epub' || format === 'html') {
-            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message, local);
+            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message, local, journal);
             return;
         }
         if (format === 'pdf') {
-            await sendPdf(chatId, 'Древо чата', null, null, message, null, local);
+            await sendPdf(chatId, 'Древо чата', null, null, message, null, local, journal);
             return;
         }
-        await sendGedcom(chatId, undefined, "Древо чата", message, null, null, local);
+        await sendGedcom(chatId, undefined, "Древо чата", message, null, null, local, journal);
         return;
         } catch (e) {
+            journal?.error('export', e);
             console.error('tree export:', e.message);
             await api.sendMessage({ chat_id: chatId, text: 'Не удалось подготовить файл.' });
             return;
@@ -547,7 +565,7 @@ export default async function (message, ctx) {
             const rec = resolved;
             if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
         }
-        await sendFlatPack(chatId, key, head, message, null, local);
+        await sendFlatPack(chatId, key, head, message, null, local, journal);
         console.log("links flat pack:", key || "chat", "chat", chatId);
         return;
     }
@@ -558,8 +576,9 @@ export default async function (message, ctx) {
     if (g) {
         const st = gedStats(g);
         if (st.persons || st.links) {
-            const r = await replaceWithGedcom(chatId, g, true, ctx?.local?.replaceTree);
-            await sendLong(chatId, r.head);
+            const measure = journal && ((stage, run) => { journal.step('import.' + stage); return run(); });
+            const r = await replaceWithGedcom(chatId, g, true, local?.replaceTree, measure, undefined, journal);
+            await sendLong(chatId, r.head, undefined, undefined, 0, false, journal);
             return;
         }
         // гедком без персон с датами — дальше как триггеры
@@ -577,7 +596,7 @@ export default async function (message, ctx) {
         }
         const replySearch = !!message.reply_to_message;
         if (replySearch) {
-            resolved ||= await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts);
+            resolved ||= await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal);
             if (resolved?.conflicts) return listConflicts(resolved.conflicts);
             if (!resolved || !resolved.xref || resolved.n.includes("+")) {
                 await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
@@ -614,12 +633,13 @@ export default async function (message, ctx) {
                     const holdTxt = body + "\n✂️⏳", finalTxt = body + "\n✂️";
                     await api.editMessageText({ chat_id: chatId, message_id: first.message_id, text: holdTxt });
                     await holdReply(chatId, first, holdTxt, finalTxt,
-                        fullHead + '\n' + NOT_FOR_GRAFT + "\n" + (found || 'Ничего не найдено'), fileBaseOf(searchHead(text, hits.length)) + ".txt");
+                         fullHead + '\n' + NOT_FOR_GRAFT + "\n" + (found || 'Ничего не найдено'), fileBaseOf(searchHead(text, hits.length)) + ".txt", journal);
                 } else {
                     await api.editMessageText({ chat_id: chatId, message_id: first.message_id,
                         text: found ? prefix + "\n" + found : head + "\nНичего не найдено" });
                 }
             } catch (e) {
+                journal?.error('search.reply', e);
                 console.error("reply search:", e);
                 await api.editMessageText({ chat_id: chatId, message_id: first.message_id,
                     text: head + "\nНе удалось выполнить поиск" });
@@ -634,7 +654,7 @@ export default async function (message, ctx) {
             const rec = findWeddingSearch(await weddingRows(chatId), wedding);
             if (rec) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
-                    '', false, rec.fx, rec.dabt, local?.cards, rec);
+                    '', false, rec.fx, rec.dabt, local?.cards, rec, journal);
                 return;
             }
         }
@@ -643,7 +663,7 @@ export default async function (message, ctx) {
             const rec = await recordByXref(chatId, exact.key);
             if (rec?.xref === exact.key && rec.d === exact.d && rec.n === exact.name) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
-                    '', false, rec.xref, rec.dabt, local?.cards, rec);
+                    '', false, rec.xref, rec.dabt, local?.cards, rec, journal);
                 return;
             }
         } else if (exact && await sendDatelessView(chatId, exact, snapshot, message.message_id, local?.cards)) return;
@@ -659,7 +679,7 @@ export default async function (message, ctx) {
                 const rec = key ? await recordOf(chatId, key) : null;
                 if (rec && rec.xref) { // резолвится в персону (xref есть)
                     await sendFocus(message.chat, chatId, key, 1, rec.dd, message.message_id,
-                        '', false, rec.xref, rec.dabt, local?.cards, rec);
+                        '', false, rec.xref, rec.dabt, local?.cards, rec, journal);
                     console.log("flat search:", JSON.stringify(text), "-> фокус", key, "чат", chatId);
                     return;
                 }
@@ -681,11 +701,12 @@ export default async function (message, ctx) {
                 const finalTxt = NOT_FOR_GRAFT + (inner ? "\n" + inner : "") + "\n✂️";
                 const first = await api.sendMessage({
                      chat_id: chatId, text: holdTxt, ...reply });
-                holdReply(chatId, first, holdTxt, finalTxt,
-                    NOT_FOR_GRAFT + "\n" + found, fileBaseOf(head) + ".txt");
+                const delivery = holdReply(chatId, first, holdTxt, finalTxt,
+                    NOT_FOR_GRAFT + "\n" + found, fileBaseOf(head) + ".txt", journal);
+                if (journal) await delivery;
             } else {
                 // метка «не для прививки» — на любой ответ поиска
-                 await sendLong(chatId, NOT_FOR_GRAFT + "\n" + found, undefined, head, replyTo);
+                await sendLong(chatId, NOT_FOR_GRAFT + "\n" + found, undefined, head, replyTo, false, journal);
             }
             console.log("flat search:", JSON.stringify(text), "->", hits.length, "строк, чат", chatId);
             return;
@@ -716,7 +737,7 @@ export default async function (message, ctx) {
             }
             const rep = anchor ? await cutAndGraft(chatId, anchor, tree) : await applyTree(chatId, tree);
             const body = treeReport(rep);
-            await sendLong(chatId, body);
+            await sendLong(chatId, body, undefined, undefined, 0, false, journal);
             console.log("tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.fams, "семей,",
                 rep.links, "детей,", rep.errors.length, "ошибок, чат", chatId);
             return;
@@ -744,7 +765,7 @@ export default async function (message, ctx) {
                         await api.sendMessage({ chat_id: chatId, text: "💥 " + lines[0] + "\n" + ed.error, ...reply });
                         return;
                     }
-                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo, local?.cards);
+                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo, local?.cards, journal);
                     console.log("edit:", anchor, "->", ed.rec.n, ed.rec.d, "chat", chatId);
                     return;
                 }
@@ -763,7 +784,7 @@ export default async function (message, ctx) {
             if (hits.length > 1) { await listConflicts(hits); continue; }
         }
         const rec = await upsertPerson(chatId, parsed.rec);
-        await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards);
+        await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards, journal);
         console.log("record:", rec.n, rec.d, "xref", rec.xref, "chat", chatId);
     }
-}
+});

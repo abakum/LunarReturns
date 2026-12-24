@@ -15,6 +15,13 @@ const previousRelease = new Map([
     ['handlers/message.js', 'd9bf7c16db904068f68dc54b9a198a9861b48fe408ccc4022dc2c23442905a24'],
     ['lib/chunk-4DRI3PCL.js', 'f364010aa6a5d1df3b4aebbc5864025665e4f2aa237bc0f315d3c96ebe83f68b'],
 ]);
+// Exact build from the second successful Deploy tgcloud run (b985e18).
+const fileImportRelease = new Map([
+    ['schema.js', previousRelease.get('schema.js')],
+    ['handlers/callback_query.js', 'ea1634940435ebef4f69ae5c8f7a98c90de4403745a68cffd5307b7f2fbdb018'],
+    ['handlers/message.js', 'f04615af5e3fe21b518aad0cb98279c07a7a9e20fa79d0aee6574dc93bd0f181'],
+    ['lib/chunk-3PNZC4LP.js', 'db29ce61a481a34e9d77cab9fddbff6ad5d3e7a1787694c898ae7fea99ef9233'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -23,9 +30,9 @@ export function checkTarget(token, app) {
 
 export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
-    if (!exact && remote.size === count && count === previousRelease.size && remote.has('schema.js')
-        && remote.get('schema.js') === local.get('schema.js') && [...remote].every(([name, text]) =>
-            previousRelease.get(name) === createHash('sha256').update(text).digest('hex'))) return;
+    if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
+        && [previousRelease, fileImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+            release.get(name) === createHash('sha256').update(text).digest('hex')))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
     assert.ok(remote.size === local.size || !exact && (remote.size === 0 || remote.size === 1 && remote.has('schema.js')),

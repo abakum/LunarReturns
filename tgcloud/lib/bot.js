@@ -1109,13 +1109,14 @@ export function jubileeMarkup(xref, depth, detail = false, wed = false) {
 }
 
 // админ ли пользователь в чате (в личке — да, роли нет)
-export async function chatAdmin(chat, userId) {
+export async function chatAdmin(chat, userId, journal) {
     if (!chat || chat.type === 'private') return true;
     if (!userId) return false;
     try {
         const m = await api.getChatMember({ chat_id: chat.id, user_id: userId });
         return !!m && (m.status === 'creator' || m.status === 'administrator');
     } catch (e) {
+        journal?.error('permissions.getChatMember', e);
         console.error('getChatMember:', e.message);
         return false;
     }
@@ -1762,7 +1763,7 @@ export async function startWork(chatId, message, text) {
     return { message_id, markup, finish: text => editWorkText(chatId, message_id, text, noWorkButtons) };
 }
 
-async function sendWorkDocument(chatId, message, format, make) {
+async function sendWorkDocument(chatId, message, format, make, journal) {
     const label = format.toUpperCase();
     const work = await startWork(chatId, message, (format === 'pdf' ? '🖨️' : format === 'gedcom' ? '🧬' : '📖') + '⏳');
     try {
@@ -1771,12 +1772,16 @@ async function sendWorkDocument(chatId, message, format, make) {
             media: { type: 'document', media, caption: caption.slice(0, 1024) }, reply_markup: noWorkButtons });
     } catch (e) {
         if (missingWorkMessage(e)) return;
+        journal?.error('export.' + format, e);
         console.error(format + ':', e.message);
         const text = e.message.startsWith(label + ': лимит ') ? e.message
             : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
                 : 'Не удалось выгрузить ' + label + '.';
         // A lost response can leave a document in place; a text edit cannot replace it.
-        await work.finish(text).catch(err => console.error('export status:', err.message));
+        await work.finish(text).catch(err => {
+            journal?.error('export.status', err);
+            console.error('export status:', err.message);
+        });
     }
 }
 
@@ -1785,7 +1790,7 @@ async function localExportDocument(local, format, chatId, settings, input) {
     return [caption, new InputFile(bytes, name ?? fileBaseOf(caption) + (format === 'gedcom' ? '.ged' : '.' + format), { type })];
 }
 
-export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local) {
+export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local, journal) {
     return sendWorkDocument(chatId, message, 'gedcom', async () => {
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref });
@@ -1794,10 +1799,10 @@ export async function sendGedcom(chatId, keys, head, message, heroKey = null, he
         const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
         const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot));
         return [title, new InputFile(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' })];
-    });
+    }, journal);
 }
 
-export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local) {
+export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local, journal) {
     return sendWorkDocument(chatId, message, 'pdf', async () => {
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, 'pdf', chatId, s, { head, heroKey, heroXref, radius });
@@ -1808,7 +1813,7 @@ export async function sendPdf(chatId, head, heroKey, radius, message, heroXref =
         if (chart.error) throw chart.error;
         const pdf = await chart.renderPdf();
         return [title, new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' })];
-    });
+    }, journal);
 }
 
 const exportChart = (chatId, head, heroKey, radius, s, options) => epubChart(async () => {
@@ -1831,7 +1836,7 @@ async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { sn
             title + '.epub', { type: EPUB_TYPE });
 }
 
-export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message, local) {
+export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message, local, journal) {
     return sendWorkDocument(chatId, message, format, async () => {
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, format, chatId, s,
@@ -1848,15 +1853,18 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
         const chart = await exportChart(chatId, title, heroKey, radius, s, options);
         const documentFor = await exportViewer(chatId, g, publicKey, heroXref, radius, s, chart, options);
         return [title, documentFor(format)];
-    });
+    }, journal);
 }
 
 export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup,
-    snapshot = keys?.snapshot, heroXref = keys?.heroXref, timing, signal, local) {
+    snapshot = keys?.snapshot, heroXref = keys?.heroXref, timing, signal, local, journal) {
     const measure = timing?.measure ?? ((_stage, run) => run());
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: false };
     const edit = text => editWorkText(chatId, replyTo, text, markup);
-    const notice = text => api.sendMessage({ chat_id: chatId, reply_parameters, text }).catch(e => console.error('DNA notice:', e.message));
+    const notice = text => api.sendMessage({ chat_id: chatId, reply_parameters, text }).catch(e => {
+        journal?.error('export.notice', e);
+        console.error('DNA notice:', e.message);
+    });
     const enc = new TextEncoder();
     const radius = heroKey ? parseInt(head, 10) || 1 : null;
     const selector = Array.isArray(keys?.xrefs) ? keys : null;
@@ -1884,6 +1892,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             }
         } catch (e) {
             if (signal?.aborted || missingWorkMessage(e)) throw e;
+            journal?.error('export.' + format, e);
             console.error('DNA ' + label + ':', e.message);
             errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
         }
@@ -1926,6 +1935,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
                 return new InputFile(Uint8Array.from(pdf, c => c.charCodeAt(0)), base + '.pdf', { type: 'application/pdf' });
             } catch (e) {
                 const reason = e.message.replace(/^chart:\s*/, '');
+                if (reason !== 'персоны пусты') journal?.error('export.pdf', e);
                 if (reason !== 'персоны пусты') await notice(privacy && !reason.startsWith('PDF: лимит ')
                     ? '💥 Диаграмма не построена.' : '💥 Диаграмма не построена: ' + reason);
                 return null;
@@ -1943,6 +1953,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
         });
     } catch (e) {
         if (signal?.aborted || missingWorkMessage(e)) { closed = true; return 'closed'; }
+        journal?.error('export.dna', e);
         console.error('DNA export:', e.message);
         errors.push('экспорт');
     } finally {
@@ -1951,7 +1962,10 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             const errorText = errors.length ? '💥 Не удалось выложить файлы:\n' + errors.join('\n') : '';
             const inlineErrors = errorText && finalText.length + 1 + errorText.length <= max;
             const text = inlineErrors ? finalText + '\n' + errorText : finalText;
-            const visible = await measure('report', () => edit(text), Boolean).catch(e => { console.error('DNA final edit:', e.message); });
+            const visible = await measure('report', () => edit(text), Boolean).catch(e => {
+                journal?.error('export.status', e);
+                console.error('DNA final edit:', e.message);
+            });
             if (visible && errorText && !inlineErrors) await notice(errorText);
         }
     }
@@ -1995,7 +2009,7 @@ export async function uniqueKeyOf(chatId, name, birtD, approx, yearly, xref) {
 // именованные дети без ДР получают оценку с учётом порядка CHIL;
 // бездатные супруги вне CHIL могут остаться заглушками (birtD null).
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
-export async function importGedcom(chatId, g) {
+export async function importGedcom(chatId, g, journal) {
     g = mskGedcom(g);
     await clearChatTree(chatId);
     const byX = new Map(); // xref файла → xref в базе (совпавшие «Имя Д» — один)
@@ -2112,7 +2126,11 @@ export async function importGedcom(chatId, g) {
             try {
                 await db.insert(chil).values({ chatId, fam: f.__xref, indi: c, adopted: f.adopted.includes(cx) }).run();
                 childCount++;
-            } catch { /* дубли */ }
+            } catch (error) {
+                if (journal && !/UNIQUE constraint failed|SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)/i.test(error?.code + ' ' + error?.message)) {
+                    journal.error('import.children.write', error);
+                }
+            }
             for (const p of [h, w]) {
                 if (!p || p === c) continue;
                 const pk = datedKeys.get(p), ck = datedKeys.get(c);
@@ -2141,7 +2159,7 @@ export async function importGedcom(chatId, g) {
 
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
-export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish) {
+export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal) {
     if (!(await indiRows(chatId)).length) return true;
     const base = fileBaseOf("Гедком-древо чата");
     const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
@@ -2157,6 +2175,7 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
         }), result => !documentOnly || Number.isSafeInteger(result?.message_id) && result.message_id > 0);
         if (!documentOnly || Number.isSafeInteger(sent?.message_id) && sent.message_id > 0) return true;
     } catch (e) {
+        journal?.error('import.backup.upload', e);
         console.error("backup upload:", e.message);
     }
     if (documentOnly) return false;
@@ -2165,6 +2184,7 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
             await api.sendMessage({ chat_id: chatId, text });
         return true;
     } catch (e) {
+        journal?.error('import.backup.text', e);
         console.error("backup text:", e.message);
         return false;
     }
@@ -2173,17 +2193,17 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
 // замена древа чата гедкомом; backup=true — сначала выложить прежнее
 // древо файлом (не смогли — замена отменяется, старые данные целы).
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
-export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure = (_stage, run) => run(), publish) {
-    const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(replaceTree), measure, publish), result => result === true) : true;
+export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure = (_stage, run) => run(), publish, journal) {
+    const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(replaceTree), measure, publish, journal), result => result === true) : true;
     if (saved !== true) return { ok: false, head: saved === 'cancelled' ? 'Замена отменена, прежнее древо цело'
         : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело' };
-    const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g)) });
+    const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g, journal)) });
     return measure('transaction', () => replaceTree ? replaceTree(apply) : apply());
 }
 
 // По умолчанию отправляем обычный текст; юбилей явно включает HTML со спойлерами.
 // Длинный текст уходит целиком одним .txt-файлом (без HTML-разметки).
-export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, html = false) {
+export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, html = false, journal) {
     const reply = replyTo
         ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
     const parts = splitText(text);
@@ -2202,6 +2222,7 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
             reply_markup: replyMarkup, ...reply,
         });
     } catch (e) {
+        journal?.error('reply.document', e);
         console.error("tail document:", e.message);
         return api.sendMessage({
             chat_id: chatId, text: "💥 Не удалось выложить файл " + base });
@@ -2213,7 +2234,7 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
 // (>4000) — файлом «.ged.txt» (как tailDoc). Роспись радиуса — ВСЕГДА файлом:
 // ⏳ на панели (origin.edit) либо на отдельном сообщении команды.
 // Файлы — строгими ответами на эту цель; после выдачи сохраняется метка для цитаты.
-export async function sendFlatPack(chatId, key, head, message, origin = null, local) {
+export async function sendFlatPack(chatId, key, head, message, origin = null, local, journal) {
     const prefix = head ? head + "\n" : "";
     const loading = prefix + "-+=⏳";
     const work = origin?.edit ? null : await startWork(chatId, message, loading);
@@ -2253,6 +2274,7 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
                 });
             } catch (e2) {
                 if (missingWorkMessage(e2)) return;
+                journal?.error('export.csv', e2);
                 console.error("flat pack csv:", e2.message);
                 await edit("-+=\n💥 Не удалось выложить CSV: " + e2.message);
                 return;
@@ -2260,6 +2282,7 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
             await edit("-+=");
         } catch (e) {
             if (missingWorkMessage(e)) return;
+            journal?.error('export.flat.upload', e);
             console.error("flat pack doc:", e.message);
             await edit("-+=\n💥 Не удалось выложить файл " + base);
         }
@@ -2296,11 +2319,13 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
         await edit(finalText);
     } catch (e) {
         if (missingWorkMessage(e)) return;
+        journal?.error('export.flat.upload', e);
         console.error("tail document:", e.message);
         await edit(prefix + "💥 Не удалось выложить файл " + base);
     }
     } catch (e) {
         if (missingWorkMessage(e)) return;
+        journal?.error('export.flat', e);
         console.error("flat pack:", e);
         await edit(prefix + "💥 Не удалось подготовить роспись: " + e.message);
     }
