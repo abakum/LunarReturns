@@ -65,6 +65,13 @@ const batchedWriteRelease = new Map([
     ['handlers/message.js', 'f9e1b109e3a8544e262f94ef9cb1a9b06dd6eae1fdee0e5535c58461fc60f6d0'],
     ['lib/chunk-NXDK6BC4.js', '70b5e7b6db2b25c95088623b2b11f3d9fe0bcc9e7ae0ea98480bfd44555201ea'],
 ]);
+// Exact build of deployed revision 11 (c4673a1).
+const secondBatchPaceRelease = new Map([
+    ['schema.js', importPanelSchemaHash],
+    ['handlers/callback_query.js', 'c0279a9c95b43bf3ea4e5430982637c7aeb62f11fa425533e7926ad8077e1250'],
+    ['handlers/message.js', '7ccf9d44be2bf0485b95765121efa141a73a2900e338a5bd044056044b5951bb'],
+    ['lib/chunk-YQX4PPHA.js', 'ea13a9dcf8b596d4e17c2b73b45540f52a8289e5943ab020d369d9a6dc66188a'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -78,7 +85,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
             (name === 'schema.js' && text === local.get(name)) || normalImportRelease.get(name) === sha256(text)))
         return 'import-panel-upgrade';
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
