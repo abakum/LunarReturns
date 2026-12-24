@@ -6,7 +6,7 @@ const REACTION_EYES_ID = 32; // 👀 (детально); 👍 = 4, 👎 = 9
 // реакции на ответы/уведомления бота; формат события (по факту):
 // { reacted_id, peer_id, cmid, reaction_id } — 👎 = 9, 👀 = REACTION_EYES_ID
 
-module.exports = async (o, { deps, peerId }) => {
+module.exports = async (o, { deps, peerId, apply }) => {
     const {
         deleteEventCascade, findRecordByCmid, focusSpousePairs, jubileeKeyboard, jubileeText,
         linkPairs, messagesSend, pkey, vkApi,
@@ -40,7 +40,8 @@ module.exports = async (o, { deps, peerId }) => {
         const rec = await findRecordByCmid(peerId, cmid);
         if (!rec) return;
         // связи персоны, свадьба пары «Имя+Имя», висячие кандидаты, семьи
-        deleteEventCascade(peerId, pkey(rec));
+        const remove = () => deleteEventCascade(peerId, pkey(rec));
+        if (apply) apply(remove); else remove();
         console.log("reaction 👎: удалено событие", rec.n, rec.d, "peer", peerId);
         // правим сообщение события в пометку об удалении (реакции сохраняются),
         // при неудаче — reply

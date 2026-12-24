@@ -3,6 +3,7 @@
 const { decodeCard } = require('../tgcloud/lib/card-buttons.cjs');
 const { createDispatcher } = require('./dispatcher.cjs');
 const { runReceiver, validateUpdates } = require('./local-bot.cjs');
+const { inboxTransaction } = require('./sqlite-inbox.cjs');
 
 function route(update) {
     const cq = update.callback_query;
@@ -19,8 +20,7 @@ function isWorkCancel(update) {
 
 function pollingInbox(db) {
     if (!db.prepare('PRAGMA table_info(lr_inbox)').all().some(col => col.name === 'route')) {
-        db.exec('BEGIN IMMEDIATE');
-        try {
+        inboxTransaction(db, () => {
             db.exec('ALTER TABLE lr_inbox ADD COLUMN route INTEGER NOT NULL DEFAULT 0; ALTER TABLE lr_inbox ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
             const read = db.prepare('SELECT update_id,payload FROM lr_inbox WHERE update_id>? ORDER BY update_id LIMIT 100');
             const write = db.prepare('UPDATE lr_inbox SET route=?,urgent=? WHERE update_id=?');
@@ -30,8 +30,7 @@ function pollingInbox(db) {
                 write.run(route(update), Number(isWorkCancel(update)), row.update_id);
                 last = row.update_id;
             }
-            db.exec('COMMIT');
-        } catch (err) { db.exec('ROLLBACK'); throw err; }
+        });
     }
     db.exec('CREATE INDEX IF NOT EXISTS lr_inbox_route ON lr_inbox(route,update_id); CREATE INDEX IF NOT EXISTS lr_inbox_urgent ON lr_inbox(urgent,update_id)');
     const insert = db.prepare('INSERT OR IGNORE INTO lr_inbox(update_id,payload,route,urgent) VALUES (?,?,?,?)');
@@ -47,8 +46,7 @@ function pollingInbox(db) {
     const count = db.prepare('SELECT count(*) AS n FROM lr_inbox');
     return {
         receive(updates, offset) {
-            db.exec('BEGIN IMMEDIATE');
-            try {
+            return inboxTransaction(db, () => {
                 let next = offset;
                 for (const update of updates) {
                     if (update.update_id < offset) continue;
@@ -56,9 +54,8 @@ function pollingInbox(db) {
                     next = Math.max(next, update.update_id + 1);
                 }
                 checkpoint.run(next);
-                db.exec('COMMIT');
                 return readOffset.get().offset;
-            } catch (err) { db.exec('ROLLBACK'); throw err; }
+            });
         },
         ready: (id, chat) => read.all(id, id, chat),
         update: id => JSON.parse(payload.get(id).payload),

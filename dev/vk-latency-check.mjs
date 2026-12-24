@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createStore } from '../tgcloud/lib/local-sqlite.cjs';
+import { decodeCard } from '../tgcloud/lib/card-buttons.cjs';
 import { checkRuntimeScenario } from './runtime-scenario.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -123,6 +124,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         case 'groups.getLongPollServer': return result({ server: origin + '/poll', key: 'k', ts: String(ts) });
         case 'groups.getById': return result({ groups: [{ id: 99, screen_name: 'test_bot' }] });
         case 'groups.getMembers': return result({ items: [{ id: 123, role: 'creator' }] });
+        case 'messages.getHistory': return result({ items: [] });
         case 'messages.getConversationMembers': return result({ items: [{ member_id: 123, is_admin: true }] });
         case 'messages.sendMessageEventAnswer':
             add('toast', { event_id: p.get('event_id'), text: JSON.parse(p.get('event_data')).text });
@@ -221,7 +223,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         // These benchmarks exercise ordinary traffic in already approved chats.
         const store = createStore(join(tmp, 'bench.db'));
         try {
-            store.qr("INSERT OR REPLACE INTO lr_group_access(chat_id,status) VALUES (?,'approved'),(?,'approved')", A, B);
+            store.qr("INSERT OR REPLACE INTO lr_group_access(chat_id,status) VALUES (?,'approved'),(?,'approved'),(?,'approved')", A, B, A + 2);
         } finally { store.close(); }
         server.listen(0, '127.0.0.1');
         await once(server, 'listening');
@@ -527,7 +529,7 @@ await bench('real focus export with a second chat active', async s => {
     const panel = await s.wait('send', e => e.peer === A && e.keyboard?.buttons.flat().some(b => b.action.label === '🧬'));
     const button = panel.keyboard.buttons.flat().find(b => b.action.label === '🧬');
     const payload = JSON.parse(button.action.payload);
-    assert.equal(payload.c, 'foc:tree');
+    assert.equal(decodeCard(payload.card)?.action, 'foc:tree');
     s.holdUpload();
     await s.push({ type: 'message_event', group_id: 99, object: {
         peer_id: A, user_id: 123, conversation_message_id: panel.cmid, event_id: 'bench-export', payload,
@@ -655,7 +657,7 @@ if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'be
         await s.timing('worker_snapshot', e => e.peer === B && e.index > startA.index);
         assert.equal(progress.keyboard.buttons.flat().filter(b => b.action.label === '❌').length, 1);
         await s.push(tap(panels[1], progress.keyboard, '❌', 'cancel-bell'));
-        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-bell')).text, 'экспорт отменён');
+        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-bell')).text, 'Отменяю');
         await s.timing('handler_done', e => e.event_id === 'bell');
         assert.equal((await s.timing('export_done', e => e.event_id === 'dual-a')).status, 'ok');
         assert.ok(!s.log.some(e => e.kind === 'send' && e.peer === B && e.index >= since));
@@ -679,7 +681,7 @@ if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'be
         const i = cancel === A ? 0 : 1;
         await s.push(tap(panels[i], focused[i].keyboard, '❌', 'cancel'));
         const toast = await s.wait('toast', e => e.event_id === 'cancel');
-        assert.equal(toast.text, 'экспорт отменён');
+        assert.equal(toast.text, 'Отменяю');
         const survivor = cancel === A ? 'dual-b' : 'dual-a';
         assert.equal((await s.timing('export_done', e => e.event_id === survivor)).status, 'ok');
         assert.ok(s.log.some(e => e.kind === 'progress_dots' && e.peer !== cancel));

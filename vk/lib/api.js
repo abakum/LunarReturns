@@ -32,11 +32,12 @@ function createVkApi(token, logRaw) {
             body: qs,
             signal: signal ? AbortSignal.any([signal, timeout]) : timeout
         });
-        if (!res.ok) throw new Error(method + " HTTP " + res.status);
+        if (!res.ok) throw Object.assign(new Error(method + " HTTP " + res.status), { httpStatus: res.status });
         const body = await res.json();
         if (logRaw && method !== 'messages.getInviteLink') console.log("<< " + method,
             JSON.stringify(body).replace(/https:\/\/vk\.(?:me|com|ru)\/join\/[^\s"<>\\]+/gi, '[invite link]').slice(0, 800));
-        if (body.error) throw new Error(method + " " + body.error.error_code + ": " + body.error.error_msg);
+        if (body.error) throw Object.assign(new Error(method + " " + body.error.error_code + ": " + body.error.error_msg),
+            { vkCode: body.error.error_code });
         return body.response;
     };
 }

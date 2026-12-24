@@ -8,8 +8,9 @@ const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs
 const { createImportTiming } = require('../../tgcloud/lib/import-timing.cjs');
 const cards = require('../../tgcloud/lib/card-buttons.cjs');
 const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
+const { inboxTransaction } = require('../../runtime/sqlite-inbox.cjs');
 
-module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
+module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) => {
     const {
         GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, exportWhole, parseImport,
         clearChatTree, deleteByCmid, deleteEventCascade, editOrigin,
@@ -76,7 +77,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             peer_id: peerId, conversation_message_id: cmid, message, keyboard, attachment,
         });
         if (p.a === 'delete') {
-            if (!deps.deleteDatelessPerson(peerId, cmid, panel, card)) return answer('панель устарела — повторите поиск');
+            if (!deps.deleteDatelessPerson(peerId, cmid, panel, card, apply)) return answer('панель устарела — повторите поиск');
             await answer('удалено');
             await job?.progressTail;
             await edit('🗑 Персона удалена: ' + panel.name, JSON.stringify({ inline: true, buttons: [] }));
@@ -259,7 +260,8 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
                 for (const part of splitText(eventConflicts.report(duplicates))) await messagesSend(peerId, part);
                 return;
             }
-            deleteEventCascade(peerId, key, rec);
+            const remove = () => deleteEventCascade(peerId, key, rec);
+            if (apply) apply(remove); else remove();
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено");
             console.log("кнопка 👎: удалено событие", rec.n, rec.d, "peer", peerId);
             await editOrigin(o, "🗑 Событие удалено: " + rec.n + " " + rec.d,
@@ -313,7 +315,8 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         try {
         await measure('ack', () => answerEvent(o.event_id || o.id, o.user_id, peerId, 'идёт замена древа…'));
         await measure('progress', () => editOrigin(o, "Идёт замена древа: " + pend.name, emptyKeyboard));
-        const origin = { userId: pend.fromId, convMsgId: o.conversation_message_id };
+        const origin = { userId: pend.fromId, convMsgId: o.conversation_message_id, apply };
+        const transaction = apply ?? (run => inboxTransaction(sq(), run));
         // роспись .ged.txt: ЗАМЕНА дерева чата (с резервом — прежнее дерево файлом)
         if (/\.ged\.txt$/i.test(pend.name)) {
             const tree = await measure('parse', () => parseImport(peerId, 'parse_flat', pend.text), Boolean);
@@ -321,15 +324,11 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
             const backupError = await measure('backup_total', () => sendTreeBackup(peerId, origin, measure), error => !error);
             if (backupError) return await measure('report', () => editOrigin(o, backupError, emptyKeyboard));
             let rep;
-            try { rep = await measure('transaction', () => {
-            const db = sq();
-            db.exec('BEGIN');
-            try {
+            try { rep = await measure('transaction', () => transaction(() => {
                 if (!imports.consume(peerId, p.id)) throw new Error('Import request superseded');
-                clearChatTree(peerId); const result = applyTree(peerId, tree); db.exec('COMMIT'); return result;
-            }
-            catch (err) { db.exec('ROLLBACK'); throw err; }
-            }); } catch (error) {
+                clearChatTree(peerId);
+                return applyTree(peerId, tree);
+            })); } catch (error) {
                 console.error('flat replacement:', error.message);
                 await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее дерево сохранено.', emptyKeyboard));
                 return;
@@ -410,13 +409,11 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
     } else if (payload === "del:yes") {
         // глобальное удаление: дерево чата (персоны/свадьбы/связи/семьи) целиком
         const n = personRows(peerId).length + weddingRows(peerId).length;
-        const db = sq();
-        db.exec('BEGIN IMMEDIATE');
-        try {
+        const transaction = apply ?? (run => inboxTransaction(sq(), run));
+        transaction(() => {
             if (!deps.deleteRequests().consume(peerId, p.id)) throw new Error('Delete request superseded');
             clearChatTree(peerId);
-            db.exec('COMMIT');
-        } catch (err) { db.exec('ROLLBACK'); throw err; }
+        });
         console.log("deleted", n, "records peer", peerId);
         await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено событий: " + n);
         await editOrigin(o, "Удалено событий: " + n + "\n" + helpText(getSettings(peerId)), deps.helpKeyboard(await peerKeyboard(peerId, o.user_id)));
@@ -479,7 +476,8 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId }) => {
         // иначе первый тап: показать календарь
         const shown = p?.shown === true;
         if (shown) {
-                const on = setChatSetting(peerId, key);
+            const toggle = () => setChatSetting(peerId, key);
+            const on = apply ? apply(toggle) : toggle();
             // снекбар останавливает «вращение» на кнопке
             await answerEvent(o.event_id || o.id, o.user_id, peerId, on ? "🔔 включены" : "🔕 выключены");
             await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId, key));

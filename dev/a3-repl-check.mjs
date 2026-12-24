@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import handleVkEvent from '../vk/handlers/message_event.js';
 import { createUpdateRouter } from '../vk/updates.js';
+import { encodeCard, fingerprint } from '../tgcloud/lib/card-buttons.cjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-a3-repl-'));
 const root = new URL('../', import.meta.url);
@@ -16,11 +17,14 @@ const tgCallback = fs.readFileSync(new URL('../tgcloud/handlers/callback_query.j
 assert.match(tgCallback, /await editWorkText\(chatId, cq\.message\.message_id, head \+ "\\n" \+ loading, kb\)[^\n]*return;\s*let text;\s*try \{\s*const sex = await sexOf\(\);\s*const s = await getSettings\(chatId\);\s*const keys = focusListKeys/);
 {
     const order = [];
-    await handleVkEvent({ payload: { c: 'foc:bell', r: 1 }, conversation_message_id: 42 }, {
+    const person = { n: 'Person', d: '2000-01-01', xref: 'P1' };
+    // Current buttons identify an exact record rather than trusting the edited message text.
+    await handleVkEvent({ payload: { card: encodeCard({ chat: 1, kind: 'person', xref: person.xref,
+        action: 'foc:bell', radius: 1, hash: fingerprint(person) }) }, conversation_message_id: 42 }, {
         peerId: 1,
         deps: {
-            unpay: p => p, activeDnaExports: new Map(), cancelDnaExport() {},
-            findRecordByCmid: async () => ({ n: 'Person', d: '2000-01-01' }), pkey: r => r.n + ' ' + r.d,
+            unpay: p => p, activeDnaExports: new Map(), cancelDnaExport() {}, cardRecordByXref: () => person,
+            pkey: r => r.n + ' ' + r.d,
             linkPairs: () => [], focusSpousePairs: () => [], focusLabel: String,
             focusHead: () => 'Person', answerEvent: async () => {}, focusKeyboard: async () => 'keyboard',
             vkApi: async (_, params) => { await Promise.resolve(); order.push(params.message); },
@@ -35,7 +39,6 @@ assert.match(tgCallback, /await editWorkText\(chatId, cq\.message\.message_id, h
     const router = createUpdateRouter({
         groupId: 99, ownerId: 1001,
         resolveReply: (_, reply) => { assert.equal(reply, null); return null; },
-        markSeen: date => seen.push(['date', date]),
         parseImport: () => null,
         unpay: value => value,
         activeDnaExports: new Map(), cancelDnaExport() {},
@@ -58,11 +61,10 @@ assert.match(tgCallback, /await editWorkText\(chatId, cq\.message\.message_id, h
     // Historical replay ignores action, attachments and the original author/reply.
     await router.catchUp({ peer_id: 4, text: '', date: 30, from_id: 5, reply_message: {}, action: {} }, 1);
     assert.deepEqual(seen, [
-        ['queue', 1, ['message_new', 1]], ['date', 10],
-        ['queue', 2, ['message_new', 2]], ['date', 20],
+        ['queue', 1, ['message_new', 1]],
+        ['queue', 2, ['message_new', 2]],
         ['queue', 2, ['message_reaction_remove', 2]], ['reaction', 2, 8],
         ['queue', 1, ['message_event', 1]], ['answer', 1, 5, 'неизвестная кнопка'],
-        ['date', 30],
     ]);
 }
 process.env.LR_DB = path.join(tmp, 'vk-direct.db');

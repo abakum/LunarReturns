@@ -883,14 +883,14 @@ function clearChatTree(peerId) {
     qr("DELETE FROM links WHERE chat=?", peerId);
 }
 
-function deleteDatelessPerson(peerId, cmid, panel, card) {
+function deleteDatelessPerson(peerId, cmid, panel, card, apply) {
     if (card) {
         const current = cardRecordByXref(peerId, 'dateless', card.xref);
         if (!current || cards.fingerprint(current) !== card.hash || panel.xref !== card.xref) return false;
     } else if (datelessPanel(peerId, cmid, panel.id) !== panel) return false;
     const x = panel.xref;
-    sq().exec('BEGIN');
-    try {
+    const transaction = apply ?? (run => inboxTransaction(sq(), run));
+    transaction(() => {
         const fams = qa(`SELECT xref FROM fam WHERE chat=? AND (husb=? OR wife=?)
             UNION SELECT fam FROM chil WHERE chat=? AND indi=?`, peerId, x, x, peerId, x);
         qr('DELETE FROM chil WHERE chat=? AND indi=?', peerId, x);
@@ -901,11 +901,7 @@ function deleteDatelessPerson(peerId, cmid, panel, card) {
             normalizeFam(peerId, xref);
             if (!famRaw(peerId, xref)) qr('UPDATE links SET fam=NULL WHERE chat=? AND fam=?', peerId, xref);
         }
-        sq().exec('COMMIT');
-    } catch (e) {
-        sq().exec('ROLLBACK');
-        throw e;
-    }
+    });
     invalidateDatelessPanels(peerId, x);
     return true;
 }
@@ -1891,53 +1887,6 @@ async function bisectKeyboard(params) {
     }
 }
 
-// ============================== CATCH UP ==============================
-// Как в pinguin (messages.getHistory): после простоя догоняем сообщения,
-// пришедшие пока бот не работал. Очерёдность — по lastSeen (unix время
-// последнего обработанного сообщения; meta-таблица), пиры — из дерева.
-
-function markSeen(date) {
-    const last = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
-    if (date > last)
-        qr("INSERT OR REPLACE INTO meta(k,v) VALUES('lastSeen',?)", String(date));
-}
-
-async function catchUp(startAt) {
-    const peers = qa("SELECT DISTINCT chat AS c FROM indi UNION SELECT DISTINCT chat AS c FROM links").map(r => r.c);
-    const lastSeen = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
-    for (const peer of peers) {
-        if (!groupAllowed(peer)) continue;
-        let items;
-        try {
-            const res = await vkApi("messages.getHistory", { peer_id: peer, count: 200 });
-            items = res.items || [];
-        } catch (e) {
-            console.error("catchUp", peer, e.message);
-            continue;
-        }
-        let n = 0;
-        for (const tm of items) { // от новых к старым
-            if (tm.out || tm.from_id < 0) continue;   // только чужие входящие
-            if (tm.date <= lastSeen || tm.date > startAt) continue;
-            n++;
-            const started = LOG_VK_TIMINGS && performance.now();
-            const trace = LOG_VK_TIMINGS && { source: 'catch_up', type: 'message_new', peer, cmid: tm.conversation_message_id,
-                message_id: tm.id, sent_at_ms: tm.date * 1000, age_ms: Date.now() - tm.date * 1000 };
-            if (trace) vkTiming('handler_start', trace);
-            let status = 'error';
-            try {
-                await updateRouter.catchUp(tm, peer);
-                status = 'ok';
-            } catch (e) {
-                console.error("catchUp", peer, tm.id, e.message);
-            } finally {
-                if (trace) vkTiming('handler_done', { ...trace, status, ms: elapsedMs(started) });
-            }
-        }
-        if (n) console.log("catchUp peer", peer, "replayed", n);
-    }
-}
-
 // ============================== VK ==============================
 
 
@@ -1991,6 +1940,7 @@ async function messagesSend(peerId, text, msgId, convMsgId, keyboard, attachment
 }
 
 let lp = null; // { server, key, ts }
+let inbox, vkQueue, startupHistoryDeferred;
 let groupId = GROUP_ID;
 let groupScreenName;
 let ownerId = 0; // создатель сообщества (role=creator), 0 — неизвестен
@@ -2127,7 +2077,7 @@ async function initOwner() {
     state.setOwner(ownerId || null);
 }
 
-async function longPollInit() {
+async function longPollInit(reset = false, signal) {
     // как в pinguin (NewLongPollCommunity): группа из токена через groups.getById
     if (!groupId || !groupScreenName) {
         try {
@@ -2141,8 +2091,9 @@ async function longPollInit() {
             } else vkProfileWarning('groups.getById', groupId, 'response has no matching community');
         } catch (err) { vkProfileWarning('groups.getById', groupId, vkProfileError(err)); }
     }
+    let credentials;
     try {
-        lp = await vkApi("groups.getLongPollServer", groupId ? { group_id: groupId } : {});
+        credentials = await vkApi("groups.getLongPollServer", groupId ? { group_id: groupId } : {}, signal);
     } catch (e) {
         // ВК требует group_id (токен не привязан однозначно) — групповой токен
         // не позволяет узнать свои группы (groups.get недоступен), поэтому
@@ -2151,6 +2102,13 @@ async function longPollInit() {
             throw new Error("задайте VK_GROUP_ID (число из club…, напр. VK_GROUP_ID=241064685)");
         } else throw e;
     }
+    if (!groupId || !credentials?.server || !credentials.key || !validTs(credentials.ts))
+        throw new Error('Invalid VK Long Poll community or credentials');
+    const saved = inbox?.cursor();
+    const ts = !reset && saved !== undefined ? saved : String(credentials.ts);
+    if (ts !== saved) inbox?.setCursor(ts);
+    lp = { ...credentials, ts };
+    if (reset) recoverVkHistory();
     console.log("long poll ready", lp.server);
 }
 
@@ -2163,29 +2121,52 @@ async function longPollInit() {
 // транзакция и WAL
 const dispatchPeer = require('./runtime/dispatcher.cjs').createMemoryQueue();
 const { runRuntime, runReceiver, startProcess } = require('./runtime/local-bot.cjs');
-const byPeer = (peerId, run, trace, urgent = false) => {
-    return dispatchPeer(peerId, trace ? async () => {
-        const { received, ...fields } = trace;
-        const started = performance.now();
-        vkTiming('handler_start', { ...fields, queue_ms: elapsedMs(received, started) });
-        let status = 'error';
-        try {
-            await run();
-            status = 'ok';
-        } finally {
-            vkTiming('handler_done', { ...fields, status, ms: elapsedMs(started) });
-        }
-    } : run, urgent).catch(e => {
+const { inboxTransaction } = require('./runtime/sqlite-inbox.cjs');
+const { pollStep, validTs } = reqVk('lib/long-poll');
+const { vkInbox } = reqVk('lib/inbox');
+const { runVkInbox } = reqVk('lib/inbox-runner');
+
+async function withVkTiming(run, trace) {
+    if (!trace) return run();
+    const { received, ...fields } = trace;
+    const started = performance.now();
+    vkTiming('handler_start', { ...fields, ...(received > 0 && received <= started ? { queue_ms: elapsedMs(received, started) } : {}) });
+    let status = 'error';
+    try {
+        await run();
+        status = 'ok';
+    } finally {
+        vkTiming('handler_done', { ...fields, status, ms: elapsedMs(started) });
+    }
+}
+
+const byPeer = (peerId, run, trace, urgent = false) => (vkQueue
+    ? vkQueue.serial(peerId, run) : dispatchPeer(peerId, () => withVkTiming(run, trace), urgent)).catch(e => {
         if (!isWorkerCancelled(e)) console.error("handle:", e.message, "\n", (e.stack || "").split("\n").slice(1, 4).join("\n"));
     });
-};
 
-// один запрос long poll; обрабатывает пришедшие message_new
-async function longPollStep() {
-    return reqVk('lib/long-poll').pollStep(lp, {
-        init: longPollInit, onUpdate: (upd, trace) => updateRouter.longPoll(upd, groupId, trace),
+function recoverVkHistory() {
+    startupHistoryDeferred = false;
+    vkQueue.scan(inbox.peers(), true);
+}
+
+async function longPollStep(wait, signal) {
+    const result = await pollStep(lp, {
+        init: reset => longPollInit(reset, signal), wait, signal,
+        receive(from, ts, updates, trace) {
+            inbox.receive(from, ts, updates, updateRouter.normalize, updateRouter.urgency, trace, vkQueue.running);
+            lp.ts = inbox.cursor();
+            vkQueue.wake();
+        },
+        gap(ts) {
+            inbox.setCursor(ts);
+            lp.ts = ts;
+            recoverVkHistory();
+        },
         timing: LOG_VK_TIMINGS ? vkTiming : undefined, raw: LOG_RAW, logUpdates: process.env.LOG_UPDATES,
     });
+    if (result === 'empty' && startupHistoryDeferred) recoverVkHistory();
+    return result;
 }
 
 
@@ -2309,7 +2290,7 @@ async function handleGedDrop(peerId, doc, msgId, convMsgId, fromId) {
 // дроп .txt-документа с родословной росписью -+=: в ответе на триггер —
 // применить сразу (ветвь цитируемого срезана, роспись привита);
 // просто дроп — «Да/Нет» с автоматическим резервом, как у .ged (ТГ: txtDrop)
-async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg) {
+async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg, apply) {
     const resolved = resolveReply(peerId, replyMsg);
     if (replyMsg && !resolved) {
         await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
@@ -2352,7 +2333,8 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg) {
             console.log("txt drop reply: триггера нет, мимо, peer", peerId);
             return;
         }
-        const rep = cutAndGraft(peerId, anchor, tree, getSettings(peerId).trim);
+        const graft = () => cutAndGraft(peerId, anchor, tree, getSettings(peerId).trim);
+        const rep = apply ? apply(graft) : graft();
         for (const part of splitText(treeReport(rep))) await messagesSend(peerId, part, msgId, convMsgId);
         console.log("txt tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.links, "детей, peer", peerId);
         return;
@@ -2591,7 +2573,7 @@ function resolveReply(peerId, reply, withWeddingCompleteness = false, exactCard 
     return rec && bot ? { ...rec, cardHash: cards.fingerprint(rec) } : rec;
 }
 
-async function removeQuotedCard(peer, message) {
+async function removeQuotedCard(peer, message, apply) {
     const rec = resolveReply(peer, message.reply_message, false, true);
     if (rec?.conflicts) return eventConflicts.report(rec.conflicts);
     if (rec && eventConflicts.matches(eventRows(peer), pkey(rec)).length > 1)
@@ -2602,8 +2584,12 @@ async function removeQuotedCard(peer, message) {
     const current = cardRecordByXref(peer, kind, rec.fx ?? rec.xref);
     if (!current || cards.fingerprint(current) !== rec.cardHash) return cards.STALE;
     if (kind === 'dateless') {
-        if (!deleteDatelessPerson(peer, message.reply_message.conversation_message_id, { xref: rec.xref }, { xref: rec.xref, hash: rec.cardHash })) return cards.STALE;
-    } else deleteEventCascade(peer, pkey(current), current);
+        if (!deleteDatelessPerson(peer, message.reply_message.conversation_message_id,
+            { xref: rec.xref }, { xref: rec.xref, hash: rec.cardHash }, apply)) return cards.STALE;
+    } else {
+        const remove = () => deleteEventCascade(peer, pkey(current), current);
+        if (apply) apply(remove); else remove();
+    }
     return 'Событие удалено: ' + current.n;
 }
 
@@ -2654,16 +2640,14 @@ async function replaceWithGedcom(peerId, g, origin, importId, measure = (_stage,
     // древо (тысячи персон) пишется минутами
     const started = LOG_VK_TIMINGS && performance.now();
     let status = 'error';
-    sq().exec("BEGIN");
     try {
-        if (importId && !gedImports().consume(peerId, importId)) throw new Error('Import request superseded');
-        const head = treeReport(importGedcom(peerId, g));
-        sq().exec("COMMIT");
+        const transaction = origin.apply ?? (run => inboxTransaction(sq(), run));
+        const head = transaction(() => {
+            if (importId && !gedImports().consume(peerId, importId)) throw new Error('Import request superseded');
+            return treeReport(importGedcom(peerId, g));
+        });
         status = 'ok';
         return { ok: true, head };
-    } catch (e) {
-        sq().exec("ROLLBACK");
-        throw e;
     } finally {
         if (LOG_VK_TIMINGS) vkTiming('import_transaction', { peer: peerId, status, ms: elapsedMs(started) });
     }
@@ -2959,22 +2943,31 @@ async function main() {
 }
 
 async function startVk() {
+    const startAt = Math.floor(Date.now() / 1000);
     if (LOG_VK_TIMINGS) watchVkLoop();
     sq(); // открыть/создать базу
     await longPollInit();
     await initOwner();
+    const initial = Number(q1("SELECT v FROM meta WHERE k='lastSeen'")?.v) || startAt;
+    inbox = vkInbox(sq(), groupId, initial);
+    const saved = inbox.cursor();
+    if (saved !== undefined) lp.ts = saved;
+    else inbox.setCursor(lp.ts);
     enforceGroupApproval = true;
+    vkQueue = runVkInbox({ inbox, router: updateRouter, dispatch: dispatchVkUpdate,
+        api: vkApi, allowed: groupAllowed, sleep });
     await eventConflicts.reportStartup(sq(), groupAllowed, async (chat, text) => {
         for (const part of splitText(text)) await messagesSend(chat, part);
     });
-    // догнать сообщения, накопившиеся за простой (как catchUp в pinguin)
-    const startAt = Math.floor(Date.now() / 1000);
-    const lastSeen = Number((q1("SELECT v FROM meta WHERE k='lastSeen'") || {}).v || 0);
-    if (!lastSeen) {
-        qr("INSERT OR REPLACE INTO meta(k,v) VALUES('lastSeen',?)", String(startAt));
-    } else {
-        try { await catchUp(startAt); } catch (e) { console.error("catchUp:", e.message); }
-    }
+    if (saved !== undefined) {
+        const signal = AbortSignal.timeout(5000);
+        startupHistoryDeferred = true;
+        try {
+            while (startupHistoryDeferred && !signal.aborted) await longPollStep(1, signal);
+        } catch (err) { if (!signal.aborted) console.error('VK startup poll:', err.message); }
+    } else recoverVkHistory();
+    vkQueue.resume();
+    setInterval(() => { if (!startupHistoryDeferred) vkQueue.scan(); }, 5 * 60000).unref();
     // стартовая суточная проверка: только если сейчас 09:00 МСК или позже
     // (иначе сообщение уйдёт сразу после полуночи). Проверка досылаема в тот
     // же день: проверка встала/упала до 09:00 — догонит после подъёма,
@@ -2982,9 +2975,20 @@ async function startVk() {
     // sent и digest:<peer> не дадут задвоить); между 00:00 и 09:00 ждём
     // scheduleDaily до 09:00.
     if (mskNowParts().h >= 9) {
-        try { await dailyCheck(); } catch (e) { console.error("daily:", e.message); }
+        void dailyCheck().catch(e => console.error("daily:", e.message));
     }
     scheduleDaily();
+}
+
+function dispatchVkUpdate(row, data, apply) {
+    if (!row.replay) {
+        const event = updateRouter.normalize(data.update, groupId);
+        return withVkTiming(() => updateRouter.invoke(event, apply), LOG_VK_TIMINGS && data.trace);
+    }
+    const message = data.message;
+    const trace = LOG_VK_TIMINGS && { source: 'catch_up', type: 'message_new', peer: row.peer, cmid: row.cmid,
+        message_id: message.id, sent_at_ms: message.date * 1000, age_ms: Date.now() - message.date * 1000 };
+    return withVkTiming(() => updateRouter.catchUp(message, row.peer, apply), trace);
 }
 
 const { createUpdateRouter } = reqVk('updates');
@@ -2996,7 +3000,7 @@ const updateRouter = createUpdateRouter({
     editOriginDoc, editTrigger, findRecordByCmid, focusHead, focusLabel, focusKeyboard,
     focusSpousePairs, focusText, gedImports, deleteRequests: () => reqLib('local-state').importStore(sq(), true),
     getSettings, handleGedDrop, handleTxtDrop, hasTree, helpKeyboard, sq,
-    holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, markSeen, messagesSend,
+    holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend,
     mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
     replaceWithGedcom, resolveReply, removeQuotedCard, sendChatFlatArtifacts, sendFocus, sendGedcom,
     sendJubileeMsg, sendPdf, sendTailDoc, sendTreeBackup, sendViewer, setChatSetting, splitText, todayMessages,
