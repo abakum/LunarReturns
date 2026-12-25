@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,6 +10,7 @@ import { unzipSync } from 'fflate';
 
 const platforms = { vk: ['dev/vk-repl.mjs', '--long-poll'],
     tg: ['dev/repl.mjs', '--local', '--private'], wb: ['dev/repl.mjs', '--wb', '--private'] };
+const wbReplacement = '🧬 Идёт замена древа ⏳';
 
 async function run(t, platform, input, options = {}, group, seed) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-command-interface-'));
@@ -34,6 +35,32 @@ async function run(t, platform, input, options = {}, group, seed) {
     const call = (methods, match) => trace.findIndex(row => methods.includes(row.method) && match(row));
     return { trace, sent, call, dbPath };
 }
+
+test('large flat replacement writes the same tree in VK, local TG and WB', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'lr-large-flat-replacement-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const file = join(dir, 'large.ged.txt');
+    const nameAt = i => `Person ${i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)))}`;
+    await writeFile(file, '-Родитель 1920-01-01\n'
+        + Array.from({ length: 1000 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join(''));
+    let expected;
+    for (const platform of Object.keys(platforms)) {
+        // VK and local TG open a separate parse indicator before offering the large document.
+        const { trace, dbPath } = await run(t, platform, `!txt ${file}\n/${platform === 'wb' ? 2 : 3} 2\n`);
+        assert.ok(trace.some(row => /✅ древо: персон 1001, семей 1, детей 1000/.test(row.params?.text ?? row.params?.message ?? '')));
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            assert.equal(db.prepare('SELECT name FROM indi ORDER BY rowid DESC LIMIT 1').get().name, nameAt(999));
+            // Relation IDs and traversal order differ between SDK adapters; compare actual relationships.
+            const order = { indi: 'xref', fam: 'xref', chil: 'fam, indi', links: 'p, c' };
+            const rows = Object.fromEntries(Object.entries(order).map(([table, by]) =>
+                [table, db.prepare(`SELECT * FROM ${table} ORDER BY ${by}`).all().map(({ id, ...row }) => row)]));
+            assert.deepEqual(Object.values(rows).map(table => table.length), [1001, 1, 1000, 1000]);
+            if (expected) for (const table of Object.keys(order)) assert.deepEqual(rows[table], expected[table], `${platform}: ${table}`);
+            else expected = rows;
+        } finally { db.close(); }
+    }
+});
 
 test('VK does not move an ID-bound confirmation onto a fallback message', async t => {
     const { sent, trace, dbPath } = await run(t, 'vk', 'Анна 1970-01-07\n/\n/4 1\n', { LR_PARITY_CONFIRM_FAIL: '1' });
@@ -79,7 +106,8 @@ for (const platform of Object.keys(platforms)) {
         const failure = edits.findIndex(({ params }) => /прежнее древо сохранено/.test(params.message ?? params.text));
         assert.ok(failure >= 0);
         const params = edits[failure].params;
-        assert.deepEqual(params.reply_markup?.inline_keyboard ?? JSON.parse(params.keyboard ?? '{}').buttons, []);
+        if (platform === 'wb') assert.deepEqual(params.reply_markup.inline_keyboard[0].map(({ text }) => text), ['Нет', 'Да']);
+        else assert.deepEqual(params.reply_markup?.inline_keyboard ?? JSON.parse(params.keyboard ?? '{}').buttons, []);
         assert.ok(edits.slice(failure + 1).some(({ params }) => /Родитель 1950-01-01/.test(params.message ?? params.text)));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try { assert.deepEqual(snapshot(db), before); } finally { db.close(); }
@@ -95,15 +123,19 @@ for (const platform of Object.keys(platforms)) {
         const toast = call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) => /идёт замена/.test(params.event_data ?? params.text));
         const edit = (id, pattern) => call(['messages.edit', 'editMessageText'], ({ params }) =>
             Number(params.conversation_message_id ?? params.message_id) === id && pattern.test(params.message ?? params.text));
-        const progress = edit(prompt.message_id, /^Идёт замена/);
+        const progress = edit(prompt.message_id, platform === 'wb' ? /^🧬 Идёт замена древа ⏳$/ : /^Идёт замена/);
         const published = call(['messages.edit', 'editMessageMedia'], ({ params, file }) =>
             params.attachment && /^🧬 Резерв/.test(params.message) || /-old\.ged$/.test(file ?? ''));
         const result = edit(prompt.message_id, /древо: персон 57, семей 13, детей 43/);
         assert.ok(toast >= 0 && toast < progress && progress < published && published < result);
         assert.ok(call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) =>
             /запрос устарел или недоступен/i.test(params.event_data ?? params.text)) > result);
-        assert.equal(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method)
-            && /^Идёт замена/.test(row.params.message ?? row.params.text)).length, 1);
+        const progressEdits = trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method)
+            && (platform === 'wb' ? row.params.text?.startsWith(wbReplacement) : /^Идёт замена/.test(row.params.message ?? row.params.text)));
+        assert.equal(progressEdits.filter(row => platform !== 'wb' || row.params.text === wbReplacement).length, 1);
+        if (platform === 'wb') assert.ok(progressEdits.every(({ params }, index) => params.message_id === prompt.message_id
+            && params.text === wbReplacement + '.'.repeat(index)
+            && params.reply_markup.inline_keyboard[0][0].text === '❌'));
         const markup = trace[result].params.reply_markup ?? JSON.parse(trace[result].params.keyboard ?? '{}');
         assert.deepEqual(markup.inline_keyboard ?? markup.buttons, []);
         const bell = trace.filter(row => row.method === 'sent' && row.text.startsWith('🔔⏳')).at(-1);
@@ -157,7 +189,8 @@ for (const platform of Object.keys(platforms)) {
         const { trace, dbPath } = await run(t, platform,
             'Анна 1970-01-07\n!ged dev/fixtures/fam-nodate.ged\n/4 2\n!retap\n', { LR_PARITY_REPORT_FAIL: '1' });
         const text = row => row.params?.message ?? row.params?.text ?? '';
-        assert.equal(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method) && /^Идёт замена/.test(text(row))).length, 1);
+        assert.equal(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method)
+            && (platform === 'wb' ? text(row) === wbReplacement : /^Идёт замена/.test(text(row)))).length, 1);
         assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method) && /^✅ древо:/.test(text(row))));
         assert.ok(trace.some(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
             && /запрос устарел или недоступен/i.test(row.params.event_data ?? row.params.text)));

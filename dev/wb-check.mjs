@@ -38,7 +38,7 @@ async function setup(t) {
     const cursorFile = join(dir, 'updates.json');
     const logs = [];
     const log = { log: text => logs.push(text), warn: text => logs.push(text) };
-    return { dir, logs, cursor: async () => {
+    return { dir, logs, sdkDb: () => import(pathToFileURL(join(app, 'node_modules/sdk/db.js'))), cursor: async () => {
         const db = new DatabaseSync(join(dir, 'lunarreturns.db'), { readOnly: true });
         try {
             const { bot_id: botId, offset, ownerId } = db.prepare('SELECT * FROM lr_poll_state').get();
@@ -404,10 +404,12 @@ test('WB confirms a large GEDCOM replacement, backs up and resumes queued comman
     const toast = sent.findIndex(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === 'replace');
     assert.ok(sent.some(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === 'stale' && /устарел/.test(p.text)));
     assert.equal(sent.filter(([method]) => method === 'getFile').length, 1);
-    const progress = sent.findIndex(([method, p]) => method === 'editMessageText' && p.text === 'Идёт замена древа: tree.ged');
+    const progress = sent.findIndex(([method, p]) => method === 'editMessageText' && p.text === '🧬 Идёт замена древа ⏳');
     const backup = sent.findIndex(([method]) => method === 'editMessageMedia');
     assert.ok(toast >= 0 && toast < progress && progress < backup);
-    assert.deepEqual(sent[progress][1].reply_markup, { inline_keyboard: [] });
+    assert.equal(sent[progress][1].reply_markup.inline_keyboard[0][0].text, '❌');
+    assert.ok(sent.some(([method, p]) => method === 'editMessageText' && p.message_id === sent[progress][1].message_id
+        && p.text === '🧬 Идёт замена древа ⏳.'));
     assert.match(await sent[backup][1].get('file').text(), /Анна/);
     assert.deepEqual(waits, [10000, 10000, 10000, 10000]);
     assert.equal(targets.length, 5);
@@ -537,8 +539,8 @@ test('WB keeps the old tree and the button when reading or parsing the deferred 
         return ok({ message_id: 90 });
     }, { fileContent: '# no people' });
     assert.equal(attempts, 2);
-    assert.ok(sent.some(([m, p]) => m === 'sendMessage' && /Не удалось скачать файл/.test(p.text)));
-    assert.ok(sent.some(([m, p]) => m === 'sendMessage' && /Не удалось разобрать файл/.test(p.text)));
+    assert.ok(sent.some(([m, p]) => m === 'editMessageText' && p.message_id === 80 && /Не удалось скачать файл/.test(p.text)));
+    assert.ok(sent.some(([m, p]) => m === 'editMessageText' && p.message_id === 80 && /Не удалось разобрать файл/.test(p.text)));
     assert.ok(!sent.some(([m]) => ['editMessageReplyMarkup', 'editMessageMedia'].includes(m)));
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
     try {
@@ -576,7 +578,7 @@ test('WB does not read or import a confirmed file a second time', { timeout: 150
             : Response.json({ ok: false, error_code: 400, description: 'message is not modified' }, { status: 400 });
         return ok({ message_id: 80 });
     }, { fileContent: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR' });
-    assert.equal(removals, 1);
+    assert.equal(removals, 0);
     assert.equal(sent.filter(([m]) => m === 'getFile').length, 1);
     assert.equal(sent.filter(([m, p]) => m === 'editMessageText' && /^✅ древо:/.test(p.text)).length, 1);
     assert.equal(sent.filter(([m, p]) => m === 'answerCallbackQuery' && p.text).length, 2);
@@ -662,6 +664,81 @@ test('WB accepts backup cancellation from the next poll while upload waits', { t
     assert.equal(uploads, 1);
     assert.deepEqual(toasts.slice(-2), [['4', 'Запрос устарел или недоступен'], ['5', 'Замена отменена']]);
     assert.equal((await s.cursor()).offset, 6);
+});
+
+for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from the original panel and rolls back without acknowledging pending updates`, { timeout: 15000 }, async t => {
+    const s = await setup(t);
+    const { db: sdk } = await s.sdkDb();
+    const wrote = Promise.withResolvers(), cancelSeen = Promise.withResolvers();
+    const panelReady = Promise.withResolvers(), finished = Promise.withResolvers();
+    const insert = sdk.insert.bind(sdk);
+    sdk.insert = table => {
+        const query = insert(table);
+        return { values(row) {
+            const statement = query.values(row);
+            if (row.name !== 'New person') return statement;
+            return { ...statement, async run() {
+                const result = await statement.run();
+                wrote.resolve();
+                await cancelSeen.promise;
+                return result;
+            } };
+        } };
+    };
+    const sent = [];
+    let offered, button, pollsWhileWriting = 0;
+    const tap = (update_id, data) => ({ update_id, callback_query: { id: String(update_id), from: { id: 11 }, data,
+        message: { chat: { id: 55, type: 'private' }, message_id: 80 } } });
+    const later = message(4, 'После 2000-01-07');
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, 'Анна 1970-01-07'), upload(format)]);
+            if (params.offset === 3) { await panelReady.promise; return ok([tap(3, offered)]); }
+            if (params.offset === 4) {
+                await wrote.promise;
+                assert.equal((await s.cursor()).offset, 4);
+                return ok(++pollsWhileWriting === 1 ? [later] : [later, tap(5, button)]);
+            }
+            if (params.offset === 6) {
+                await finished.promise;
+                return ok([tap(6, button)]);
+            }
+            assert.equal(params.offset, 7);
+            stop.abort();
+            return ok([]);
+        }
+        sent.push([method, params]);
+        if (method === 'getFile') return ok({ file_path: 'docs/tree.ged' });
+        if (method === 'sendMessage' && /^(?:🧬|📄) Файл/.test(params.text)) {
+            offered = params.reply_markup.inline_keyboard[0][1].callback_data;
+            panelReady.resolve();
+            return ok({ message_id: 80 });
+        }
+        if (method === 'editMessageText' && params.text === '🧬 Идёт замена древа ⏳')
+            button = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'answerCallbackQuery' && params.callback_query_id === '5') {
+            assert.equal(params.text, 'Отменяю замену');
+            assert.equal((await s.cursor()).offset, 4);
+            cancelSeen.resolve();
+        }
+        if (method === 'sendMessage' && params.text.startsWith('После')) finished.resolve();
+        if (method === 'editMessageMedia') return ok({ message_id: Number(params.get('message_id')) });
+        return ok({ message_id: params.message_id ?? 81 });
+    }, { fileContent: format === 'ged' ? '0 HEAD\n0 @I1@ INDI\n1 NAME New person\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR'
+        : '-New person 2000-01-01' });
+    assert.ok(pollsWhileWriting >= 2);
+    assert.equal(sent.filter(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === '5').length, 1);
+    assert.ok(sent.some(([method, p]) => method === 'answerCallbackQuery' && p.callback_query_id === '6'
+        && /устарел/.test(p.text)));
+    const cancellation = sent.findIndex(([method, p]) => method === 'editMessageText' && p.message_id === 80
+        && p.text === 'Замена отменена, прежнее древо цело');
+    assert.ok(cancellation > 0);
+    assert.deepEqual(sent[cancellation][1].reply_markup, { inline_keyboard: [] });
+    assert.ok(sent.findIndex(([method, p]) => method === 'sendMessage' && p.text.startsWith('После')) > cancellation);
+    assert.ok(!sent.some(([method, p]) => method === 'editMessageText' && /^✅ древо:/.test(p.text)));
+    const database = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+    try { assert.deepEqual(database.prepare('SELECT name FROM indi WHERE chat=55 ORDER BY name').all().map(row => row.name), ['Анна', 'После']); }
+    finally { database.close(); }
 });
 
 test('WB closes an active DNA export from the next poll and stops publishing files', { timeout: 15000 }, async t => {

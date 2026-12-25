@@ -22,7 +22,7 @@ import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusW
 // (волна A2): handlers берут flatSearch/flatHitKey/treeReport реэкспортом
 // ниже; правки — только в .cjs
 import { flatTreeText, subsetBranch, flatSearch, flatHitPerson, flatHitKey, treeReport, rootOf, cutLines,
-    createFlatAnnotationScope, datelessSearchLine } from './flat.cjs';
+    createFlatAnnotationScope, datelessSearchLine, flatImportCounters } from './flat.cjs';
 // реэкспорт: точки импорта handlers не менялись с волны A
 export { flatTreeText, subsetBranch, flatSearch, flatHitPerson, flatHitKey, treeReport, rootOf } from './flat.cjs';
 export { searchHead, cutLines } from './flat.cjs';
@@ -396,10 +396,10 @@ async function upsertWedding(chatId, rec, plan) {
 
 function flatWritePlan(writer) {
     const people = new Map(), named = new Map(), stubs = new Map(), dated = new Map(), families = new Map(), children = new Map();
-    const counters = { P: 0, S: 0, W: 0 };
+    const counters = flatImportCounters();
     return {
         people, named, stubs, dated, families, children, update: writer?.update,
-        next: prefix => prefix + ++counters[prefix],
+        next: counters.next,
         async person(row) {
             if (writer) await writer.insert(indi, row);
             people.set(row.xref, row);
@@ -411,7 +411,7 @@ function flatWritePlan(writer) {
         async family(row) {
             if (writer) await writer.insert(fam, row);
             families.set(row.xref, row);
-            if (row.xref.startsWith('W')) counters.W = Math.max(counters.W, Number(row.xref.slice(1)) || 0);
+            counters.family(row.xref);
         },
     };
 }
@@ -453,7 +453,7 @@ async function writeImportRows(table, rows, journal, label) {
 // Роспись самодостаточна: корень (герой ветви) — первая персона, не ребёнок
 // внутри росписи и не половина пары; его дети привязываются его семьями.
 // → { persons, fams, links, errors }
-export async function applyTree(chatId, tree, journal, cleared = false, writer) {
+export async function applyTree(chatId, tree, journal, cleared = false, writer, diagnose = !writer) {
     const plan = writer || cleared && journal?.checkpoint ? flatWritePlan(writer) : null;
     const rep = { persons: 0, fams: 0, links: 0, errors: tree.errors.map(e => ({ ...e })) };
     const sexN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].sex : null);
@@ -586,10 +586,10 @@ export async function applyTree(chatId, tree, journal, cleared = false, writer) 
     }
     // роспись без гедкома тоже восстанавливает интерактивные связи (edges) — иначе
     // /gedcom после импорта росписи .txt не видит связей
-    if (writer) {
+    if (writer && !diagnose) {
         for (const edge of missingEdges(chatId, [...plan.people.values()], plan.families.values(), plan.children.values(), []))
             await writer.insert(edges, edge);
-    } else if (plan) {
+    } else if (plan && !writer) {
         const people = [...plan.people.values()], families = [...plan.families.values()], children = [...plan.children.values()];
         await writeImportRows(indi, people, journal, 'persons');
         await writeImportRows(fam, families, journal, 'families');
@@ -600,7 +600,7 @@ export async function applyTree(chatId, tree, journal, cleared = false, writer) 
         else journal?.step('import.apply.edges');
         await restoreEdges(chatId, journal);
     }
-    if (!writer) rep.chartWarnings = await importChartWarnings(chatId, journal);
+    if (diagnose) rep.chartWarnings = await importChartWarnings(chatId, journal);
     return rep;
 }
 

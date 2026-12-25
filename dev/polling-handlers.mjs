@@ -3,7 +3,7 @@ import message from '../tgcloud/handlers/message.js';
 import callback from '../tgcloud/handlers/callback_query.js';
 import { missingWorkMessage } from '../tgcloud/lib/bot.js';
 import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib/import-timing.cjs';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay, setImmediate as yieldIO } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
@@ -29,8 +29,22 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         const card = cards.decodeCard(query?.data);
         return (cards.isCardClose(card, query?.message?.chat?.id) || ['close', 'dateless:close'].includes(query?.data)) && exports.get(panelKey(query));
     };
-    if (state) state.cancelWork = async (query, urgentOnly = false) => {
+    if (state) state.cancelWork = async (query, urgentOnly = false, importOnly = false) => {
         const work = query?.data?.startsWith?.('work:cancel:') && standalone.get(panelKey(query));
+        if (work?.importing && (!importOnly || work.writing)) {
+            const valid = Number.isSafeInteger(work.user) && work.user > 0 && query.from?.id === work.user
+                && query.data === work.button && !work.committed && !work.signal.aborted;
+            if (valid) work.controller.abort();
+            await call('answerCallbackQuery', { callback_query_id: query.id,
+                text: valid ? 'Отменяю замену' : 'Запрос устарел или недоступен' }).catch(() => {});
+            return true;
+        }
+        if (importOnly) return false;
+        if (!work && /^work:cancel:\d+:[a-f0-9]{24}$/.test(query?.data ?? '')) {
+            if (urgentOnly) return false;
+            await call('answerCallbackQuery', { callback_query_id: query.id, text: 'Запрос устарел или недоступен' }).catch(() => {});
+            return true;
+        }
         const exporting = exportToClose(query) || work;
         if (exporting) {
             const valid = Number.isSafeInteger(query.from?.id) && query.from.id > 0 && !exporting.controller.signal.aborted
@@ -113,7 +127,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             flush: () => tail,
         };
     }
-    async function publish(args, file, signal, onRetry) {
+        async function publish(args, file, signal, onRetry) {
         const body = multipart(args, file);
         for (let attempt = 1;; attempt++) {
             signal.throwIfAborted();
@@ -139,7 +153,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         const incoming = update.message ?? update.callback_query?.message;
         const thread = incoming?.message_thread_id;
         const cq = update.callback_query;
-        if (state && (cq?.data?.startsWith?.('backup:cancel:') || exportToClose(cq)
+        if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
         const card = cards.decodeCard(cq?.data);
         const dna = state && ['tree', 'foctree', 'dateless:tree', 'flat', 'focflat', 'dateless:flat'].includes(card ? cards.pollingAction(card) : cq?.data) && cq.message?.message_id > 0
@@ -147,6 +161,40 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         let dnaProgress;
         const exportSignal = dna && (state.pollSignal ? AbortSignal.any([dna.controller.signal, state.pollSignal]) : dna.controller.signal);
         let exportWork;
+        let importWork, importDots, stopImport;
+        function startImport(text) {
+            const chat = incoming.chat.id, user = cq.from?.id;
+            const controller = new AbortController();
+            const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
+            const button = `work:cancel:${user}:${randomBytes(12).toString('hex')}`;
+            const markup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
+            const target = { chat_id: chat, message_id: incoming.message_id };
+            importDots = indicator(target, text, markup, signal);
+            let lastYield = performance.now();
+            const key = panelKey(cq);
+            importWork = { importing: true, key, user, button, controller, signal,
+                open: () => call('editMessageText', { ...target, text, reply_markup: markup }),
+                show: () => importDots.show(),
+                async checkpoint(changed, force = false) {
+                    signal.throwIfAborted();
+                    if (changed) void importDots.show();
+                    if (force || performance.now() - lastYield >= 25) {
+                        await yieldIO();
+                        lastYield = performance.now();
+                        signal.throwIfAborted();
+                    }
+                },
+                async finish() {
+                    standalone.delete(key);
+                    stopImport?.();
+                    stopImport = undefined;
+                    await importDots.flush();
+                },
+            };
+            standalone.set(key, importWork);
+            stopImport = state.watchWork?.();
+            return importWork;
+        }
         let stopStandalone;
         let stopDna;
         const buildExport = async (chat, format, settings, input) => {
@@ -164,8 +212,15 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             } finally { lease.release(); }
         };
         const parseImport = async (op, text, parse) => {
+            importWork?.signal.throwIfAborted();
             if (text.length < 8192) return parse(text);
             const chat = incoming.chat.id;
+            if (importWork) {
+                const { signal } = importWork;
+                const lease = await pool.open({ manualCancel: true }, { platform, chat }, signal, text.length * 2, importWork.show);
+                try { return await lease.step(op, text); }
+                finally { lease.release(); }
+            }
             const user = (cq?.from ?? incoming.from)?.id;
             const controller = new AbortController();
             const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
@@ -203,7 +258,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             try { return await lease.step(branch ? 'branch' : publicExport ? 'export_flat' : 'flat', branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
             finally { lease.release(); }
         };
-        const context = cq && state ? { ...local, parseImport, buildFlat, async publishBackup(chat, makeFile, caption, measure) {
+        const context = cq && state ? { ...local, parseImport, buildFlat,
+            startImport: platform === 'wb' ? startImport : undefined, async publishBackup(chat, makeFile, caption, measure) {
             const id = randomBytes(12).toString('hex');
             const controller = new AbortController();
             const empty = { inline_keyboard: [] };
@@ -212,18 +268,21 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                 ...(thread > 0 ? { message_thread_id: thread } : {}),
                 ...(incoming.message_id > 0 ? { reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } } : {}),
                 reply_markup: markup });
-            if (!Number.isSafeInteger(prompt?.message_id) || prompt.message_id <= 0) return false;
+                 if (!Number.isSafeInteger(prompt?.message_id) || prompt.message_id <= 0) return false;
             const job = { controller, chat, user: cq.from?.id, message: prompt.message_id };
             backups.set(id, job);
             const target = { chat_id: chat, message_id: job.message };
             const stop = state.watchWork?.();
-            const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
+            const signal = AbortSignal.any([controller.signal, importWork?.signal ?? state.pollSignal ?? controller.signal]);
             const backupProgress = indicator(target, `${caption} ⏳`, markup, signal);
             try {
                 let file;
                 try {
                     file = await makeFile(async settings => {
-                        const lease = await openExport(chat, settings, { publicExport: false }, signal, () => backupProgress.show());
+                         const lease = await openExport(chat, settings, { publicExport: false }, signal, () => {
+                             importWork?.show();
+                             return backupProgress.show();
+                         });
                         try { return await lease.step('gedcom'); }
                         finally { lease.release(); }
                     });
@@ -243,6 +302,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                         if (signal.aborted) break;
                         await call('editMessageReplyMarkup', { ...target, reply_markup: empty }, signal, true).catch(() => {});
                         if (signal.aborted) break;
+                        importWork?.show();
                         return true;
                     } catch (err) {
                         if (signal.aborted) break;
@@ -251,14 +311,15 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                             return false;
                         }
                         console.warn('backup publish retry:', JSON.stringify({ platform, chat, attempt, code: err.code ?? null }));
+                        importWork?.show();
                         await backupProgress.show(true);
                         await wait(Math.max(10000, err.retryMs || 0), undefined, { signal }).catch(err => {
                             if (!signal.aborted) throw err;
                         });
                     }
                 }
-                if (controller.signal.aborted) await call('deleteMessage', target, undefined, true).catch(() => {});
-                return controller.signal.aborted ? 'cancelled' : false;
+                 if (controller.signal.aborted || importWork?.signal.aborted) await call('deleteMessage', target, undefined, true).catch(() => {});
+                 return controller.signal.aborted || importWork?.signal.aborted ? 'cancelled' : false;
             } finally { backups.delete(id); stop?.(); }
         }, exportSignal, activateExport: dna ? () => {
             exports.set(panelKey(cq), dna);
@@ -277,9 +338,9 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             if (method === 'getMe') return bot;
             if (method === 'getFileContent') {
                 const fileId = typeof params === 'string' ? params : params?.file_id;
-                const result = await call('getFile', { file_id: fileId });
+                const result = await call('getFile', { file_id: fileId }, importWork?.signal);
                 if (!result?.file_path) throw new BotApiError('File unavailable', 400);
-                return download(result.file_path);
+                return download(result.file_path, importWork?.signal);
             }
             const args = { ...params };
             const isExportPanel = state && update.message && method === 'sendMessage' && /^(?:🧬|🖨️|📖|-\+=)⏳$/m.test(args.text ?? '')
@@ -346,7 +407,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             const timer = cq?.id && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);
             try {
                 return await router.invoke(event, { update, local: context });
-            } finally {
+             } finally {
+                await importWork?.finish();
                 if (dna) { await dnaProgress?.flush(); exports.delete(panelKey(cq)); stopDna?.(); }
                 if (exportWork) {
                     await exportWork.progress.flush();

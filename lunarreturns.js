@@ -80,7 +80,7 @@ const { graftError } = reqLib("flat");
 // ТГ-копия напрямую из bot.js (`import … from './flat.cjs'`, как tree.cjs); правки — только в .cjs.
 const {
     flatTreeText, subsetBranch, flatSearch, flatHitPerson, flatHitKey,
-    treeReport, birthOrderReport, rootOf, cutLines, createFlatAnnotationScope } = reqLib("flat");
+    treeReport, birthOrderReport, rootOf, cutLines, createFlatAnnotationScope, flatImportCounters } = reqLib("flat");
 
 
 // ============================== ВЫВОД ==============================
@@ -276,11 +276,11 @@ function setLinkCand(link, cand) {
 // датой обновляет (только заданные поля), с другой — отдельное событие
 // (Георгий 1910 и Георгий 1963). «Имя+Имя Д» — свадьба: пара-заглушка
 // (половины без дат рождения) с marr/div
-function upsertPerson(peerId, rec) {
-    if (rec.n.includes("+")) return upsertWedding(peerId, rec);
-    const cur = q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d IS NOT NULL AND birt_d=? LIMIT 1",
-        peerId, rec.n, rec.d);
-    if (cur) {
+function upsertPerson(peerId, rec, counters, knownXref) {
+    if (rec.n.includes("+")) return upsertWedding(peerId, rec, counters);
+    const cur = knownXref === undefined ? q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d IS NOT NULL AND birt_d=? LIMIT 1",
+        peerId, rec.n, rec.d) : { xref: knownXref };
+    if (cur?.xref != null) {
         const s = [], v = [];
         const put = (col, val) => { s.push(col + "=?"); v.push(val); };
         if (rec.h !== undefined) { put("birt_h", rec.h); put("birt_m", rec.m ?? 0); }
@@ -297,9 +297,10 @@ function upsertPerson(peerId, rec) {
         if (rec.abt !== undefined) put("birt_abt", rec.abt || 0);
         if (rec.dabt !== undefined) put("deat_abt", rec.dabt || 0);
         if (s.length) qr("UPDATE indi SET " + s.join(",") + " WHERE chat=? AND xref=?", ...v, peerId, cur.xref);
-        return personRows(peerId).find(r => r.xref === cur.xref) || null;
+        const row = indiOf(peerId, cur.xref);
+        return row?.birt_d != null ? personFromRow(row) : null;
     }
-    const xref = nextIndiXref(peerId, "P");
+    const xref = counters ? counters.next('P') : nextIndiXref(peerId, "P");
     qr(`INSERT INTO indi(chat,xref,name,birt_d,birt_h,birt_m,src_h,src_m,deat_d,deat_h,deat_m,dsrc_h,dsrc_m,sex,plac,deat_plac,note,birt_abt,deat_abt)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         peerId, xref, rec.n, rec.d,
@@ -309,21 +310,22 @@ function upsertPerson(peerId, rec) {
         rec.dsrcH ?? null, rec.dsrcH !== undefined ? (rec.dsrcM ?? 0) : null,
         rec.sex ?? null, rec.plac ?? null, rec.plac2 ?? null, rec.note ?? null,
         rec.abt ?? 0, rec.dabt ?? 0);
-    return personRows(peerId).find(r => r.xref === xref) || null;
+    const row = indiOf(peerId, xref);
+    return row?.birt_d != null ? personFromRow(row) : null;
 }
 
 // заглушка-половина свадьбы: персона без даты (одна на все свадьбы с именем)
-function stubOf(peerId, name) {
+function stubOf(peerId, name, counters) {
     const cur = q1("SELECT xref FROM indi WHERE chat=? AND name=? AND birt_d IS NULL LIMIT 1", peerId, name);
     if (cur) return cur.xref;
-    const xref = nextIndiXref(peerId, "S");
+    const xref = counters ? counters.next('S') : nextIndiXref(peerId, "S");
     qr("INSERT INTO indi(chat,xref,name) VALUES(?,?,?)", peerId, xref, name);
     return xref;
 }
 function weddingByFx(peerId, fx) {
     return weddingRows(peerId).find(w => w.fx === fx) || null;
 }
-function upsertWedding(peerId, rec) {
+function upsertWedding(peerId, rec, counters) {
     const [a, b] = rec.n.split("+");
     // повторный триггер «Имя1+Имя2 Д» правит наскоро: пара — якорь (без даты),
     // так что дата свадьбы тоже правится; новая пара — новая fam-заглушка
@@ -341,8 +343,8 @@ function upsertWedding(peerId, rec) {
             return weddingByFx(peerId, r.xref);
         }
     }
-    const ha = stubOf(peerId, a), hb = stubOf(peerId, b);
-    const fx = nextFamXref(peerId, "W");
+    const ha = stubOf(peerId, a, counters), hb = stubOf(peerId, b, counters);
+    const fx = counters ? counters.next('W') : nextFamXref(peerId, "W");
     qr(`INSERT INTO fam(chat,xref,adhoc,husb,wife,marr_d,marr_abt,marr_plac,note,div_d,div_abt,div_plac) VALUES(?,?,1,?,?,?,?,?,?,?,?,?)`,
         peerId, fx, ha, hb, rec.d, rec.abt ?? 0, rec.plac ?? null, rec.note ?? null, rec.dd ?? null, rec.dabt ?? 0, rec.plac2 ?? null);
     return weddingByFx(peerId, fx);
@@ -355,20 +357,25 @@ function upsertWedding(peerId, rec) {
 // Роспись самодостаточна: корень (герой ветви) — первая персона, не ребёнок
 // внутри росписи и не половина пары; его дети привязываются его семьями.
 // → { persons, fams, links, errors } (ТГ-копия — tgcloud/lib/bot.js: applyTree)
-function applyTree(peerId, tree) {
+function applyTree(peerId, tree, cleared = false) {
     const rep = { persons: 0, fams: 0, links: 0, errors: tree.errors.map(e => ({ ...e })) };
     const sexN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].sex : null);
     const nameN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].rec.n : "");
     const usedSolo = new Set(), weddingXrefs = [], implicitXrefs = new Map();
+    const counters = cleared ? flatImportCounters() : null;
+    const dated = cleared ? new Map() : null;
+    const familyRows = () => qa("SELECT xref,husb,wife,marr_d AS marrD FROM fam WHERE chat=? ORDER BY rowid", peerId);
+    let families;
     // Every wedding consumes a distinct family; aliases are checked against spouses.
     const famForPair = (mx, fx, md, alias) => {
-        const rows = qa("SELECT xref,husb,wife,marr_d FROM fam WHERE chat=? ORDER BY rowid", peerId)
-            .map(f => ({ ...f, marrD: f.marr_d }));
+        const rows = families ?? familyRows();
         const match = familyXref(rows, mx, fx, alias, md, usedSolo);
-        const x = match || nextFamXref(peerId, "W");
+        const x = match || (counters ? counters.next('W') : nextFamXref(peerId, "W"));
         usedSolo.add(x);
         if (rows.some(f => f.xref === x)) return x;
         qr("INSERT INTO fam(chat,xref,adhoc,husb,wife) VALUES(?,?,1,?,?)", peerId, x, mx || null, fx || null);
+        families?.push({ xref: x, husb: mx || null, wife: fx || null, marrD: null });
+        counters?.family(x);
         rep.fams++;
         if (mx === null || fx === null) usedSolo.add(x);
         return x;
@@ -381,18 +388,22 @@ function applyTree(peerId, tree) {
         let x;
         if (rec.d === undefined && !rec.n.includes("+")) {
             const named = p.spouseLine ? qa("SELECT xref FROM indi WHERE chat=? AND name=?", peerId, rec.n) : [];
-            x = named.length === 1 ? named[0].xref : stubOf(peerId, rec.n);
+            x = named.length === 1 ? named[0].xref : stubOf(peerId, rec.n, counters);
             qr("UPDATE indi SET sex=?, note=COALESCE(?, note), plac=COALESCE(?, plac) WHERE chat=? AND xref=?",
                 p.sex || null, p.note || null, rec.plac ?? null, peerId, x);
             if (rec.dd || rec.dabt === DEAT_Y_ABT) qr('UPDATE indi SET deat_d=?,deat_h=?,deat_m=?,dsrc_h=?,dsrc_m=?,deat_plac=?,deat_abt=? WHERE chat=? AND xref=?',
                 rec.dd, rec.dh ?? null, rec.dm ?? null, rec.dsrcH ?? null, rec.dsrcM ?? null, rec.plac2 ?? null, rec.dabt ?? 0, peerId, x);
         } else {
-            const r = upsertPerson(peerId, Object.assign({ sex: p.sex, note: p.note }, rec));
+            const key = dated && rec.d != null && !rec.n.includes('+') ? JSON.stringify([rec.n, rec.d]) : null;
+            const r = upsertPerson(peerId, Object.assign({ sex: p.sex, note: p.note }, rec), counters,
+                key === null ? undefined : dated.get(key) ?? null);
             x = r ? r.xref : null;
+            if (key !== null && x != null) dated.set(key, x);
         }
         xr.push(x);
         if (x != null && !seen.has(x)) { seen.add(x); rep.persons++; }
     }
+    if (cleared) families = familyRows();
     for (const ch of tree.children) {
         if (ch.w != null || implicitXrefs.has(ch.o)) continue;
         const parent = tree.persons[ch.m ?? ch.f]?.rec, child = tree.persons[ch.c].rec;
@@ -407,6 +418,7 @@ function applyTree(peerId, tree) {
         qr("UPDATE fam SET marr_d=?, marr_abt=?, marr_plac=?, note=?, div_d=?, div_abt=?, div_plac=? WHERE chat=? AND xref=?",
             w.rec.d ?? null, w.rec.abt ?? 0, w.rec.plac ?? null, w.note || null,
             w.rec.dd ?? null, w.rec.dabt ?? 0, w.rec.plac2 ?? null, peerId, fxx);
+        if (families) families.find(f => f.xref === fxx).marrD = w.rec.d ?? null;
     }
     for (const ch of tree.children) {
         const cx = xr[ch.c];
@@ -685,8 +697,9 @@ function cutAndGraft(peerId, anchorKey, tree, trim = false) {
 function restoreEdges(peerId) {
     const keyOf = new Map(qa("SELECT xref,name,birt_d FROM indi WHERE chat=?", peerId)
         .filter(r => r.birt_d != null).map(r => [r.xref, r.name + " " + r.birt_d]));
-    const edgesAll = qa("SELECT p,c FROM links WHERE chat=?", peerId).map(l => ({ p: l.p, c: l.c }));
+    const edgesAll = qa("SELECT p,c FROM links WHERE chat=?", peerId);
     if (process.env.LR_DEBUG) console.error('restoreEdges peer', peerId, 'snapshot:', JSON.stringify(edgesAll));
+    const seen = new Set(edgesAll.map(({ p, c }) => JSON.stringify([p, c])));
     for (const f of qa("SELECT * FROM fam WHERE chat=? ORDER BY rowid", peerId)) {
         const kids = qa("SELECT indi FROM chil WHERE chat=? AND fam=?", peerId, f.xref)
             .map(r => r.indi).filter(x => keyOf.get(x));
@@ -694,10 +707,11 @@ function restoreEdges(peerId) {
         for (const h of [f.husb, f.wife].filter(Boolean)) {
             if (!keyOf.get(h)) continue;
             for (const k of kids) {
-                if (edgesAll.some(e => e.p === keyOf.get(h) && e.c === keyOf.get(k))) continue;
+                const parent = keyOf.get(h), child = keyOf.get(k), key = JSON.stringify([parent, child]);
+                if (seen.has(key)) continue;
                 qr("INSERT INTO links(chat,p,c,who,fam,cmid) VALUES(?,?,?,?,?,0)",
-                    peerId, keyOf.get(h), keyOf.get(k), "p", f.xref);
-                edgesAll.push({ p: keyOf.get(h), c: keyOf.get(k) });
+                    peerId, parent, child, "p", f.xref);
+                seen.add(key);
             }
         }
     }

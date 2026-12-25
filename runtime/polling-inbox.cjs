@@ -4,6 +4,7 @@ const { decodeCard } = require('../tgcloud/lib/card-buttons.cjs');
 const { createDispatcher } = require('./dispatcher.cjs');
 const { runReceiver, validateUpdates } = require('./local-bot.cjs');
 const { inboxTransaction } = require('./sqlite-inbox.cjs');
+const { setTimeout: delay } = require('node:timers/promises');
 
 function route(update) {
     const cq = update.callback_query;
@@ -14,7 +15,7 @@ function route(update) {
 
 function isWorkCancel(update) {
     const data = update.callback_query?.data;
-    return typeof data === 'string' && (/^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+|close|dateless:close)$/.test(data)
+    return typeof data === 'string' && (/^(?:backup:cancel:[a-f0-9]{24}|work:cancel:\d+(?::[a-f0-9]{24})?|close|dateless:close)$/.test(data)
         || ['close', 'dateless:close'].includes(decodeCard(data)?.action));
 }
 
@@ -45,12 +46,12 @@ function pollingInbox(db) {
     const payload = db.prepare('SELECT payload FROM lr_inbox WHERE update_id=?');
     const count = db.prepare('SELECT count(*) AS n FROM lr_inbox');
     return {
-        receive(updates, offset) {
+        receive(updates, offset, handled) {
             return inboxTransaction(db, () => {
                 let next = offset;
                 for (const update of updates) {
                     if (update.update_id < offset) continue;
-                    insert.run(update.update_id, JSON.stringify(update), route(update), Number(isWorkCancel(update)));
+                    if (!handled?.has(update.update_id)) insert.run(update.update_id, JSON.stringify(update), route(update), Number(isWorkCancel(update)));
                     next = Math.max(next, update.update_id + 1);
                 }
                 checkpoint.run(next);
@@ -109,6 +110,17 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
             }
         }
     }
+    async function previewCancels(updates, handled) {
+        // The tree transaction owns the connection; inspect only in-memory import handles.
+        for (const update of updates) {
+            if (!state.importWriting?.() || running.aborted) break;
+            if (handled.has(update.update_id) || !isWorkCancel(update)) continue;
+            if (await state.cancelWork(update.callback_query, true, true)) {
+                handled.add(update.update_id);
+                logCancel(update.callback_query);
+            }
+        }
+    }
     function launch(chat, id, action) {
         // Report fatal errors before releasing the slot for the next ready task.
         executor.launch(chat, async () => {
@@ -157,10 +169,11 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
     try {
         await runReceiver(async () => {
             const waiting = changed.promise;
-            const count = await state.isolated(inbox.count);
+            // The WB writer can be cancelled while its transaction is open; the inbox is unchanged in that case.
+            const count = state.importWriting?.() ? inbox.count() : await state.isolated(inbox.count);
             const limit = Math.min(100, buffer + (watched ? reserve : 0) - count);
             if (limit <= 0) { await waiting; return; }
-            await receive(running, limit);
+            await receive(running, limit, previewCancels);
             wake();
         }, { signal: running });
     } catch (err) { fail(err); }
@@ -181,11 +194,21 @@ function runLocalPolling({ call, state, timeout, invalidResponse,
     allowedUpdates = ['message', 'callback_query', 'my_chat_member'], ...options }) {
     const inbox = pollingInbox(state.connection);
     let offset = state.offset;
-    return runPollingInbox({ ...options, state, inbox, async receive(signal, limit) {
+    const handled = new Set();
+    return runPollingInbox({ ...options, state, inbox, async receive(signal, limit, previewCancels) {
         const updates = validateUpdates(await call('getUpdates', {
             offset, timeout, allowed_updates: allowedUpdates, limit,
         }, signal), invalidResponse);
-        offset = await state.isolated(() => inbox.receive(updates, offset));
+        if (state.importWriting?.()) {
+            await previewCancels(updates.filter(update => update.update_id >= offset), handled);
+            if (state.importWriting()) {
+                // Keep the provider offset unchanged until the batch can be persisted.
+                await delay(40, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
+                return;
+            }
+        }
+        offset = await state.isolated(() => inbox.receive(updates, offset, handled));
+        for (const id of handled) if (id < offset) handled.delete(id);
     } });
 }
 

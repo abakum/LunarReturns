@@ -570,5 +570,15 @@ function cutLines(text, budget, reserved = 0, joinReserve = true) {
     return acc;
 }
 
+function flatImportCounters() {
+    const maximum = { P: 0, S: 0, W: 0 };
+    return {
+        next: prefix => prefix + ++maximum[prefix],
+        family(xref) {
+            if (xref.startsWith('W')) maximum.W = Math.max(maximum.W, Number(xref.slice(1)) || 0);
+        },
+    };
+}
+
 module.exports = { flatTreeText, subsetBranch, parseSearchQuery, flatSearch, flatHitPerson, flatHitKey, searchHead, cutLines, datePlusYears, treeReport, birthOrderReport, rootOf, graftError,
-    createFlatAnnotationScope, datelessFocusList, datelessSearchLine, personSearchLines };
+    createFlatAnnotationScope, datelessFocusList, datelessSearchLine, personSearchLines, flatImportCounters };

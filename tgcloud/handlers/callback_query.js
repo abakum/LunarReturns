@@ -784,6 +784,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const flat = /\.ged\.txt$/i.test(row.fileName);
         const backupEnabled = Boolean(local); // Temporarily skip cloud backups for the import timing test.
         let status = 'error';
+        let work;
+        const retryMarkup = local?.startImport && deferred ? { inline_keyboard: [[{ text: 'Нет', callback_data: `doc:no:${id}` },
+            { text: 'Да', callback_data: `doc:yes:${id}` }]] } : emptyMarkup;
         try {
         journal?.checkpoints();
         await measure('ack', () => answer('идёт замена древа…'));
@@ -791,34 +794,54 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             const notice = text => api.sendMessage({ chat_id: chatId, text,
                 reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: true } });
             const readLog = local ? { step: (stage, bytes) => local.importLog(stage, { bytes }) } : journal;
+            work = local?.startImport?.('🧬 Идёт замена древа ⏳');
+            await work?.open();
+            const failed = async text => {
+                work?.signal.throwIfAborted();
+                if (!work) return notice(text);
+                await work.finish();
+                return editText(text, retryMarkup);
+            };
             let content;
             try { content = await measure('download', () => downloadDoc({ file_id: row.fileId }, !flat, readLog)); }
-            catch (error) { journal?.error(null, error); await notice('💥 Не удалось скачать файл. Прежнее древо цело.'); return; }
+            catch (error) { journal?.error(null, error); await failed('💥 Не удалось скачать файл. Прежнее древо цело.'); return; }
+            work?.signal.throwIfAborted();
+            work?.show();
             try {
                 const parse = flat ? parseTree : parseGedcom;
                 parsed = await measure('parse', () => local ? local.parseImport(flat ? 'parse_flat' : 'parse_gedcom', content, parse) : parse(content), Boolean);
-            } catch (error) { journal?.error(null, error); await notice('💥 Не удалось разобрать файл. Прежнее древо цело.'); return; }
+            } catch (error) { journal?.error(null, error); await failed('💥 Не удалось разобрать файл. Прежнее древо цело.'); return; }
+            work?.signal.throwIfAborted();
             if (!(flat ? parsed?.persons.length : parsed?.indis.length)) {
                 journal?.step('import.parse.invalid');
-                if (!local || parsed !== undefined) await notice('💥 Не удалось разобрать файл. Прежнее древо цело.');
+                if (!local || parsed !== undefined) await failed('💥 Не удалось разобрать файл. Прежнее древо цело.');
                 return;
             }
-            if ((local && !await measure('consume_panel', consumePanel, Boolean)) || !await removeRequest()) {
+            if (work) work.show();
+            else if ((local && !await measure('consume_panel', consumePanel, Boolean)) || !await removeRequest()) {
                 await notice('Запрос устарел или недоступен. Древо не изменено.');
                 return;
             }
         }
-        await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
+        work?.signal.throwIfAborted();
+        if (!work) await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
         if (!backupEnabled) journal?.step('import.backup.skipped');
         const commit = local && (run => local.replaceTree(async () => {
-            if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
+            if (work ? !await removeRequest() : !deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
-        }));
+        }, work));
         const replaceLocal = async run => {
             try { return await run(); }
             catch (err) {
                 if (!local) throw err;
+                work?.signal.throwIfAborted();
+                await work?.finish();
                 console.error('local tree replacement failed:', err.code || err.name);
+                if (work) {
+                    const pending = await local.importPanels.match(chatId, cq.message.message_id, Number(id));
+                    await measure('report', () => editText('💥 Не удалось заменить древо; прежнее древо сохранено.', pending ? retryMarkup : emptyMarkup));
+                    return;
+                }
                 await measure('report', () => editText('💥 Не удалось заменить древо; прежнее древо сохранено. Перешлите файл для новой попытки.', emptyMarkup));
             }
         };
@@ -826,9 +849,11 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         if (flat) {
             const backup = backupEnabled ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup, journal), result => result === true) : true;
             if (backup !== true) {
+                work?.signal.throwIfAborted();
+                await work?.finish();
                 journal?.step('import.backup.incomplete');
                 await measure('report', () => editText(backup === 'cancelled' ? 'Замена отменена, прежнее древо цело'
-                    : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', emptyMarkup));
+                    : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', work && backup !== 'cancelled' ? retryMarkup : emptyMarkup));
                 return;
             }
             if (backupEnabled) await journal?.checkpoint('import.backup.ready');
@@ -836,17 +861,25 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
             if (!tree) {
                 journal?.step('import.parse.invalid');
+                await work?.finish();
                 await editText('Замена отменена, прежнее древо цело', emptyMarkup);
                 return;
             }
             await journal?.checkpoint(`import.settings persons=${tree.persons.length} families=${tree.weddings.length} children=${tree.children.length}`);
             if ((await getSettings(chatId)).trim) trimImport(tree);
+            // A replacement starts with empty tables; reuse the import indexes without batching local writes.
+            const writer = local && {
+                insert: (table, row) => db.insert(table).values(row).run(),
+                update: (table, row, fields) => db.update(table).set(fields)
+                    .where(eq(table.chatId, chatId), eq(table.xref, row.xref)).run(),
+            };
             const replace = async () => {
                 await clearChatTree(chatId, journal);
-                return applyTree(chatId, tree, journal, !local);
+                return applyTree(chatId, tree, journal, !local, writer, true);
             };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
             if (!rep) return;
+            await work?.finish();
             const parts = splitText(treeReport(rep));
             await journal?.checkpoint('import.report');
             await measure('report', async () => {
@@ -863,10 +896,12 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
         const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, backupEnabled, commit || undefined, measure, local?.publishBackup, journal, { batched: !local }));
         if (!r) return;
+        work?.signal.throwIfAborted();
+        await work?.finish();
         const parts = splitText(r.head);
         if (r.ok) await journal?.checkpoint('import.report');
         await measure('report', async () => {
-            await editText(parts[0], emptyMarkup);
+            await editText(parts[0], work && !r.ok && !r.head.startsWith('Замена отменена') ? retryMarkup : emptyMarkup);
             for (const part of parts.slice(1)) await api.sendMessage({ chat_id: chatId, text: part });
         });
         status = r.ok ? 'ok' : 'error';
@@ -874,6 +909,20 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         else journal?.step('import.incomplete');
         console.log("ged replace:", data, "chat", chatId);
         return;
+        } catch (error) {
+            if (!work || work.committed) throw error;
+            if (!work.controller.signal.aborted) {
+                await work.finish();
+                if (local.pollSignal?.aborted) throw error;
+                console.error('local import failed:', error.code || error.name);
+                const pending = await local.importPanels.match(chatId, cq.message.message_id, Number(id));
+                await measure('report', () => editText('💥 Не удалось заменить древо; прежнее древо сохранено.', pending ? retryMarkup : emptyMarkup));
+                return;
+            }
+            status = 'cancelled';
+            await work.finish();
+            if (await local.importPanels.match(chatId, cq.message.message_id, Number(id))) await removeRequest();
+            await measure('report', () => editText('Замена отменена, прежнее древо цело', emptyMarkup));
         } finally { timing?.finish(status); }
     }
 

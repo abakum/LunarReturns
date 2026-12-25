@@ -63,12 +63,12 @@ const meta = 'lr_poll_state';
 const groups = 'lr_group_access';
 let sqlite;
 const transaction = new AsyncLocalStorage();
-let writing;
+let writing, interruptible;
 async function quiet() {
-    while (writing && transaction.getStore() !== writing) await writing;
+    while (writing && transaction.getStore()?.gate !== writing) await writing;
 }
 async function isolated(run) {
-    while (writing && transaction.getStore() !== writing) await writing;
+    while (writing && transaction.getStore()?.gate !== writing) await writing;
     return run();
 }
 export function openState(file, botId, loadSnapshot) {
@@ -116,15 +116,27 @@ export function openState(file, botId, loadSnapshot) {
             importPanels: guard(importPanelStore(connection)),
             isolated,
             quiet,
-            async replaceTree(run) {
+            importWriting: () => Boolean(interruptible),
+            async replaceTree(run, work) {
                 while (writing) await writing;
                 this?.pollSignal?.throwIfAborted();
+                work?.signal.throwIfAborted();
                 connection.exec('BEGIN IMMEDIATE');
                 let release;
                 writing = new Promise(resolve => { release = resolve; });
-                try { const result = await transaction.run(writing, run); connection.exec('COMMIT'); return result; }
+                interruptible = work;
+                if (work) work.writing = true;
+                try {
+                    return await transaction.run({ gate: writing, work }, async () => {
+                        const result = await run();
+                        await work?.checkpoint(false, true);
+                        connection.exec('COMMIT');
+                        if (work) work.committed = true;
+                        return result;
+                    });
+                }
                 catch (err) { connection.exec('ROLLBACK'); throw err; }
-                finally { writing = undefined; release(); }
+                finally { if (work) work.writing = false; interruptible = undefined; writing = undefined; release(); }
             }, close() { sqlite = undefined; connection.close(); } };
     } catch (err) {
         connection.close();
@@ -156,7 +168,13 @@ const fieldsOf = (t, values) => Object.entries(values).map(([key, value]) => {
     return [quote(t[columns][key].name), value?.params && typeof value.text === 'string' ? value : fragment('?', [bind(value)])];
 });
 async function changes(query, params) {
-    return isolated(() => ({ rowsAffected: sqlite.prepare(query).run(...params).changes }));
+    return isolated(async () => {
+        const work = transaction.getStore()?.work;
+        work?.signal.throwIfAborted();
+        const rowsAffected = sqlite.prepare(query).run(...params).changes;
+        if (work) await work.checkpoint(rowsAffected > 0);
+        return { rowsAffected };
+    });
 }
 const assignments = fields => fields.map(([name, value]) => `${name}=${value.text}`).join(', ');
 const parameters = fields => fields.flatMap(([, value]) => value.params);

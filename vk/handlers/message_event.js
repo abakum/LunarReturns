@@ -327,7 +327,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
             try { rep = await measure('transaction', () => transaction(() => {
                 if (!imports.consume(peerId, p.id)) throw new Error('Import request superseded');
                 clearChatTree(peerId);
-                return applyTree(peerId, tree);
+                return applyTree(peerId, tree, true);
             })); } catch (error) {
                 console.error('flat replacement:', error.message);
                 await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее древо сохранено.', emptyKeyboard));
