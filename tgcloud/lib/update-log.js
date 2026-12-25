@@ -1,4 +1,5 @@
 import { api } from 'sdk';
+import { clearImportLog, saveImportLog } from './import-journal.js';
 
 function errorCode(error) {
     const code = error?.code;
@@ -24,39 +25,53 @@ export function withUpdateLog(kind, handle) {
         const chatId = message?.chat?.id;
         const started = Date.now();
         let answered = false, stage = kind;
-        const target = {
-            chat_id: chatId,
-            ...(message?.is_topic_message && message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
-            ...(message?.message_id > 0 ? { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } } : {}),
+        const updateId = ctx?.update?.update_id ?? 0;
+        let buffer = '', active = false, startedLog = false;
+        const record = text => {
+            const line = `+${Date.now() - started}ms ${text}`;
+            buffer = (buffer + line + '\n').slice(-64000);
+            return line;
         };
         const journal = {
             answered() { answered = true; },
             step(name, size) {
                 stage = name;
-                console.log(`tgcloud ${kind} +${Date.now() - started}ms: ${name}`
-                    + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''));
+                console.log(`tgcloud ${kind} ${record(name + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''))}`);
             },
             error(name, error) {
-                console.error(`tgcloud ${kind}: ${name ?? stage}: ${errorCode(error)}`);
+                const detail = `${name ?? stage}: ${errorCode(error)}`;
+                record(`ERROR ${detail}`);
+                console.error(`tgcloud ${kind}: ${detail}`);
             },
             checkpoints() {
-                journal.checkpoint = async name => {
-                    journal.step(name);
-                    try { await api.sendMessage({ ...target, text: `Импорт +${Date.now() - started}мс: ${name}` }); }
-                    catch (error) { journal.error('import.checkpoint.delivery', error); }
-                };
+                active = true;
+                journal.checkpoint = journal.step;
+            },
+            async flush() {
+                if (!active || !buffer) return;
+                try {
+                    const text = (startedLog ? '' : `${new Date(started).toISOString()}\n`) + buffer;
+                    if (await saveImportLog(chatId, updateId, started, text, !startedLog)) startedLog = true;
+                    else active = false;
+                    buffer = '';
+                } catch (error) { console.error('tgcloud import log storage:', errorCode(error)); }
+            },
+            async clear() {
+                try { await clearImportLog(chatId); startedLog = false; }
+                catch (error) { journal.error('import.log.clear', error); }
             },
         };
         try {
             return await handle(payload, ctx, journal);
         } catch (error) {
             journal.error(null, error);
-            await journal.checkpoint?.(`ERROR ${stage}: ${errorCode(error)}`);
             if (kind === 'callback_query' && !answered) {
                 try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: 'Не удалось выполнить действие.' }); }
                 catch { /* The button may already have been answered. */ }
             }
             throw error;
+        } finally {
+            if (active) await journal.flush();
         }
     };
 }

@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const DB_FILE = process.env.LR_DEV_DB || 'dev/tg-db.json';
 const state = { tables: {} };
+const definitions = new Map();
 
 function save() {
     fs.mkdirSync(path.dirname(DB_FILE) || '.', { recursive: true });
@@ -78,6 +79,7 @@ function table(name, cols, extras) {
         t[k] = c;
     }
     if (extras) { try { extras(t); } catch { /* индексы моку не нужны */ } }
+    definitions.set(name, cols);
     return t;
 }
 
@@ -190,7 +192,39 @@ const db = {
     select, insert, update,
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
+    async all(query, params) {
+        if (!query.includes(' AS text_bytes')) throw new Error('Unsupported SQL in SDK mock');
+        const mirror = new DatabaseSync(':memory:');
+        try {
+            for (const [table, cols] of definitions) {
+                const properties = Object.keys(cols), names = Object.values(cols).map(col => col.__col);
+                mirror.exec(`CREATE TABLE ${table} (${names.join(',')})`);
+                const insert = mirror.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(',')})`);
+                for (const row of state.tables[table] ?? []) insert.run(...properties.map(key => typeof row[key] === 'boolean' ? Number(row[key]) : row[key] ?? null));
+            }
+            return mirror.prepare(query).all(params);
+        } finally { mirror.close(); }
+    },
     async run(query, params) {
+        if (query.startsWith('INSERT INTO ged_drops (chat_id, from_id, file_name, content, ts)')) {
+            patchDb ??= new DatabaseSync(':memory:');
+            patchDb.exec(`CREATE TABLE IF NOT EXISTS ged_drops (chat_id INTEGER PRIMARY KEY, from_id INTEGER,
+                file_name TEXT, content TEXT, ts INTEGER); DELETE FROM ged_drops`);
+            const list = state.tables.ged_drops ??= [];
+            const index = list.findIndex(row => row.chatId === params[':key']);
+            if (index >= 0) {
+                const { chatId, fromId, fileName, content, ts } = list[index];
+                patchDb.prepare('INSERT INTO ged_drops VALUES (?,?,?,?,?)').run(chatId, fromId, fileName, content, ts);
+            }
+            const result = patchDb.prepare(query).run(params);
+            if (result.changes) {
+                const row = { ...patchDb.prepare('SELECT chat_id AS chatId, from_id AS fromId, file_name AS fileName, content, ts FROM ged_drops').get() };
+                if (index < 0) list.push(row);
+                else list[index] = row;
+                save();
+            }
+            return { rowsAffected: result.changes };
+        }
         if (!/^DELETE FROM ged_drops WHERE chat_id=:chat AND ts=:ts AND file_name=:name\s+AND NOT EXISTS \(SELECT 1 FROM ged_import_panel WHERE chat_id=:chat\)$/.test(query))
             throw new Error('Unsupported SQL in SDK mock');
         const chatId = params[':chat'];

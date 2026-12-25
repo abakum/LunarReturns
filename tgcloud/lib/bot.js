@@ -418,8 +418,8 @@ async function writeImportRows(table, rows, journal, label) {
     const flush = async () => {
         if (!batch.length) return;
         const stage = `import.write.${label} batch=${++number} rows=${batch.length} params=${batch.length * columns.length} data_bytes=${bytes} before=${from}/${rows.length}`;
-        if (number <= 3) await journal.checkpoint(stage);
-        else journal.step(stage);
+        journal.step(stage);
+        await journal.flush();
         await db.insert(table).values(batch).run();
         from += batch.length;
         if (from === batch.length || from % (limit * 20) === 0 || from === rows.length)
@@ -1026,7 +1026,8 @@ export async function confirmPair(chatId, link, cand) {
 }
 
 // очистить древо чата (замена при импорте; настройки остаются)
-export async function clearChatTree(chatId) {
+export async function clearChatTree(chatId, journal) {
+    await journal?.clear();
     await clearDatelessViews(chatId);
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
     await db.delete(fam).where(eq(fam.chatId, chatId)).run();
@@ -2117,7 +2118,7 @@ async function uniqueImportKey(name, birtD, yearly, xref, exists) {
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
 export async function importGedcom(chatId, g, journal) {
     g = mskGedcom(g);
-    await clearChatTree(chatId);
+    await clearChatTree(chatId, journal);
     const batched = Boolean(journal?.checkpoint);
     const people = [], families = [], children = new Map(), links = [], keys = new Set();
     const insertPerson = async row => {

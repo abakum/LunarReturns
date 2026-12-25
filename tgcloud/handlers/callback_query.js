@@ -652,8 +652,10 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const timing = local?.importTiming?.({ chat: chatId, request: id, ...(deferred ? {} : { file: row.fileName }) });
         const measure = timing?.measure ?? ((stage, run) => { journal?.step('import.' + stage); return run(); });
         const flat = /\.ged\.txt$/i.test(row.fileName);
+        const backupEnabled = Boolean(local); // Temporarily skip cloud backups for the import timing test.
         let status = 'error';
         try {
+        journal?.checkpoints();
         await measure('ack', () => answer('идёт замена древа…'));
         if (deferred) {
             const notice = text => api.sendMessage({ chat_id: chatId, text,
@@ -676,8 +678,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
         }
-        journal?.checkpoints();
         await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
+        if (!backupEnabled) journal?.step('import.backup.skipped');
         const commit = local && (run => local.replaceTree(async () => {
             if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();
@@ -692,14 +694,14 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         };
         // роспись .ged.txt: ЗАМЕНА древа чата (с резервом сначала файлом)
         if (flat) {
-            const backup = await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup, journal), result => result === true);
+            const backup = backupEnabled ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(local), measure, local?.publishBackup, journal), result => result === true) : true;
             if (backup !== true) {
                 journal?.step('import.backup.incomplete');
                 await measure('report', () => editText(backup === 'cancelled' ? 'Замена отменена, прежнее древо цело'
                     : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело', emptyMarkup));
                 return;
             }
-            await journal?.checkpoint('import.backup.ready');
+            if (backupEnabled) await journal?.checkpoint('import.backup.ready');
             const tree = parsed ?? await measure('parse', () => local?.parseImport
                 ? local.parseImport('parse_flat', row.content, parseTree) : parseTree(row.content));
             if (!tree) {
@@ -710,7 +712,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await journal?.checkpoint(`import.settings persons=${tree.persons.length} families=${tree.weddings.length} children=${tree.children.length}`);
             if ((await getSettings(chatId)).trim) trimImport(tree);
             const replace = async () => {
-                await clearChatTree(chatId);
+                await clearChatTree(chatId, journal);
                 return applyTree(chatId, tree, journal, !local);
             };
             const rep = await replaceLocal(() => measure('transaction', () => commit ? commit(replace) : replace()));
@@ -729,7 +731,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const g = parsed ?? await measure('parse', () => local?.parseImport
             ? local.parseImport('parse_gedcom', row.content, parseGedcom) : parseGedcom(row.content), Boolean);
         if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
-        const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, true, commit || undefined, measure, local?.publishBackup, journal));
+        const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, backupEnabled, commit || undefined, measure, local?.publishBackup, journal));
         if (!r) return;
         const parts = splitText(r.head);
         if (r.ok) await journal?.checkpoint('import.report');

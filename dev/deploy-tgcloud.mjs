@@ -79,6 +79,13 @@ const everyBatchPaceRelease = new Map([
     ['handlers/message.js', '72abe87197d2b7460740d6918de0356573c406843267811dd74721b99dbbe390'],
     ['lib/chunk-3FF33ZKE.js', '3c263393d1969420adc6fb7d2c83ac7272637570cc2dac04c0f35562f85b6018'],
 ]);
+// Exact build of deployed revision 13 (3035f7c).
+const batchDiagnosticsRelease = new Map([
+    ['schema.js', importPanelSchemaHash],
+    ['handlers/callback_query.js', '2391a77e766152bd7192b29f3d0d47ef63037aa86f385807fecbeb577e252f8b'],
+    ['handlers/message.js', '0d3f312127a6ccf0589a48bb2d9549b73c81015c097492e7fd0dd6b7a32f06fb'],
+    ['lib/chunk-KHE4MSC2.js', '3eb373e5d38700cc9c1022e6c96b33056bd21ae5b88b5b93741c687f2991bdf0'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -92,7 +99,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
             (name === 'schema.js' && text === local.get(name)) || normalImportRelease.get(name) === sha256(text)))
         return 'import-panel-upgrade';
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');

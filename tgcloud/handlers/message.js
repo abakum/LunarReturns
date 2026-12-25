@@ -19,6 +19,7 @@ import {
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
+import { importDbStats, readImportLog } from '../lib/import-journal.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -295,6 +296,30 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     }
     const replyTo = local && message.message_id;
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+
+    if (!local && /^\/log(?:@\w+)?$/i.test(text)) {
+        const target = { chat_id: chatId,
+            ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
+            ...(message.message_id > 0 ? { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } } : {}) };
+        // In groups, avoid responding to commands explicitly addressed to a different bot.
+        if (text.includes('@') && text.split('@')[1].toLowerCase() !== (await api.getMe()).username?.toLowerCase()) return;
+        if (!await chatAdmin(message.chat, message.from?.id, journal)) {
+            await api.sendMessage({ ...target, text: 'Журнал доступен только администраторам чата.' });
+            return;
+        }
+        let log, stats;
+        try { log = await readImportLog(chatId); }
+        catch (error) { journal?.error('log.read', error); log = 'Не удалось прочитать журнал.\n'; }
+        try {
+            const rows = await importDbStats(chatId);
+            stats = ['База текущего чата: таблица | полей | строк | байт текста',
+                ...rows.map(row => `${row.name} | ${row.fields} | ${row.row_count} | ${row.text_bytes}`),
+                'Байты текста не включают служебные данные, числа и индексы SQLite.'].join('\n');
+        } catch (error) { journal?.error('log.stats', error); stats = 'Не удалось получить статистику БД.'; }
+        await api.sendDocument({ ...target, document: new InputFile(new TextEncoder().encode(log || 'Журнала импорта пока нет.\n'),
+            'log.txt', { type: 'text/plain' }), caption: stats });
+        return;
+    }
 
     const name = message.document?.file_name ?? '';
     if ((!local || local.platform === 'wb') && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
