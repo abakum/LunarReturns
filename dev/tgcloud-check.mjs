@@ -156,8 +156,9 @@ if (process.argv[2] === '--run-bundle') {
         const storedLog = id => db.select().from(gedDrops).where(eq(gedDrops.chatId, 2 ** 52 + id)).get();
         const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
         const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
-        let inputText, panel, measuring = false, expectSingleRows = false, reads = 0;
+        let inputText, panel, measuring = false, expectDirectBatches = false, reads = 0;
         let interrupted = [], forced = new Set(), restoreClock = () => {};
+        const largest = new Map();
         const writes = new Map(), labels = new Map([[indi, 'persons'], [fam, 'families'], [chil, 'children'], [edges, 'edges']]);
         const insert = db.insert.bind(db), select = db.select.bind(db);
         const update = db.update.bind(db);
@@ -169,7 +170,7 @@ if (process.argv[2] === '--run-bundle') {
         let interruptedUpdate = false;
         db.update = table => {
             const query = update(table);
-            if (!expectSingleRows || interruptedUpdate || ![indi, chil].includes(table)) return query;
+            if (!expectDirectBatches || interruptedUpdate || ![indi, chil].includes(table)) return query;
             return { set: fields => ({ where(...conditions) {
                 const statement = query.set(fields).where(...conditions);
                 return { async run() {
@@ -201,9 +202,14 @@ if (process.argv[2] === '--run-bundle') {
         db.insert = table => {
             const query = insert(table);
             return { values(rows) {
-                if (expectSingleRows) {
+                if (expectDirectBatches) {
                     assert.notEqual(table, importTaskPart, 'No staged rows during a new import');
-                    if (tables.includes(table)) assert.ok(!Array.isArray(rows), 'Cloud continuations write one row');
+                    if (tables.includes(table)) {
+                        assert.ok(Array.isArray(rows), 'Cloud continuations write directly to the destination in batches');
+                        assert.ok(rows.length <= 100 && rows.length * Object.keys(rows[0]).length <= 900);
+                        assert.ok(new TextEncoder().encode(JSON.stringify(rows)).length <= 480 * 1024);
+                        largest.set(table, Math.max(largest.get(table) ?? 0, rows.length));
+                    }
                 }
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
@@ -217,7 +223,7 @@ if (process.argv[2] === '--run-bundle') {
                     writes.set(label, { number: number + 1, count: count + rows.length });
                 }
                 const statement = query.values(rows);
-                if (expectSingleRows && tables.includes(table) && !forced.has(table)) {
+                if (expectDirectBatches && tables.includes(table) && !forced.has(table)) {
                     forced.add(table);
                     const run = statement.run;
                     statement.run = async () => {
@@ -250,7 +256,7 @@ if (process.argv[2] === '--run-bundle') {
                 forced = new Set();
                 interrupted = [];
                 interruptedUpdate = false;
-                expectSingleRows = true;
+                expectDirectBatches = true;
                 try {
                     await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
                         message: { chat: target, message_id: panel.messageId } }, false);
@@ -258,8 +264,8 @@ if (process.argv[2] === '--run-bundle') {
                         try { await runTask(pendingTasks.shift()); } finally { restoreClock(); }
                     }
                     assert.deepEqual(interrupted, tables);
-                    assert.ok(interruptedUpdate);
-                } finally { expectSingleRows = false; }
+                    if (format === 'ged') assert.ok(interruptedUpdate);
+                } finally { expectDirectBatches = false; }
             };
             for (const [i, [format, text]] of importFixtures.entries()) {
                 await post({ chat: { id: i + 10, type: 'private' }, text });
@@ -268,19 +274,27 @@ if (process.argv[2] === '--run-bundle') {
                 await post({ chat: { id: i + 40, type: 'private' }, text: '/trim1' });
                 await importFile(format, text, i + 40);
             }
+            // Exercise both limits without duplicating the large legacy fixture's I/O.
+            const medium = '-Родитель 1920-01-01\n' + Array.from({ length: 201 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
+            await importFile('ged.txt', medium, 34);
+            const direct = await snapshot(34);
+            assert.deepEqual(direct.map(rows => rows.length), [202, 1, 201, 201]);
+            assert.equal(largest.get(indi), 47);
+            assert.equal(largest.get(chil), 100);
+            assert.equal(largest.get(edges), 100);
             await db.insert(gedDrops).values({ chatId: 2 ** 52 + 30, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'ДО ИМПОРТА' }).run();
             await db.insert(gedDrops).values({ chatId: 2 ** 52 + 31, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'Соседний чат' }).run();
-            // The legacy cloud route retains batching; new panels use the same writer as WB.
+            // Legacy and new routes both write directly, but use different continuation formats.
             await db.insert(gedDrops).values({ chatId: 30, fromId: from.id, fileName: 'legacy.ged.txt', content: large, ts: Date.now() }).run();
             measuring = true;
             await deliver(callback, 'callback_query', { id: 'legacy-large', from, data: 'ged:rep', message: { chat: { id: 30, type: 'private' }, message_id: 123 } });
             measuring = false;
-            const [people, families, children, edges] = await snapshot(30);
+            const [people, families, children, links] = await snapshot(30);
             assert.equal(people.length, 5257);
             assert.equal(people.at(-1).name, nameAt(5255));
             assert.equal(families.length, 1);
             assert.equal(children.length, 5256);
-            assert.equal(edges.length, 5256);
+            assert.equal(links.length, 5256);
             assert.ok(reads < 40, `Expected bounded table reads, got ${reads}`);
             const totalBatches = [...writes.values()].reduce((sum, batch) => sum + batch.number, 0);
             assert.ok(totalBatches < 400);
@@ -514,13 +528,13 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = true;
             try { await runTask(write); } finally { restoreClock(); failEnqueue = false; }
             await runTask(write); // An obsolete step cannot write again.
-            assert.deepEqual(await people(), ['Анна']);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('import:resume:'));
             assert.ok(resume);
             await tap(resume, 0);
             assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             const resumed = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
-            assert.match(resumed.content, /phase=write cursor=1[\s\S]+import\.done/);
+            assert.match(resumed.content, /phase=write cursor=4[\s\S]+import\.done/);
             await command('/rm gedcom');
             await command('Прежний 1940-01-01');
             panel = await offer();
@@ -529,11 +543,11 @@ if (process.argv[2] === '--run-bundle') {
             mode = 'committed-without-reply';
             await assert.rejects(runTask(pendingTasks.shift()), /SQLITE_IOERR/);
             mode = undefined;
-            assert.deepEqual(await people(), ['Анна']);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             const lock = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chat.id)).get();
             const progress = JSON.parse(lock.progress);
             assert.equal(progress.cursor, 0);
-            assert.deepEqual(progress.pending, { kind: 'insert', table: 'indi', identity: ['P1'] });
+            assert.deepEqual(progress.pending, { kind: 'batch', table: 'indi', identities: [['P1'], ['P2'], ['P3'], ['P4']] });
             await db.update(importTaskState).set({ progress: JSON.stringify({ ...progress, started: Date.now() - 60001 }) })
                 .where(eq(importTaskState.chatId, chat.id)).run();
             await command('Параллельная запись 1960-01-01');
@@ -770,7 +784,7 @@ if (process.argv[2] === '--run-bundle') {
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).runtime_journal.find(row => row.chatId === 1);
-        assert.match(stored.content, /ERROR import\.write\.indi row=1: SQLITE_FULL/);
+        assert.match(stored.content, /ERROR import\.write\.indi batch from=1 rows=4: SQLITE_FULL/);
         assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.write\.indi/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);

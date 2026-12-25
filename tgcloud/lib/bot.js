@@ -2356,7 +2356,7 @@ export async function importGedcom(chatId, g, journal, batched = false, writer) 
             if (writer) {
                 if (!familyRefs.has(fx)) continue;
                 const child = children.get(JSON.stringify([fx, c]));
-                await writer.update(chil, { chatId, fam: fx, indi: c }, { adopted: true }, !child);
+                await writer.update(chil, child ?? { chatId, fam: fx, indi: c }, { adopted: true }, !child);
                 if (child) child.adopted = true;
                 continue;
             }

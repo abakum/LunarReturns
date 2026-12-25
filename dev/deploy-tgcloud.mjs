@@ -148,6 +148,15 @@ const continuationRelease = new Map([
     ['lib/chunk-YC767HWY.js', '93759d4726bf55f6fd4f43e2562b1133ce111e15e408ff191dc11d1fd9d2524c'],
 ]);
 
+// Exact build of deployed revision 24 (4cfbea3).
+const wbRowImportRelease = new Map([
+    ['schema.js', continuationRelease.get('schema.js')],
+    ['handlers/callback_query.js', 'a6e49bbc871f367cfd5896a140d5e53bb590c966c1f7cf4f25daf6a6c8d3c741'],
+    ['handlers/message.js', 'aa326ba545ac86041e36409b5c078dfa4dac01a12b50c5b9e6818f2939a001a2'],
+    ['tasks/importTree.js', 'e93c684a7cc106f31375cca993b2f7165222b286f3eee950d26c1d478439e246'],
+    ['lib/chunk-VGTQLFOW.js', 'a08812299b6923ddd3dba6df637264bfe338739c27857969d58c0baaf029a8b8'],
+]);
+
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
         'Set TGCLOUD_TOKEN and matching TGCLOUD_APP_ID for the test app');
@@ -166,7 +175,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
         }
     }
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease, importCheckpointRelease, deleteGedcomDiagnosticsRelease, continuationRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease, importCheckpointRelease, deleteGedcomDiagnosticsRelease, continuationRelease, wbRowImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
