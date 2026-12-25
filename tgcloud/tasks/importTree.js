@@ -20,19 +20,21 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
             await notify(text);
         }
     };
+    journal.checkpoints(true);
     journal.step('import.task.start');
+    await journal.checkpoint('import.panel.read');
     const row = await cloudImportPanels.match(chatId, panelId, sourceId);
-    if (!row) return;
-    journal.checkpoints();
+    if (!row) { journal.step('import.panel.stale'); return; }
     const flat = /\.ged\.txt$/i.test(row.fileName);
     let content, parsed;
+    await journal.checkpoint('import.download.start');
     try { content = await downloadDoc({ file_id: row.fileId }, !flat, journal); }
     catch (error) {
         journal.error(null, error);
         await notify('💥 Не удалось скачать файл. Прежнее древо цело.');
         return;
     }
-    journal.step('import.parse');
+    await journal.checkpoint('import.parse');
     try {
         parsed = flat ? parseTree(content) : parseGedcom(content);
     } catch (error) {
@@ -47,25 +49,30 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
     }
 
     let consumed = false;
-    const measure = (stage, run) => { journal.step('import.' + stage); return run(); };
+    const measure = async (stage, run) => {
+        await journal.checkpoint('import.' + stage);
+        return run();
+    };
     try {
-        journal.step('import.settings');
+        await journal.checkpoint('import.settings');
         if ((await getSettings(chatId)).trim) trimImport(parsed);
-        journal.step('import.legacy.clear');
+        await journal.checkpoint('import.legacy.clear');
         await cloudImportPanels.clearLegacy(chatId);
-        journal.step('import.panel.consume');
-        if (!await cloudImportPanels.remove(chatId, panelId, sourceId)) return;
+        await journal.checkpoint('import.panel.consume');
+        if (!await cloudImportPanels.remove(chatId, panelId, sourceId)) { journal.step('import.panel.stale'); return; }
         consumed = true;
+        journal.step('import.panel.consumed');
+        await journal.checkpoint('import.progress');
         await showResult('Идёт замена древа: ' + row.fileName);
         let head, done = 'import.done';
         if (flat) {
             const saved = await measure('backup_total', () => sendTreeBackup(chatId, true, measure, undefined, journal));
             if (saved !== true) {
+                await journal.checkpoint('import.incomplete');
                 await showResult('💥 Не удалось выложить резерв — замена отменена, прежнее древо цело');
-                journal.step('import.incomplete');
                 return;
             }
-            journal.step('import.backup.ready');
+            await journal.checkpoint('import.backup.ready');
             await clearChatTree(chatId, journal);
             const rep = await applyTree(chatId, parsed, journal);
             head = treeReport(rep);
@@ -74,18 +81,20 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
             const result = await replaceWithGedcom(chatId, parsed, true, undefined, measure, undefined, journal,
                 { documentOnly: true });
             if (!result.ok) {
+                await journal.checkpoint('import.incomplete');
                 await showResult(result.head);
-                journal.step('import.incomplete');
                 return;
             }
             head = result.head;
         }
-        journal.step('import.report');
+        await journal.checkpoint('import.report');
         const [first, ...rest] = splitText(head);
         await showResult(first);
         for (const part of rest) await api.sendMessage({ ...target, text: part });
         journal.step(done);
     } catch (error) {
+        journal.error(null, error);
+        await journal.flush();
         try {
             if (consumed) await showResult('💥 Импорт не завершён. Подробности: /log.');
             else await notify('💥 Не удалось начать импорт. Прежнее древо цело. Подробности: /log.');

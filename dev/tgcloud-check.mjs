@@ -224,7 +224,7 @@ if (process.argv[2] === '--run-bundle') {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
         const large = new TextEncoder().encode(longText);
         let mode, pendingRace;
-        const { gedDrops, gedImportPanel, indi } = await import(new URL('schema.js', bundle));
+        const { gedDrops, gedImportPanel, indi, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const insert = db.insert.bind(db);
         await insert(gedDrops).values({ chatId: chat.id, fileName: 'old.ged.txt', content: '-Старая заявка 1940-01-01', fromId: from.id, ts: Date.now() }).run();
@@ -255,6 +255,8 @@ if (process.argv[2] === '--run-bundle') {
         const doc = { file_id: 'large', file_name: 'probe.ged.txt' };
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') {
+                const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
+                assert.match(saved.content, /import\.task\.queued[\s\S]+import\.task\.start[\s\S]+import\.download\.start/);
                 trace.push({ method, fileId: params });
                 if (mode === 'no-read') throw new BotApiError('private file_id', 400);
                 if (mode === 'invalid') return new TextEncoder().encode('# empty');
@@ -269,8 +271,11 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
             }
-            if (params.document?.filename.endsWith('-old.ged') && mode === 'no-backup')
-                throw new BotApiError('Backup unavailable', 403);
+            if (params.document?.filename.endsWith('-old.ged')) {
+                const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
+                assert.match(saved.content, /import\.panel\.consumed[\s\S]+import\.backup_check[\s\S]+import\.backup_build[\s\S]+import\.backup\.built[\s\S]+import\.backup_upload_publish/);
+                if (mode === 'no-backup') throw new BotApiError('Backup unavailable', 403);
+            }
             assert.ok(!params.text?.includes('Резерв прежнего древа (текстом)'), 'Do not fall back to a text backup');
             return { message_id: messageId };
         }, async () => {
@@ -560,6 +565,7 @@ if (process.argv[2] === '--run-bundle') {
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).runtime_journal.find(row => row.chatId === 1);
         assert.match(stored.content, /ERROR import\.apply\.persons total=4: SQLITE_FULL/);
+        assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.apply\.persons/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
         assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));

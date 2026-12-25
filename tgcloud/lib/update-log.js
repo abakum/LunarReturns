@@ -44,8 +44,11 @@ export function withUpdateLog(kind, handle) {
                 record(`ERROR ${detail}`);
                 console.error(`tgcloud ${kind}: ${detail}`);
             },
-            checkpoints() {
-                journal.checkpoint = journal.step;
+            checkpoints(durable = false) {
+                journal.checkpoint = durable ? async name => {
+                    journal.step(name);
+                    await journal.flush();
+                } : journal.step;
             },
             async flush() {
                 if (!buffer) return;

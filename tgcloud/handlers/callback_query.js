@@ -650,6 +650,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             return;
         }
         if (deferred && !local) {
+            journal.step('import.confirmed');
             journal.step('import.task.enqueue');
             await answer('запускаю импорт…');
             const message = cq.message;
@@ -664,6 +665,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
             journal.step('import.task.queued');
+            await journal.flush();
             await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.' });
             return;
         }

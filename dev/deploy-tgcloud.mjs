@@ -102,6 +102,14 @@ const importTaskRelease = new Map([
     ['tasks/importTree.js', '60b0e97f1e1d4968202379ce016cb03b90ba9aa6a165c3a95fc3d29b247455e9'],
 ]);
 const runtimeJournalSchemaHash = '83747ac491986e2625a79bd4cae7c4aee4d1f37a88c26b0e93d56cfdb305ac32';
+// Exact build of deployed revision 17 (8e2c4e9).
+const wbAlignedImportRelease = new Map([
+    ['schema.js', runtimeJournalSchemaHash],
+    ['handlers/callback_query.js', '1d39e9ddf7c53732359f7fd1778d0e7bca920fd887c463498849199354fc9296'],
+    ['handlers/message.js', 'ed1d9388cbacea00e10926e3de7ae9cc64f44a3f8a5422fb6d8ef41af2dcf961'],
+    ['tasks/importTree.js', '89674b9d2ea10a546713ecb8cc931b982ea8938ee626adb57e7bdfe2c0f5b37b'],
+    ['lib/chunk-GHBLZWVX.js', 'd134d155b2e28ce0906d02a7d77ecdf0a29fbd64148ecce69bb601eefae247a2'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -119,7 +127,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
         }
     }
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');

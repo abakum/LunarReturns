@@ -572,7 +572,7 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
     } else {
         if (journal?.checkpoint) await journal.checkpoint(`import.apply.edges children=${rep.links}`);
         else journal?.step('import.apply.edges');
-        await restoreEdges(chatId);
+        await restoreEdges(chatId, journal);
     }
     rep.chartWarnings = await importChartWarnings(chatId, journal);
     return rep;
@@ -828,10 +828,13 @@ export async function cutAndGraft(chatId, anchorKey, tree, trim = false) {
 // детьми — по ребру на каждого реального родителя-половину; ребро
 // (родитель → ребёнок) уже есть где-либо в чате — не дублируем
 // (ВК-копия: lunarreturns.js, restoreEdges)
-async function restoreEdges(chatId) {
+async function restoreEdges(chatId, journal) {
     const families = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
-    for (const edge of missingEdges(chatId, await indiRows(chatId), families, await chilRows(chatId), await edgeRows(chatId)))
+    let written = 0;
+    for (const edge of missingEdges(chatId, await indiRows(chatId), families, await chilRows(chatId), await edgeRows(chatId))) {
         await db.insert(edges).values(edge).run();
+        if (journal?.checkpoint && ++written % 500 === 0) await journal.checkpoint(`import.apply.edges written=${written}`);
+    }
 }
 
 function* missingEdges(chatId, rows, families, children, existing) {
@@ -1026,12 +1029,14 @@ export async function confirmPair(chatId, link, cand) {
 
 // очистить древо чата (замена при импорте; настройки остаются)
 export async function clearChatTree(chatId, journal) {
+    await journal?.checkpoint?.('import.clear.start');
     await journal?.clear();
     await clearDatelessViews(chatId);
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
     await db.delete(fam).where(eq(fam.chatId, chatId)).run();
     await db.delete(chil).where(eq(chil.chatId, chatId)).run();
     await db.delete(edges).where(eq(edges.chatId, chatId)).run();
+    await journal?.checkpoint?.('import.clear.done');
 }
 
 export const isDatelessView = row => row?.pkey?.startsWith('dateless:[') && row.pkey.endsWith(']');
@@ -2315,20 +2320,28 @@ export async function importGedcom(chatId, g, journal, batched = false) {
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
 export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal) {
-    if (!(await indiRows(chatId)).length) return true;
+    if (!(await measure('backup_check', () => indiRows(chatId))).length) {
+        await journal?.checkpoint?.('import.backup.empty');
+        return true;
+    }
     const base = fileBaseOf("Гедком-древо чата");
     const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
     if (publish) return measure('backup_panel', () => publish(chatId, async build => asFile(await measure('backup_build', async () =>
         build(await getSettings(chatId)))), '🧬 Резерв прежнего древа', measure), result => result === true);
     const g = await measure('backup_build', () => gedcomText(chatId));
     const document = asFile(g);
+    await journal?.checkpoint?.('import.backup.built');
     try {
         const sent = await measure('backup_upload_publish', () => api.sendDocument({
             chat_id: chatId,
             document,
             caption: "🧬 Резерв прежнего древа",
         }), result => !documentOnly || Number.isSafeInteger(result?.message_id) && result.message_id > 0);
-        if (!documentOnly || Number.isSafeInteger(sent?.message_id) && sent.message_id > 0) return true;
+        if (!documentOnly || Number.isSafeInteger(sent?.message_id) && sent.message_id > 0) {
+            await journal?.checkpoint?.('import.backup.sent');
+            return true;
+        }
+        await journal?.checkpoint?.('import.backup.unconfirmed');
     } catch (e) {
         journal?.error('import.backup.upload', e);
         console.error("backup upload:", e.message);
