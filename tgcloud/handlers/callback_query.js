@@ -182,10 +182,16 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         return;
     }
 
+    const deleteStage = !ctx?.local && (data === 'del' || data === 'del:yes') ? async name => {
+        journal.step('delete.' + name);
+        await journal.flush();
+    } : undefined;
     if (data === "del" || data === "del:yes" || deleteTap) {
         // 🗑 в групповом чате — только админ (кнопка висит на сообщении в чате,
         // нажать может любой участник); в личке chatAdmin всегда true
+        await deleteStage?.(data === 'del' ? 'prompt.permissions' : 'confirm.permissions');
         if (!(await chatAdmin(cq.message.chat, cq.from?.id, journal))) {
+            await deleteStage?.('denied');
             await answer("только владелец");
             return;
         }
@@ -218,8 +224,10 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
 
     if (data === "del") {
         // список подтверждения — по полной дате ГГГГ-ММ-ДД (🔔 — по ММ-ДД)
+        await deleteStage?.('prompt.list');
         const list = await upcomingText(chatId, true);
         if (!list) {
+            await deleteStage?.('prompt.empty');
             if (!isHelp) await editText("Событий нет", cq.message.reply_markup);
             await answer("Событий нет");
             return;
@@ -238,6 +246,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 { text: "❌ отмена", callback_data: `del:no${suffix}` },
             ]]
         };
+        await deleteStage?.(full.length > 4000 ? 'prompt.document' : 'prompt.edit');
         if (full.length > 4000) {
             // список — .txt (не древо); голова + ✂️⏳, весь список — файлом
             // ответом на это же сообщение, потом ⏳ снят (✂️ остаётся)
@@ -246,26 +255,39 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }))) return;
             await tailDoc(NOT_FOR_GRAFT + "\n" + full, full.split("\n")[0], ".txt",
                 NOT_FOR_GRAFT + "\n" + full.split("\n")[0] + "\n✂️", delKb);
+            journal?.step('delete.prompt.done');
             return;
         }
         await editText(full, delKb);
+        journal?.step('delete.prompt.done');
         return;
     }
 
     if (data === "del:yes") {
         // глобальное удаление: древо чата (персоны/свадьбы/связи/семьи) целиком,
         // настройки остаются; как в VK: HELP и клавиатура возвращаются
+        if (deleteStage) await answer('удаляю события…');
         const remove = async () => {
             if (deleteTap && !await localDelete.consume(chatId, deleteTap[2])) throw new Error('Delete request superseded');
-            const count = (await items()).length;
-            await clearChatTree(chatId);
+            if (!deleteStage) {
+                const count = (await items()).length;
+                await clearChatTree(chatId);
+                return count;
+            }
+            await deleteStage('count.persons');
+            const people = await personRows(chatId);
+            await deleteStage('count.weddings');
+            const count = people.length + (await weddingRows(chatId)).length;
+            await clearChatTree(chatId, undefined, deleteStage);
             return count;
         };
         const n = deleteTap ? await ctx.local.replaceTree(remove) : await remove();
+        await deleteStage?.(`report count=${n}`);
         await editText("Удалено событий: " + n + "\n" + helpText(await getSettings(chatId), Boolean(ctx?.local)),
             await startMarkup(cq.message.chat, await chatAdmin(cq.message.chat, cq.from?.id, journal),
                  chatId, await getSettings(chatId), Boolean(cards)));
-        await answer("🗑 События чата удалены");
+        if (!deleteStage) await answer("🗑 События чата удалены");
+        journal?.step('delete.done');
         return;
     }
 

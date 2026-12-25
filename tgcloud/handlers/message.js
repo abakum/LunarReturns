@@ -10,7 +10,7 @@ import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMA
     CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch } from '../lib/text.cjs';
 import {
     helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
-    recordOf, recordShownOf, recordByXref, replaceWithGedcom,
+    recordOf, recordShownOf, recordByXref, replaceWithGedcom, clearChatTree,
     linkPairs, personRows, weddingRows, sendGedcom, sendViewer, sendPdf, focusHead, focusMarkup,
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
     editTrigger, hasTree, NOT_FOR_GRAFT,
@@ -297,6 +297,30 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     const replyTo = local && message.message_id;
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
 
+    const removeGedcom = !local && /^\/rm(?:@(\w+))?\s+gedcom$/i.exec(text);
+    if (removeGedcom) {
+        const target = { chat_id: chatId, ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) };
+        const trace = async stage => { journal.step('delete.command.' + stage); await journal.flush(); };
+        await trace('permissions');
+        if (removeGedcom[1] && removeGedcom[1].toLowerCase() !== (await api.getMe()).username?.toLowerCase()) return;
+        if (!await chatAdmin(message.chat, message.from?.id, journal)) {
+            journal.step('delete.command.denied');
+            await api.sendMessage({ ...target, text: 'Удалять древо могут только администраторы чата.' });
+            return;
+        }
+        try { await clearChatTree(chatId, undefined, trace); }
+        catch (error) {
+            journal.error(null, error);
+            await journal.flush();
+            await api.sendMessage({ ...target, text: 'Не удалось завершить очистку древа. Подробности: /log.' });
+            return;
+        }
+        await trace('report');
+        await api.sendMessage({ ...target, text: 'Древо чата удалено.' });
+        journal.step('delete.command.done');
+        return;
+    }
+
     if (!local && /^\/log(?:@\w+)?$/i.test(text)) {
         const target = { chat_id: chatId,
             ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
@@ -476,6 +500,10 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     }
 
     const exportCommand = TREE_EXPORT_COMMAND.exec(text);
+    const gedcomStage = journal && exportCommand?.[1].toLowerCase() === 'gedcom' ? async stage => {
+        journal.step('export.gedcom.' + stage);
+        await journal.flush();
+    } : undefined;
     const bm = BELL_COMMAND.exec(text);
     const scopedCommand = start || text === "/" || exportCommand || bm
         || /^\/links(?:@\S+)?$/i.test(text)
@@ -485,6 +513,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
         || (text.split(/\r?\n/).length === 1 && parseTrigger(text)));
     let resolved = null;
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
+        await gedcomStage?.('resolve');
         resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
         if (resolved?.d == null) resolved = null;
@@ -577,6 +606,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
         const reply = message.reply_to_message;
         const radius = !exportCommand[2] && resolved?.cardRadius || exportReplyRadius(exportCommand[2], reply?.from?.is_bot ? reply.text : null);
         if (resolved) {
+            await gedcomStage?.('focus.persons');
             const rows = await personRows(chatId);
             const skey = resolved.n + ' ' + resolved.d;
             const hero = rows.find(r => r.n + ' ' + r.d === skey);
@@ -584,6 +614,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
                 await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
                 return;
             }
+            await gedcomStage?.('focus.links');
             const pairs = await linkPairs(chatId), spouses = await focusSpousePairs(chatId);
             const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
@@ -601,7 +632,9 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
             console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
-        if (!(await hasTree(chatId))) {
+        await gedcomStage?.('check');
+        if (!(await hasTree(chatId, gedcomStage))) {
+            await gedcomStage?.('empty');
             await api.sendMessage({ chat_id: chatId, text: "связей пока нет" });
             return;
         }
@@ -616,7 +649,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
         await sendGedcom(chatId, undefined, "Древо чата", message, null, null, local, journal);
         return;
         } catch (e) {
-            journal?.error('export', e);
+            journal?.error(gedcomStage ? null : 'export', e);
             console.error('tree export:', e.message);
             await api.sendMessage({ chat_id: chatId, text: 'Не удалось подготовить файл.' });
             return;

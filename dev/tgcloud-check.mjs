@@ -36,6 +36,7 @@ if (process.argv[2] === '--run-bundle') {
     const panels = process.argv[3] === '--panels';
     const legacy = process.argv[3] === '--legacy';
     const batches = process.argv[3] === '--batches';
+    const deleteGedcom = process.argv[3] === '--delete-gedcom';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -91,7 +92,62 @@ if (process.argv[2] === '--run-bundle') {
             where: () => ({ get: async () => { throw new Error('SQLITE_BUSY: private SQL'); } }),
         } : select().from(table) } : select(...fields);
     }
-    if (batches) {
+    if (deleteGedcom) {
+        const { eq } = await import('./sdk-mock/db.js');
+        const { indi, fam, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const log = async id => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, id)).get())?.content ?? '';
+        let failDelete = false, failRead = false, exportSeen = false;
+        const select = db.select.bind(db);
+        db.select = (...args) => ({ from(table) {
+            if (table === fam && failRead) throw new Error('SQLITE_FULL');
+            return select(...args).from(table);
+        } });
+        const del = db.delete.bind(db);
+        db.delete = table => ({ where(...conds) {
+            const run = del(table).where(...conds);
+            if (table !== indi) return run;
+            return { async run() {
+                assert.match(await log(1), /delete\.(command\.)?clear\.indi\n$/);
+                if (failDelete) throw new Error('SQLITE_BUSY');
+                return run.run();
+            } };
+        } });
+        await withBotApi(async (method, params) => {
+            trace.push({ method, params });
+            if (method === 'getChatMember') return { status: 'member' };
+            if (method === 'editMessageMedia') {
+                assert.match(await log(1), /export\.gedcom\.read\.indi[\s\S]+export\.gedcom\.read\.chil[\s\S]+export\.gedcom\.read\.fam[\s\S]+export\.gedcom\.built bytes=\d+[\s\S]+export\.gedcom\.upload\n$/);
+                exportSeen = true;
+            }
+            return { message_id: 100 + trace.length };
+        }, async () => {
+            const tap = data => deliver(callback, 'callback_query', { id: data, from, data, message: { chat, message_id: 35 } });
+            await command(tree);
+            await command('/gedcom');
+            assert.ok(exportSeen);
+            assert.match(await log(1), /export\.gedcom\.sent/);
+            failRead = true;
+            await command('/gedcom');
+            failRead = false;
+            assert.match(await log(1), /ERROR export\.gedcom\.check\.fam: SQLITE_FULL/);
+            await tap('del');
+            assert.ok(trace.some(row => row.params.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'del:yes'));
+            failDelete = true;
+            await assert.rejects(tap('del:yes'), /SQLITE_BUSY/);
+            assert.match(await log(1), /ERROR delete\.clear\.indi: SQLITE_BUSY/);
+            failDelete = false;
+            await tap('del:yes');
+            assert.match(await log(1), /delete\.clear\.done[\s\S]+delete\.report[\s\S]+delete\.done/);
+            assert.equal(await db.$count(indi), 0);
+            await command(tree);
+            await post({ chat: { id: -1, type: 'supergroup' }, text: '/rm gedcom' });
+            assert.match(await log(-1), /delete\.command\.denied/);
+            assert.equal(await db.$count(indi), 3);
+            await command('/rm gedcom');
+            assert.equal(await db.$count(indi), 0);
+            assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
+        });
+    } else if (batches) {
         const { indi, fam, chil, edges, gedDrops, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const tables = [indi, fam, chil, edges];
@@ -425,6 +481,13 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud traces GEDCOM and tree clearing, including /rm gedcom', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-delete-gedcom-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--delete-gedcom'], {
+            cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+    });
     test('built tgcloud opens the exact card of a person without a date', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-dateless-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -110,6 +110,14 @@ const wbAlignedImportRelease = new Map([
     ['tasks/importTree.js', '89674b9d2ea10a546713ecb8cc931b982ea8938ee626adb57e7bdfe2c0f5b37b'],
     ['lib/chunk-GHBLZWVX.js', 'd134d155b2e28ce0906d02a7d77ecdf0a29fbd64148ecce69bb601eefae247a2'],
 ]);
+// Exact build of deployed revision 18 (e16a6be).
+const importCheckpointRelease = new Map([
+    ['schema.js', runtimeJournalSchemaHash],
+    ['handlers/callback_query.js', 'ff427d9c2aea8268f60838bf638f9714c44ebb8bc16f8e64c244c4d2d81a6bc1'],
+    ['handlers/message.js', '72ae45357731773e77dd6d4071fb963e8c66da787c4e9aa292c80631d77f506b'],
+    ['tasks/importTree.js', '3d61dc3a086a7cc7f13219243484672e5ab233194d690ccd514e090df292167e'],
+    ['lib/chunk-RZQXOHVV.js', '940ff4b3965eca2133360a6959c68d7c54e0c6369703ff6857c781de5ce975ab'],
+]);
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -127,7 +135,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
         }
     }
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease, importCheckpointRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');

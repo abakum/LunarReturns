@@ -216,9 +216,12 @@ export async function recordByXref(chatId, xref, kind) {
 // есть ли древо чата как структура (fam с хоть одной половиной или хоть
 // один ребёнок в fam): гейт выгрузки 🧬/.ged — численность связей «Имя Д»
 // (edges) для бездатных древ всегда ноль, хотя выгрузка по xref работает
-export async function hasTree(chatId) {
+export async function hasTree(chatId, trace) {
+    await trace?.('check.fam');
     const fam = (await famRowsOf(chatId)).some(f => f.husb !== null || f.wife !== null);
-    return fam || (await chilRows(chatId)).length > 0;
+    if (fam) return true;
+    await trace?.('check.chil');
+    return (await chilRows(chatId)).length > 0;
 }
 export async function keyOfXref(chatId, xref) {
     const i = await getIndi(chatId, xref);
@@ -1028,14 +1031,20 @@ export async function confirmPair(chatId, link, cand) {
 }
 
 // очистить древо чата (замена при импорте; настройки остаются)
-export async function clearChatTree(chatId, journal) {
+export async function clearChatTree(chatId, journal, deleteStage) {
     await journal?.checkpoint?.('import.clear.start');
     await journal?.clear();
+    await deleteStage?.('clear.views');
     await clearDatelessViews(chatId);
+    await deleteStage?.('clear.indi');
     await db.delete(indi).where(eq(indi.chatId, chatId)).run();
+    await deleteStage?.('clear.fam');
     await db.delete(fam).where(eq(fam.chatId, chatId)).run();
+    await deleteStage?.('clear.chil');
     await db.delete(chil).where(eq(chil.chatId, chatId)).run();
+    await deleteStage?.('clear.edges');
     await db.delete(edges).where(eq(edges.chatId, chatId)).run();
+    await deleteStage?.('clear.done');
     await journal?.checkpoint?.('import.clear.done');
 }
 
@@ -1320,7 +1329,7 @@ export function splitText(text, MAX = 4000) {
 // у бездатных половин ключа нет, и семьи разных жён одного мужа сливаться
 // не должны). keys — необязательный набор персон: фрагмент только по ним (для
 // сообщений-связей)
-export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot) {
+export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace) {
     const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     const gdate = d => { const [y, mo, dd] = d.split("-").map(Number); return dd + " " + MON[mo - 1] + " " + y; };
     // хвост-метка заглушки «Имя ~xref» живёт в БД для уникальности ключей
@@ -1343,6 +1352,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
     const hasKeys = Array.isArray(keys) && keys.length > 0;
     const source = privacy && exportRows.get(snapshot);
     if (privacy && !source) throw new Error('Export snapshot is missing.');
+    await trace?.(source ? 'snapshot.ready' : 'read.indi');
     const people = source?.people ?? (await indiRows(chatId)).sort((a, b) => a.id - b.id);
     const byXref = new Map(people.map(r => [r.xref, r]));
     const keyOf = x => {
@@ -1362,6 +1372,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
     const persons = dated.map(localRecord);
     const idOf = new Map(persons.map(r => [r.xref, r.xref]));
     // усыновления: xref ребёнка → xref семьи (chil.adopted)
+    if (!source) await trace?.(`read.chil persons=${people.length}`);
     const children = source?.children ?? (await chilRows(chatId)).sort((a, b) => a.id - b.id);
     const adoptedOf = new Map();
     for (const c of children) if (c.adopted) adoptedOf.set(c.indi, c.fam);
@@ -1380,7 +1391,10 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
         dh: i.deatH, dm: i.deatM, dsrcH: i.dsrcH, dsrcM: i.dsrcM,
         dabt: i.deatAbt || 0, note: i.note || null });
     if (selected) for (const i of selected) if (i.birtD == null) stubInfo.set(i.xref, stubFrom(i));
-    for (const f of source?.families ?? (await famRowsOf(chatId)).sort((a, b) => a.id - b.id)) {
+    if (!source) await trace?.(`read.fam children=${children.length}`);
+    const families = source?.families ?? (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`build persons=${people.length} families=${families.length} children=${children.length}`);
+    for (const f of families) {
         const par = [], chd = [], stubs = [], kstubs = [];
         const stubOfX = x => {
             if (xrefs) return stubInfo.get(x) || null;
@@ -1537,7 +1551,8 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
 // A protected export must classify and serialize the same version of each xref.
 const exportRows = new WeakMap();
 
-export async function flatRows(chatId) {
+export async function flatRows(chatId, trace) {
+    await trace?.('snapshot.read.indi');
     const rows = (await indiRows(chatId)).sort((a, b) => a.id - b.id);
     const persons = rows.map(r => ({
         key: r.xref, id: r.id, name: r.name, sex: r.sex || null,
@@ -1551,8 +1566,11 @@ export async function flatRows(chatId) {
         abt: r.birtAbt ?? undefined, dabt: r.deatAbt || undefined,
     }));
     const known = new Set(persons.map(p => p.key));
+    await trace?.(`snapshot.read.chil persons=${rows.length}`);
     const childRows = (await chilRows(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`snapshot.read.fam children=${childRows.length}`);
     const familyRows = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`snapshot.build families=${familyRows.length}`);
     const children = new Map();
     for (const r of childRows) {
         if (!known.has(r.indi)) continue;
@@ -1882,16 +1900,20 @@ export async function startWork(chatId, message, text) {
     return { message_id, markup, finish: text => editWorkText(chatId, message_id, text, noWorkButtons) };
 }
 
-async function sendWorkDocument(chatId, message, format, make, journal) {
+async function sendWorkDocument(chatId, message, format, make, journal, trace) {
     const label = format.toUpperCase();
+    await trace?.('panel');
     const work = await startWork(chatId, message, (format === 'pdf' ? '🖨️' : format === 'gedcom' ? '🧬' : '📖') + '⏳');
     try {
         const [caption, media] = await make();
+        await trace?.('upload');
         await api.editMessageMedia({ chat_id: chatId, message_id: work.message_id,
             media: { type: 'document', media, caption: caption.slice(0, 1024) }, reply_markup: noWorkButtons });
+        await trace?.('sent');
     } catch (e) {
         if (missingWorkMessage(e)) return;
         journal?.error('export.' + format, e);
+        await trace?.('failed');
         console.error(format + ':', e.message);
         const text = e.message.startsWith(label + ': лимит ') ? e.message
             : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
@@ -1910,15 +1932,19 @@ async function localExportDocument(local, format, chatId, settings, input) {
 }
 
 export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local, journal) {
+    const trace = journal && (async stage => { journal.step('export.gedcom.' + stage); await journal.flush(); });
     return sendWorkDocument(chatId, message, 'gedcom', async () => {
+        await trace?.('settings');
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref });
-        const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId) : null;
+        const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId, trace) : null;
+        if (snapshot) await trace?.('privacy');
         const privacy = snapshot ? exportPrivacy(snapshot) : null;
         const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
-        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot));
+        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot, trace));
+        await trace?.(`built bytes=${bytes.length}`);
         return [title, new InputFile(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' })];
-    }, journal);
+    }, journal, trace);
 }
 
 export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local, journal) {
@@ -2328,7 +2354,8 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
     const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
     if (publish) return measure('backup_panel', () => publish(chatId, async build => asFile(await measure('backup_build', async () =>
         build(await getSettings(chatId)))), '🧬 Резерв прежнего древа', measure), result => result === true);
-    const g = await measure('backup_build', () => gedcomText(chatId));
+    const g = await measure('backup_build', () => gedcomText(chatId, undefined, null, undefined,
+        journal?.checkpoint ? stage => journal.checkpoint('import.backup.gedcom.' + stage) : undefined));
     const document = asFile(g);
     await journal?.checkpoint?.('import.backup.built');
     try {
