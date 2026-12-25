@@ -1,5 +1,5 @@
 import { api } from 'sdk';
-import { clearImportLog, saveImportLog } from './import-journal.js';
+import { appendRuntimeLog, clearLegacyImportLog } from './runtime-journal.js';
 
 function errorCode(error) {
     const code = error?.code;
@@ -24,8 +24,9 @@ export function withUpdateLog(kind, handle) {
         const chatId = kind === 'task' ? payload.chatId : (kind === 'callback_query' ? payload.message : payload)?.chat?.id;
         const started = Date.now();
         let answered = false, stage = kind;
-        const updateId = kind === 'task' ? payload.panelId : ctx?.update?.update_id ?? 0;
-        let buffer = '', active = false, startedLog = false;
+        const updateId = kind === 'task' ? payload.panelId : ctx?.update?.update_id;
+        const callId = `${kind}:${Number.isSafeInteger(updateId) ? updateId : 0}:${started}`;
+        let buffer = '', failed = false;
         const record = text => {
             const line = `+${Date.now() - started}ms ${text}`;
             buffer = (buffer + line + '\n').slice(-64000);
@@ -39,27 +40,26 @@ export function withUpdateLog(kind, handle) {
             },
             error(name, error) {
                 const detail = `${name ?? stage}: ${errorCode(error)}`;
+                failed = true;
                 record(`ERROR ${detail}`);
                 console.error(`tgcloud ${kind}: ${detail}`);
             },
             checkpoints() {
-                active = true;
                 journal.checkpoint = journal.step;
             },
             async flush() {
-                if (!active || !buffer) return;
+                if (!buffer) return;
                 try {
-                    const text = (startedLog ? '' : `${new Date(started).toISOString()}\n`) + buffer;
-                    if (await saveImportLog(chatId, updateId, started, text, !startedLog)) startedLog = true;
-                    else active = false;
+                    await appendRuntimeLog(chatId, `[${callId}]\n` + buffer);
                     buffer = '';
-                } catch (error) { console.error('tgcloud import log storage:', errorCode(error)); }
+                } catch (error) { console.error('tgcloud runtime log storage:', errorCode(error)); }
             },
             async clear() {
-                try { await clearImportLog(chatId); startedLog = false; }
+                try { await clearLegacyImportLog(chatId); }
                 catch (error) { journal.error('import.log.clear', error); }
             },
         };
+        record(`${new Date(started).toISOString()} ${kind}.start`);
         try {
             return await handle(payload, ctx, journal);
         } catch (error) {
@@ -70,7 +70,8 @@ export function withUpdateLog(kind, handle) {
             }
             throw error;
         } finally {
-            if (active) await journal.flush();
+            record(`${kind}.end ${failed ? 'with-errors' : 'ok'}`);
+            await journal.flush();
         }
     };
 }

@@ -1,6 +1,6 @@
 import { db } from 'sdk';
 import { eq } from 'sdk/db';
-import { gedDrops } from '../schema.js';
+import { gedDrops, runtimeJournal } from '../schema.js';
 
 const marker = 'tgcloud:import-log';
 const limit = 64000;
@@ -11,30 +11,25 @@ function logKey(chatId) {
         ? Math.sign(chatId) * (2 ** 52 + Math.abs(chatId)) : null;
 }
 
-export async function saveImportLog(chatId, updateId, ts, text, start) {
-    const key = logKey(chatId);
-    if (key === null) return false;
-    const result = await db.run(`INSERT INTO ged_drops (chat_id, from_id, file_name, content, ts)
-        VALUES (:key, :update, :marker, :text, :ts)
-        ON CONFLICT(chat_id) DO UPDATE SET from_id=excluded.from_id, ts=excluded.ts,
-            content=CASE WHEN ged_drops.ts=excluded.ts AND ged_drops.from_id=excluded.from_id
-                THEN substr(ged_drops.content || excluded.content, -64000) ELSE excluded.content END
-        WHERE ged_drops.file_name=excluded.file_name AND
-            ((ged_drops.ts=excluded.ts AND ged_drops.from_id=excluded.from_id) OR
-             (:start=1 AND (ged_drops.ts<excluded.ts OR (ged_drops.ts=excluded.ts AND ged_drops.from_id<excluded.from_id))))`,
-    { ':key': key, ':update': updateId, ':marker': marker, ':text': text.slice(-limit), ':ts': ts, ':start': start ? 1 : 0 });
-    return result.rowsAffected === 1;
+export async function appendRuntimeLog(chatId, text) {
+    if (logKey(chatId) === null) return;
+    await db.run(`INSERT INTO runtime_journal (chat_id, content) VALUES (:chat, :text)
+        ON CONFLICT(chat_id) DO UPDATE SET content=substr(runtime_journal.content || excluded.content, -64000)`,
+    { ':chat': chatId, ':text': text.slice(-limit) });
 }
 
-export async function readImportLog(chatId) {
+export async function readRuntimeLog(chatId) {
     const key = logKey(chatId);
     if (key === null) return '';
+    const current = await db.select({ content: runtimeJournal.content }).from(runtimeJournal)
+        .where(eq(runtimeJournal.chatId, chatId)).get();
+    if (current?.content) return current.content;
     const row = await db.select({ content: gedDrops.content }).from(gedDrops)
         .where(eq(gedDrops.chatId, key), eq(gedDrops.fileName, marker)).get();
     return row?.content ?? '';
 }
 
-export async function clearImportLog(chatId) {
+export async function clearLegacyImportLog(chatId) {
     const key = logKey(chatId);
     if (key !== null) await db.delete(gedDrops).where(eq(gedDrops.chatId, key), eq(gedDrops.fileName, marker)).run();
     await db.delete(gedDrops).where(eq(gedDrops.chatId, chatId)).run();
@@ -49,6 +44,7 @@ const tables = [
     ['settings', 9, ['config']],
     ['ged_drops', 5, ['file_name', 'content']],
     ['ged_import_panel', 6, ['file_id', 'file_name']],
+    ['runtime_journal', 2, ['content']],
     ['focus_view', 6, ['pkey']],
 ];
 const statsQuery = tables.map(([table, columns, fields]) => `SELECT '${table}' AS name, ${columns} AS fields,

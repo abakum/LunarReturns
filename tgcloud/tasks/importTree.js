@@ -1,6 +1,6 @@
 import { api } from 'sdk';
 import { parseTree, parseGedcom, trimImport } from '../lib/parse.cjs';
-import { applyTree, clearChatTree, getSettings, replaceWithGedcom, splitText, treeReport } from '../lib/bot.js';
+import { applyTree, clearChatTree, getSettings, replaceWithGedcom, sendTreeBackup, splitText, treeReport } from '../lib/bot.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { downloadDoc } from '../handlers/message.js';
@@ -47,6 +47,7 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
     }
 
     let consumed = false;
+    const measure = (stage, run) => { journal.step('import.' + stage); return run(); };
     try {
         journal.step('import.settings');
         if ((await getSettings(chatId)).trim) trimImport(parsed);
@@ -55,16 +56,29 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
         journal.step('import.panel.consume');
         if (!await cloudImportPanels.remove(chatId, panelId, sourceId)) return;
         consumed = true;
-        journal.step('import.backup.skipped');
+        await showResult('Идёт замена древа: ' + row.fileName);
         let head, done = 'import.done';
         if (flat) {
+            const saved = await measure('backup_total', () => sendTreeBackup(chatId, true, measure, undefined, journal));
+            if (saved !== true) {
+                await showResult('💥 Не удалось выложить резерв — замена отменена, прежнее древо цело');
+                journal.step('import.incomplete');
+                return;
+            }
+            journal.step('import.backup.ready');
             await clearChatTree(chatId, journal);
-            const rep = await applyTree(chatId, parsed, journal, true);
+            const rep = await applyTree(chatId, parsed, journal);
             head = treeReport(rep);
             done += ` persons=${rep.persons} families=${rep.fams} children=${rep.links}`;
         } else {
-            const measure = (stage, run) => { journal.step('import.' + stage); return run(); };
-            ({ head } = await replaceWithGedcom(chatId, parsed, false, undefined, measure, undefined, journal));
+            const result = await replaceWithGedcom(chatId, parsed, true, undefined, measure, undefined, journal,
+                { documentOnly: true });
+            if (!result.ok) {
+                await showResult(result.head);
+                journal.step('import.incomplete');
+                return;
+            }
+            head = result.head;
         }
         journal.step('import.report');
         const [first, ...rest] = splitText(head);

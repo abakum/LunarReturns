@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { checkMigration, checkSnapshot, checkTarget, checkWebhook } from './deploy-tgcloud.mjs';
 
@@ -18,6 +19,10 @@ const tree = names.map((name, i) => '-'.repeat(i + 1) + name).join('\n');
 const input = ['/bell', tree, '/bell'];
 const gedTree = '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n0 @I1@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR';
 const gedWithDateless = gedTree.replace('0 TRLR', '0 @I42@ INDI\n1 NAME Бездатный\n0 @I43@ INDI\n1 NAME Супруга\n0 @F1@ FAM\n1 HUSB @I42@\n1 WIFE @I43@\n0 TRLR');
+const importFixtures = [
+    ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
+    ['ged', gedWithDateless.replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
+];
 const documents = [
     { file_id: 'ged', file_name: 'Древо чата.ged' },
     { file_id: 'txt', file_name: 'Древо чата.ged.txt' },
@@ -87,29 +92,27 @@ if (process.argv[2] === '--run-bundle') {
         } : select().from(table) } : select(...fields);
     }
     if (batches) {
-        const { indi, fam, chil, edges, gedDrops } = await import(new URL('schema.js', bundle));
+        const { indi, fam, chil, edges, gedDrops, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const tables = [indi, fam, chil, edges];
         const storedLog = id => db.select().from(gedDrops).where(eq(gedDrops.chatId, 2 ** 52 + id)).get();
-        const fixtures = [
-            ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
-            ['ged', gedWithDateless.replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
-        ];
         const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
         const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
-        let inputText, panel, measuring = false, reads = 0;
+        let inputText, panel, measuring = false, expectSingleRows = false, reads = 0;
         const writes = new Map(), labels = new Map([[indi, 'persons'], [fam, 'families'], [chil, 'children'], [edges, 'edges']]);
         const insert = db.insert.bind(db), select = db.select.bind(db);
         const run = db.run.bind(db);
         let lastSaved = '', savedBatches = 0;
+        const durableSteps = [];
         db.run = async (query, params) => {
-            if (measuring && query.startsWith('INSERT INTO ged_drops') && savedBatches === 0)
+            if (measuring && query.startsWith('INSERT INTO runtime_journal') && /batch=/.test(params[':text']) && savedBatches === 0)
                 assert.equal(await storedLog(30), null, 'Old diagnostics must be cleared with the tree');
             const result = await run(query, params);
-            if (measuring && query.startsWith('INSERT INTO ged_drops') && /batch=/.test(params[':text'])) {
+            if (measuring && query.startsWith('INSERT INTO runtime_journal') && /batch=/.test(params[':text'])) {
                 lastSaved = params[':text'];
                 savedBatches++;
             }
+            if (measuring && query.startsWith('INSERT INTO runtime_journal')) durableSteps.push(params[':text']);
             return result;
         };
         db.select = (...args) => {
@@ -119,6 +122,7 @@ if (process.argv[2] === '--run-bundle') {
         db.insert = table => {
             const query = insert(table);
             return { values(rows) {
+                if (expectSingleRows && tables.includes(table)) assert.ok(!Array.isArray(rows), 'New cloud imports use the WB row writer');
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
                     assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
@@ -137,6 +141,8 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'getFileContent') return new TextEncoder().encode(inputText);
             if (method === 'deleteMessage') return true;
             if (method === 'getChatMember') return { status: 'member' };
+            if (measuring && method === 'editMessageText' && params.text.startsWith('✅ древо:'))
+                assert.match(durableSteps.at(-1), /import\.apply\.chart\.done/);
             const row = { method, params, messageId: params.message_id ?? trace.length + 101 };
             trace.push(row);
             if (method === 'sendMessage' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:')) panel = row;
@@ -148,18 +154,25 @@ if (process.argv[2] === '--run-bundle') {
                 inputText = text;
                 const target = { id, type: 'private' };
                 await post({ chat: target, document: { file_id: 'fixture', file_name: 'tree.' + format } });
-                await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
-                    message: { chat: target, message_id: panel.messageId } });
+                expectSingleRows = true;
+                try {
+                    await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
+                        message: { chat: target, message_id: panel.messageId } });
+                } finally { expectSingleRows = false; }
             };
-            for (const [i, [format, text]] of fixtures.entries()) {
+            for (const [i, [format, text]] of importFixtures.entries()) {
                 await post({ chat: { id: i + 10, type: 'private' }, text });
                 await importFile(format, text, i + 20);
                 assert.deepEqual(await snapshot(i + 20), await snapshot(i + 10));
+                await post({ chat: { id: i + 40, type: 'private' }, text: '/trim1' });
+                await importFile(format, text, i + 40);
             }
             await db.insert(gedDrops).values({ chatId: 2 ** 52 + 30, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'ДО ИМПОРТА' }).run();
             await db.insert(gedDrops).values({ chatId: 2 ** 52 + 31, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'Соседний чат' }).run();
+            // The legacy cloud route retains batching; new panels use the same writer as WB.
+            await db.insert(gedDrops).values({ chatId: 30, fromId: from.id, fileName: 'legacy.ged.txt', content: large, ts: Date.now() }).run();
             measuring = true;
-            await importFile('ged.txt', large, 30);
+            await deliver(callback, 'callback_query', { id: 'legacy-large', from, data: 'ged:rep', message: { chat: { id: 30, type: 'private' }, message_id: 123 } });
             measuring = false;
             const [people, families, children, edges] = await snapshot(30);
             assert.equal(people.length, 5257);
@@ -171,6 +184,9 @@ if (process.argv[2] === '--run-bundle') {
             const totalBatches = [...writes.values()].reduce((sum, batch) => sum + batch.number, 0);
             assert.ok(totalBatches < 400);
             assert.equal(savedBatches, totalBatches);
+            const doneSteps = ['import.write.done', 'import.apply.chart.done', 'import.done'];
+            const positions = doneSteps.map(step => durableSteps.findIndex(text => text.includes(`ms ${step}\n`) || text.includes(`ms ${step} `)));
+            assert.ok(positions[0] >= 0 && positions[0] < positions[1] && positions[1] < positions[2]);
             assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt' || row.params.text?.includes('import.clear')));
             assert.ok(!trace.some(row => /import\.(?:prepare\.|apply\.(?:persons|estimated|families|children|edges|adoptions)\b)/.test(row.params.text ?? '')));
             assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.params.text ?? '')));
@@ -179,20 +195,30 @@ if (process.argv[2] === '--run-bundle') {
             const { document, caption } = trace.at(-1).params;
             assert.equal(document.filename, 'log.txt');
             assert.match(caption, /indi \| 20 \| 5257 \| \d+/);
-            assert.match(caption, /ged_drops \| 5 \| 1 \| \d+/);
+            assert.match(caption, /ged_drops \| 5 \| 0 \| 0/);
+            assert.match(caption, /runtime_journal \| 2 \| 1 \| \d+/);
             const content = new TextDecoder().decode(document.bytes);
-            assert.match(content, /import\.task\.start/);
-            assert.doesNotMatch(content, /import\.ack/);
+            const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
+            assert.match(newImportLog.content, /message\.start[\s\S]+callback_query\.start[\s\S]+import\.task\.start/);
+            assert.doesNotMatch(newImportLog.content, /import\.write\.persons batch=/);
             assert.match(content, /import\.write\.persons written=47\/5257/);
-            assert.match(content, /import\.backup\.skipped/);
             assert.match(content, /import\.done persons=5257 families=1 children=5256/);
+            assert.match(content, /import\.write\.done[\s\S]+import\.apply\.chart\.done[\s\S]+import\.done/);
             assert.doesNotMatch(content, /Родитель|Person |ДО ИМПОРТА|Соседний чат/);
             assert.equal((await storedLog(31)).content, 'Соседний чат');
+            await post({ chat: { id: 31, type: 'private' }, text: '/log' });
+            assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Соседний чат');
             await command('/log');
-            assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Журнала импорта пока нет.\n');
+            assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Журнала пока нет.\n');
             assert.match(trace.at(-1).params.caption, /indi \| 20 \| 0 \| 0/);
             await post({ chat: { id: -30, type: 'supergroup' }, text: '/log' });
             assert.match(trace.at(-1).params.text, /только администраторам/);
+            await db.update(runtimeJournal).set({ content: 'OUTDATED' + 'x'.repeat(63993) }).where(eq(runtimeJournal.chatId, 31)).run();
+            await post({ chat: { id: 31, type: 'private' }, text: '/bell' });
+            const retained = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 31)).get();
+            assert.equal(retained.content.length, 64000);
+            assert.doesNotMatch(retained.content, /OUTDATED/);
+            assert.match(retained.content, /message\.end ok/);
         });
     } else if (panels) {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
@@ -243,8 +269,9 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
             }
-            assert.ok(!(params.document?.filename.endsWith('-old.ged') || params.text?.includes('Резерв прежнего древа (текстом)')),
-                'Cloud file replacement must skip backup during the timing test');
+            if (params.document?.filename.endsWith('-old.ged') && mode === 'no-backup')
+                throw new BotApiError('Backup unavailable', 403);
+            assert.ok(!params.text?.includes('Резерв прежнего древа (текстом)'), 'Do not fall back to a text backup');
             return { message_id: messageId };
         }, async () => {
             await command('Прежний 1940-01-01');
@@ -315,7 +342,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap(panel);
             assert.equal((await pending()).panelId, newest.messageId);
             assert.deepEqual(await people(), ['Прежний']);
-            for (mode of ['success', 'no-apply']) {
+            for (mode of ['no-backup', 'success', 'no-apply']) {
                 panel = await offer();
                 const calls = trace.filter(row => row.method === 'getFileContent').length;
                 if (mode === 'no-apply') await assert.rejects(tap(panel), /SQLITE_FULL/);
@@ -323,7 +350,7 @@ if (process.argv[2] === '--run-bundle') {
                 await tap(panel);
                 assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + 1);
                 assert.equal(await pending(), null);
-                const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : [];
+                const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
                 assert.deepEqual(await people(), expected);
             }
             assert.equal(await db.select().from(gedDrops).where(eq(gedDrops.chatId, chat.id)).get(), null);
@@ -504,7 +531,8 @@ if (process.argv[2] === '--run-bundle') {
         for (const name of names) assert.ok(reports[2].params.text.includes(name));
         assert.equal(reports[3].params.text, reports[2].params.text);
         assert.ok(!trace.some(row => row.params?.text?.startsWith('Импорт +')));
-        assert.ok(!trace.some(row => row.method === 'sendDocument' || row.params.text?.includes('Резерв прежнего древа (текстом)')));
+        assert.equal(trace.filter(row => row.params.document?.filename.endsWith('-old.ged')).length, 2);
+        assert.ok(!trace.some(row => row.params.text?.includes('Резерв прежнего древа (текстом)')));
     });
 
     test('built tgcloud handles pre-import errors without sending log.txt or exposing error details', t => {
@@ -530,11 +558,12 @@ if (process.argv[2] === '--run-bundle') {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).ged_drops.find(row => row.fileName === 'tgcloud:import-log');
-        assert.match(stored.content, /ERROR import\.write\.persons batch=1 rows=4 params=76 data_bytes=\d+ before=0\/4: SQLITE_FULL/);
+        const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).runtime_journal.find(row => row.chatId === 1);
+        assert.match(stored.content, /ERROR import\.apply\.persons total=4: SQLITE_FULL/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
-        assert.ok(!trace.some(row => row.filename?.endsWith('-old.ged')));
+        assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
+        assert.ok(trace.some(row => row.text === '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело'));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
         assert.ok(!trace.some(row => row.text?.startsWith('Импорт +')));
         assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
@@ -558,9 +587,46 @@ if (process.argv[2] === '--run-bundle') {
     test('built tgcloud preserves tree data and batches 5257 persons without per-person database reads', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-batches-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
-        execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--batches'], {
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--batches'], {
             cwd: repo, encoding: 'utf8', timeout: 60000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
+        const cloud = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8'));
+        const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
+        for (const [i, [format, text]] of importFixtures.entries()) {
+            const fixture = join(dir, `fixture.${format}`);
+            writeFileSync(fixture, text);
+            for (const trim of [0, 1]) {
+                const dbFile = join(dir, 'wb.db');
+                const logs = join(dir, `wb-${i}-${trim}.jsonl`);
+                const output = execFileSync(process.execPath, ['dev/repl.mjs', '--wb', '--private', '--fresh'], {
+                    cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_WB_DEV_DB: dbFile, LR_DEV_TRACE: logs },
+                    input: `/trim${trim}\n!${format === 'ged' ? 'ged' : 'txt'} ${fixture}\n/4 2\n`,
+                });
+                assert.doesNotMatch(output, /ERROR:/);
+                const chatId = (trim ? 40 : 20) + i;
+                const db = new DatabaseSync(dbFile, { readOnly: true });
+                const normalize = rows => rows.map(row => JSON.stringify(Object.entries(row)
+                    .filter(([key, value]) => !['id', 'chat', 'chat_id', 'cmid'].includes(key) && value != null).sort())).sort();
+                try {
+                    for (const table of ['indi', 'fam', 'chil', 'edges']) {
+                        const localRows = db.prepare(`SELECT * FROM ${table === 'edges' ? 'links' : table}`).all().map(row => {
+                            if (table !== 'edges') return row;
+                            const { p, c, fam, pairCand, ...rest } = row;
+                            return { ...rest, parent: p, child: c, fam_xref: fam, pair_cand: pairCand };
+                        });
+                        const defaults = table === 'chil' ? { adopted: false } : table === 'fam' ? { adhoc: false } : {};
+                        const cloudRows = (cloud[table] ?? []).filter(row => row.chatId === chatId).map(row => Object.fromEntries(
+                            Object.entries({ ...defaults, ...row }).map(([key, value]) => [key.replace(/[A-Z]/g, c => '_' + c.toLowerCase()),
+                                typeof value === 'boolean' ? Number(value) : value])));
+                        assert.deepEqual(normalize(cloudRows), normalize(localRows), `${format}, trim${trim}, ${table}`);
+                    }
+                } finally { db.close(); }
+                const reports = rows => rows.filter(({ method, params }) => method === 'editMessageText' && params.text.startsWith('✅ древо:'));
+                const wb = readFileSync(logs, 'utf8').trim().split('\n').map(JSON.parse);
+                assert.equal(reports(trace.filter(row => row.params.chat_id === chatId))[0]?.params.text, reports(wb)[0]?.params.text);
+                assert.ok(reports(wb).length, output);
+            }
+        }
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {
@@ -624,14 +690,15 @@ if (process.argv[2] === '--run-bundle') {
         assert.equal(writes.length, 3, 'An unexpected remote module prevents all writes');
     });
 
-    test('import-panel migration allows only the new table or an already synchronized schema', () => {
+    test('guarded migrations allow only the expected new table or an already synchronized schema', () => {
         const schema = readFileSync(new URL('schema.js', bundle), 'utf8');
-        const output = 'Schema out of sync — 1 change:\n  +  ged_import_panel   new table\n\n@@ ged_import_panel: new table @@';
-        assert.doesNotThrow(() => checkMigration(output, schema, true, 'import-panel-upgrade'));
-        assert.doesNotThrow(() => checkMigration(output, schema, false, 'import-panel-upgrade', true));
-        assert.doesNotThrow(() => checkMigration('No schema changes. Database is in sync with the deployed tgcloud/schema.js.',
-            schema, false, 'import-panel-upgrade', true));
-        assert.throws(() => checkMigration(output.replaceAll('ged_import_panel', 'ged_drops'), schema, true,
-            'import-panel-upgrade'), /Unexpected/);
+        for (const [table, upgrade] of [['ged_import_panel', 'import-panel-upgrade'], ['runtime_journal', 'runtime-journal-upgrade']]) {
+            const output = `Schema out of sync — 1 change:\n  +  ${table}   new table\n\n@@ ${table}: new table @@`;
+            assert.doesNotThrow(() => checkMigration(output, schema, true, upgrade));
+            assert.doesNotThrow(() => checkMigration(output, schema, false, upgrade, true));
+            assert.doesNotThrow(() => checkMigration('No schema changes. Database is in sync with the deployed tgcloud/schema.js.',
+                schema, false, upgrade, true));
+            assert.throws(() => checkMigration(output.replaceAll(table, 'ged_drops'), schema, true, upgrade), /Unexpected/);
+        }
     });
 }

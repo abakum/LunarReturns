@@ -650,6 +650,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             return;
         }
         if (deferred && !local) {
+            journal.step('import.task.enqueue');
             await answer('запускаю импорт…');
             const message = cq.message;
             const threadId = message.message_thread_id;
@@ -662,6 +663,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 await api.sendMessage({ ...target, text: '💥 Не удалось поставить импорт в очередь. Нажмите «Да» ещё раз.' });
                 return;
             }
+            journal.step('import.task.queued');
             await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.' });
             return;
         }
@@ -747,7 +749,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const g = parsed ?? await measure('parse', () => local?.parseImport
             ? local.parseImport('parse_gedcom', row.content, parseGedcom) : parseGedcom(row.content), Boolean);
         if (g === undefined && local?.parseImport) { await editText('Замена отменена, прежнее древо цело', emptyMarkup); return; }
-        const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, backupEnabled, commit || undefined, measure, local?.publishBackup, journal));
+        const r = await replaceLocal(async () => replaceWithGedcom(chatId, (await getSettings(chatId)).trim ? trimImport(g) : g, backupEnabled, commit || undefined, measure, local?.publishBackup, journal, { batched: !local }));
         if (!r) return;
         const parts = splitText(r.head);
         if (r.ok) await journal?.checkpoint('import.report');

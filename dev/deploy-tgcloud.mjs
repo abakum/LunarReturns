@@ -93,6 +93,15 @@ const dbLogRelease = new Map([
     ['handlers/message.js', '90b93b00490241c091708069ff6bba36daa7b994d58fc34d06c10e1f149b1f0a'],
     ['lib/chunk-QSEKFJNK.js', '48cafdd2b6ed5ddc7e9ac073437cfe0865a0310b70241f373c287214819a500c'],
 ]);
+// Exact build of deployed revision 15 (9ea311a).
+const importTaskRelease = new Map([
+    ['schema.js', importPanelSchemaHash],
+    ['handlers/callback_query.js', '38f37773470e4f67a857ecd10ec94a117262147db973250d31ef0d58258f32af'],
+    ['handlers/message.js', 'eee96298f56b31bfc69ab92b23f770bd6ccb6819372c80a71b5a78056e22f37a'],
+    ['lib/chunk-EWHEJVNV.js', 'd280179a87bda8c3535f755623c4f07d5eebf38d9ebf97f1d2d481aa21f1b84a'],
+    ['tasks/importTree.js', '60b0e97f1e1d4968202379ce016cb03b90ba9aa6a165c3a95fc3d29b247455e9'],
+]);
+const runtimeJournalSchemaHash = '83747ac491986e2625a79bd4cae7c4aee4d1f37a88c26b0e93d56cfdb305ac32';
 
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
@@ -101,10 +110,14 @@ export function checkTarget(token, app) {
 
 export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && count === 1 && remote.size === 1 && remote.get('schema.js') === starterSchema) return;
-    if (!exact && remote.size === count && count === normalImportRelease.size && remote.has('schema.js')
-        && sha256(local.get('schema.js') ?? '') === importPanelSchemaHash && [...remote].every(([name, text]) =>
-            (name === 'schema.js' && text === local.get(name)) || normalImportRelease.get(name) === sha256(text)))
-        return 'import-panel-upgrade';
+    const localSchemaHash = sha256(local.get('schema.js') ?? '');
+    if (!exact && remote.size === count && remote.has('schema.js')) {
+        for (const [release, schemaHash, upgrade] of [[normalImportRelease, importPanelSchemaHash, 'import-panel-upgrade'],
+            [importTaskRelease, runtimeJournalSchemaHash, 'runtime-journal-upgrade']]) {
+            if (count === release.size && localSchemaHash === schemaHash && [...remote].every(([name, text]) =>
+                (name === 'schema.js' && text === local.get(name)) || release.get(name) === sha256(text))) return upgrade;
+        }
+    }
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
         && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
@@ -116,6 +129,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
 
 export function checkMigration(output, schema, local = false, upgrade, preview = local) {
     const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
+    const addedTable = upgrade === 'runtime-journal-upgrade' ? 'runtime_journal' : 'ged_import_panel';
     if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
     assert.ok(preview, 'Cloud database is not in sync after migration');
     const tables = new Set([...schema.matchAll(/\btable\('([\w]+)'/g)].map(match => match[1]));
@@ -129,7 +143,7 @@ export function checkMigration(output, schema, local = false, upgrade, preview =
         const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index)$/.exec(row);
         if (!match || cards[i] !== `@@ ${match[1]}: new ${match[2]} @@`) return false;
         const [table, index] = match[1].split('.');
-        return (!upgrade || table === 'ged_import_panel' && match[2] === 'table')
+        return (!upgrade || table === addedTable && match[2] === 'table')
             && tables.has(table) && (match[2] === 'table' ? !index : indexes.has(index));
     }) && !lines.some(line => /^\s*(?:warning:|action:)/i.test(line)), 'Unexpected initial migration changes; refusing to deploy');
 }

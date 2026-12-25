@@ -104,6 +104,11 @@ export const gedImportPanel = table('ged_import_panel', {
   fileName: text('file_name').notNull(),
 });
 
+export const runtimeJournal = table('runtime_journal', {
+  chatId: integer('chat_id').primaryKey(),
+  content: text('content').notNull(),
+});
+
 // фокус-сообщение («/» ответом на триггер): персона и текущий радиус родни;
 // callback_data короткий, ключ персоны живёт здесь (по сообщению с кнопками)
 export const focusView = table('focus_view', {

@@ -206,19 +206,18 @@ const db = {
         } finally { mirror.close(); }
     },
     async run(query, params) {
-        if (query.startsWith('INSERT INTO ged_drops (chat_id, from_id, file_name, content, ts)')) {
+        if (query.startsWith('INSERT INTO runtime_journal (chat_id, content)')) {
             patchDb ??= new DatabaseSync(':memory:');
-            patchDb.exec(`CREATE TABLE IF NOT EXISTS ged_drops (chat_id INTEGER PRIMARY KEY, from_id INTEGER,
-                file_name TEXT, content TEXT, ts INTEGER); DELETE FROM ged_drops`);
-            const list = state.tables.ged_drops ??= [];
-            const index = list.findIndex(row => row.chatId === params[':key']);
+            patchDb.exec(`CREATE TABLE IF NOT EXISTS runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT); DELETE FROM runtime_journal`);
+            const list = state.tables.runtime_journal ??= [];
+            const index = list.findIndex(row => row.chatId === params[':chat']);
             if (index >= 0) {
-                const { chatId, fromId, fileName, content, ts } = list[index];
-                patchDb.prepare('INSERT INTO ged_drops VALUES (?,?,?,?,?)').run(chatId, fromId, fileName, content, ts);
+                const { chatId, content } = list[index];
+                patchDb.prepare('INSERT INTO runtime_journal VALUES (?,?)').run(chatId, content);
             }
             const result = patchDb.prepare(query).run(params);
             if (result.changes) {
-                const row = { ...patchDb.prepare('SELECT chat_id AS chatId, from_id AS fromId, file_name AS fileName, content, ts FROM ged_drops').get() };
+                const row = { ...patchDb.prepare('SELECT chat_id AS chatId, content FROM runtime_journal').get() };
                 if (index < 0) list.push(row);
                 else list[index] = row;
                 save();

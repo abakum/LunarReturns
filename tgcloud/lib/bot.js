@@ -574,8 +574,7 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
         else journal?.step('import.apply.edges');
         await restoreEdges(chatId);
     }
-    await journal?.checkpoint?.('import.apply.chart');
-    rep.chartWarnings = await importChartWarnings(chatId);
+    rep.chartWarnings = await importChartWarnings(chatId, journal);
     return rep;
 }
 
@@ -1700,9 +1699,20 @@ import { checkChartLimit, chartModel, chartPdf, chartRows, chartFont, chartDiagn
 // — просто «Год» (древо чата). Бездатные именованные супруги датированных
 // персон — строками с якорем (бар от года ДР супруга, колонка года пустая);
 // без датированного супруга — не рисуются
-async function importChartWarnings(chatId) {
+async function importChartWarnings(chatId, journal) {
+    if (journal?.checkpoint) {
+        journal.step('import.write.done');
+        journal.step('import.apply.chart');
+        await journal.flush();
+    }
     try { return await chartFor(chatId, null, "", null, null, true); }
     catch (e) { return [String(e.message || e).replace(/^chart:\s*/, "")]; }
+    finally {
+        if (journal?.checkpoint) {
+            journal.step('import.apply.chart.done');
+            await journal.flush();
+        }
+    }
 }
 
 export async function chartFor(chatId, keys, title, heroKey = null, range = null, diagnose = false) {
@@ -2116,10 +2126,9 @@ async function uniqueImportKey(name, birtD, yearly, xref, exists) {
 // именованные дети без ДР получают оценку с учётом порядка CHIL;
 // бездатные супруги вне CHIL могут остаться заглушками (birtD null).
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
-export async function importGedcom(chatId, g, journal) {
+export async function importGedcom(chatId, g, journal, batched = false) {
     g = mskGedcom(g);
     await clearChatTree(chatId, journal);
-    const batched = Boolean(journal?.checkpoint);
     const people = [], families = [], children = new Map(), links = [], keys = new Set();
     const insertPerson = async row => {
         if (!batched) return db.insert(indi).values(row).run();
@@ -2299,9 +2308,8 @@ export async function importGedcom(chatId, g, journal) {
         await writeImportRows(chil, [...children.values()], journal, 'children');
         await writeImportRows(edges, links, journal, 'edges');
     }
-    await journal?.checkpoint?.('import.apply.chart');
     return { persons, fams: famCount, links: childCount, errors: [], dups, birthOrderErrors,
-        chartWarnings: await importChartWarnings(chatId) };
+        chartWarnings: await importChartWarnings(chatId, journal) };
 }
 
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
@@ -2340,12 +2348,13 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
 // замена древа чата гедкомом; backup=true — сначала выложить прежнее
 // древо файлом (не смогли — замена отменяется, старые данные целы).
 // Возвращает {ok, head} для ответа в чат; древо всегда очищается и заливается
-export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure = (_stage, run) => run(), publish, journal) {
-    const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, Boolean(replaceTree), measure, publish, journal), result => result === true) : true;
+export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure = (_stage, run) => run(), publish, journal,
+    { documentOnly = Boolean(replaceTree), batched = false } = {}) {
+    const saved = backup ? await measure('backup_total', () => sendTreeBackup(chatId, documentOnly, measure, publish, journal), result => result === true) : true;
     if (saved !== true) return { ok: false, head: saved === 'cancelled' ? 'Замена отменена, прежнее древо цело'
         : '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело' };
     if (backup) await journal?.checkpoint?.('import.backup.ready');
-    const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g, journal)) });
+    const apply = async () => ({ ok: true, head: treeReport(await importGedcom(chatId, g, journal, batched)) });
     return measure('transaction', () => replaceTree ? replaceTree(apply) : apply());
 }
 
