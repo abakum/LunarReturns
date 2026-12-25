@@ -164,7 +164,7 @@ if (process.argv[2] === '--run-bundle') {
         const update = db.update.bind(db);
         const exhaustBudget = () => {
             const realNow = Date.now;
-            Date.now = () => realNow() + 11001;
+            Date.now = () => realNow() + 9001;
             restoreClock = () => { Date.now = realNow; };
         };
         let interruptedUpdate = false;
@@ -368,7 +368,7 @@ if (process.argv[2] === '--run-bundle') {
                 statement.run = async () => {
                     const result = await run();
                     const realNow = Date.now;
-                    Date.now = () => realNow() + 11001;
+                    Date.now = () => realNow() + 9001;
                     restoreClock = () => { Date.now = realNow; };
                     mode = undefined;
                     return result;

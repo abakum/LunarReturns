@@ -14,7 +14,7 @@ const now = () => Date.now();
 
 export default async function runImportContinuation(input, journal) {
     const { chatId, panelId, sourceId, threadId, noticeId, step } = input;
-    const deadline = now() + 11000;
+    const deadline = now() + 9000;
     const job = await readImportTask(chatId, panelId);
     if (!job || job.status !== 'queued') return;
     const state = JSON.parse(job.progress);
