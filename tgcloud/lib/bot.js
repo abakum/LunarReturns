@@ -460,16 +460,26 @@ export async function applyTree(chatId, tree, journal, cleared = false, writer) 
     const nameN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].rec.n : "");
     const usedSolo = new Set(), weddingXrefs = [], implicitXrefs = new Map();
     // Every wedding consumes a distinct family; aliases are checked against spouses.
-    const famForPair = async (mx, fx, md, alias) => {
+    const famForPair = async (mx, fx, md, alias, fields) => {
         const rows = plan ? [...plan.families.values()] : (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
         const match = familyXref(rows, mx, fx, alias, md, usedSolo);
         const x = match || (plan ? plan.next('W') : await nextFamXref(chatId, "W"));
         usedSolo.add(x);
-        if (rows.some(f => f.xref === x)) return x;
-        const row = { chatId, xref: x, adhoc: true, husb: mx || null, wife: fx || null };
-        if (plan) await plan.family(row);
-        else await db.insert(fam).values(row).run();
-        rep.fams++;
+        const existing = rows.find(f => f.xref === x);
+        const mergedInsert = Boolean(writer?.insertCompleteFamily && !existing);
+        if (!existing) {
+            const row = { chatId, xref: x, adhoc: true, husb: mx || null, wife: fx || null, ...(mergedInsert ? fields : null) };
+            if (plan) await plan.family(row);
+            else await db.insert(fam).values(row).run();
+            rep.fams++;
+        }
+        if (fields && !mergedInsert) {
+            if (plan) {
+                const row = plan.families.get(x);
+                await writer?.update(fam, row, fields);
+                Object.assign(row, fields);
+            } else await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, x))).run();
+        }
         if (mx === null || fx === null) usedSolo.add(x);
         return x;
     };
@@ -523,18 +533,11 @@ export async function applyTree(chatId, tree, journal, cleared = false, writer) 
     for (const [wi, w] of tree.weddings.entries()) {
         const mx = w.m !== null ? xr[w.m] : null, fx = w.f !== null ? xr[w.f] : null;
         if (!mx && !fx) continue;
-        const fxx = await famForPair(mx, fx, w.rec.d, w.xref);
-        weddingXrefs[wi] = fxx;
         const fields = {
             marrD: w.rec.d ?? null, marrAbt: w.rec.abt ?? 0, marrPlac: w.rec.plac ?? null, note: w.note || null,
             divD: w.rec.dd ?? null, divAbt: w.rec.dabt ?? 0, divPlac: w.rec.plac2 ?? null,
         };
-        if (plan) {
-            const row = plan.families.get(fxx);
-            await writer?.update(fam, row, fields);
-            Object.assign(row, fields);
-        }
-        else await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, fxx))).run();
+        weddingXrefs[wi] = await famForPair(mx, fx, w.rec.d, w.xref, fields);
     }
     if (!plan) await journal?.checkpoint?.(`import.apply.children families=${rep.fams}`);
     const childInterval = Math.max(250, Math.ceil(tree.children.length / 8));

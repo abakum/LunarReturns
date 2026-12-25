@@ -4,7 +4,7 @@ import { indi, fam, chil, edges } from '../schema.js';
 import { parseTree, parseGedcom, trimImport } from './parse.cjs';
 import { applyTree, clearChatTree, getSettings, importGedcom, sendTreeBackup, splitText, treeReport } from './bot.js';
 import { cloudImportPanels } from './import-panel.js';
-import { advanceImportTask, clearImportParts, readImportTask, releaseImportTask } from './import-task-state.js';
+import { advanceImportTask, clearImportParts, importFormats, readImportTask, releaseImportTask } from './import-task-state.js';
 import { downloadDoc } from '../handlers/message.js';
 
 const names = new Map([[indi, 'indi'], [fam, 'fam'], [chil, 'chil'], [edges, 'edges']]);
@@ -26,7 +26,7 @@ export default async function runImportContinuation(input, journal) {
         await api.sendMessage({ chat_id: chatId, text: 'Предыдущий импорт не завершён. Перешлите файл.' });
         return;
     }
-    if (state.v !== 2 || state.noticeId !== noticeId || now() - state.started >= 60000) return;
+    if (!importFormats.includes(state.v) || state.noticeId !== noticeId || now() - state.started >= 60000) return;
     const phase = state.phase ?? 'prepare';
     if (!['prepare', 'backup', 'clear', 'write'].includes(phase)) throw new Error('Unknown import phase');
     const running = phase === 'prepare' || phase === 'backup' ? 'preparing' : 'applying';
@@ -245,7 +245,7 @@ export default async function runImportContinuation(input, journal) {
                 pendingWrite = null;
                 if (cursor === state.cursor + 1 || cursor % 100 === 0) journal.step(`import.write.${names.get(table)} cursor=${cursor}`);
             }
-            const writer = { importYear: source.importYear,
+            const writer = { importYear: source.importYear, insertCompleteFamily: state.v >= 3,
                 insert: (table, row, noChange) => mutate('insert', table, row, undefined, noChange),
                 update: (table, row, fields, noChange) => mutate('update', table, row, fields, noChange) };
             let report;

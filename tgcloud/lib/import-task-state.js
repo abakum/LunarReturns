@@ -3,7 +3,8 @@ import { eq } from 'sdk/db';
 import { importTaskPart, importTaskState } from '../schema.js';
 
 const key = (chatId, panelId) => [eq(importTaskState.chatId, chatId), eq(importTaskState.panelId, panelId)];
-const active = progress => [1, 2].includes(progress.v) && Date.now() - (progress.started ?? 0) < 60000;
+export const importFormats = [2, 3];
+const active = progress => (progress.v === 1 || importFormats.includes(progress.v)) && Date.now() - (progress.started ?? 0) < 60000;
 const destructive = progress => ['clear', 'write', 'report'].includes(progress.phase);
 
 export const importTaskStatus = (chatId, panelId) => db.select({ status: importTaskState.status, fromId: importTaskState.fromId, progress: importTaskState.progress }).from(importTaskState)
@@ -17,7 +18,7 @@ export async function startImportTask(chatId, panelId, fromId, source) {
     const fresh = active(previous);
     // Old deployments could leave an applying row without any continuation state.
     if (current && (current.panelId >= panelId || running && fresh)) return false;
-    const progress = JSON.stringify({ v: 2, step: 0, started: Date.now(), source });
+    const progress = JSON.stringify({ v: 3, step: 0, started: Date.now(), source });
     const result = current
         ? await db.update(importTaskState).set({ panelId, fromId, status: 'queued', progress })
             .where(...key(chatId, current.panelId), eq(importTaskState.status, current.status), eq(importTaskState.progress, current.progress)).run()
@@ -36,7 +37,7 @@ export async function bindImportNotice(chatId, panelId, noticeId) {
     const job = await readImportTask(chatId, panelId);
     if (!job || job.status !== 'queued') return false;
     const progress = JSON.parse(job.progress);
-    if (progress.v !== 2 || progress.step !== 0 || progress.noticeId !== undefined) return false;
+    if (!importFormats.includes(progress.v) || progress.step !== 0 || progress.noticeId !== undefined) return false;
     return advanceImportTask(job, 'queued', { ...progress, noticeId });
 }
 
@@ -45,14 +46,14 @@ export async function importBlocksEdit(chatId) {
     if (!job || job.status === 'cancelled') return false;
     const progress = JSON.parse(job.progress);
     // A timed-out writer can still resume from its cursor. No edits until it is resumed or replaced.
-    return active(progress) || progress.v === 2 && destructive(progress);
+    return active(progress) || importFormats.includes(progress.v) && destructive(progress);
 }
 
 export async function recoverableImport(chatId) {
     const job = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
     if (!job) return;
     const state = JSON.parse(job.progress);
-    if (state.v === 2 && state.input && (job.status === 'queued' && state.step > 0
+    if (importFormats.includes(state.v) && state.input && (job.status === 'queued' && state.step > 0
         || job.status === 'applying' && state.phase === 'write' && !active(state))) return { job, state };
 }
 

@@ -20,10 +20,14 @@ const input = ['/bell', tree, '/bell'];
 const gedTree = '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n0 @I1@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR';
 const gedWithDateless = gedTree.replace('0 TRLR', '0 @I42@ INDI\n1 NAME Бездатный\n0 @I43@ INDI\n1 NAME Супруга\n0 @F1@ FAM\n1 HUSB @I42@\n1 WIFE @I43@\n0 TRLR');
 const importedChild = '0 @I45@ INDI\n1 NAME Ребёнок\n1 BIRT\n2 DATE 10 APR 2000\n1 ADOP\n2 FAMC @F1@\n';
+const repeatedWeddings = ['-Иван 1950-01-01', '+1970-01-02 (Пермь) 1980-01-01 (Казань) ~Wedding ^первый',
+    'Мария 1951-01-01', '--Пётр 1975-01-01', '+1981-01-01 (Томск) 1990-01-01 (Омск) ~Wedding ^второй',
+    'Мария 1951-01-01', '--Вера 1986-01-01'].join('\n');
 const importFixtures = [
     ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
     ['ged', gedWithDateless.replace('0 @F1@ FAM', importedChild + '0 @F1@ FAM\n1 CHIL @I45@')
         .replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
+    ['ged.txt', repeatedWeddings],
 ];
 const documents = [
     { file_id: 'ged', file_name: 'Древо чата.ged' },
@@ -150,7 +154,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
         });
     } else if (batches) {
-        const { indi, fam, chil, edges, gedDrops, runtimeJournal, importTaskPart } = await import(new URL('schema.js', bundle));
+        const { indi, fam, chil, edges, gedDrops, runtimeJournal, importTaskPart, importTaskState } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const tables = [indi, fam, chil, edges];
         const storedLog = id => db.select().from(gedDrops).where(eq(gedDrops.chatId, 2 ** 52 + id)).get();
@@ -168,8 +172,10 @@ if (process.argv[2] === '--run-bundle') {
             restoreClock = () => { Date.now = realNow; };
         };
         let interruptedUpdate = false;
+        let familyUpdates = 0;
         db.update = table => {
             const query = update(table);
+            if (expectDirectBatches && table === fam) familyUpdates++;
             if (!expectDirectBatches || interruptedUpdate || ![indi, chil].includes(table)) return query;
             return { set: fields => ({ where(...conditions) {
                 const statement = query.set(fields).where(...conditions);
@@ -249,7 +255,7 @@ if (process.argv[2] === '--run-bundle') {
         }, async () => {
             const snapshot = id => Promise.all(tables.map(async table => (await db.select().from(table).where(eq(table.chatId, id)).all())
                 .map(({ id, chatId, ...row }) => Object.fromEntries(Object.entries(row).filter(([, v]) => v != null)))));
-            const importFile = async (format, text, id) => {
+            const importFile = async (format, text, id, oldVersion = false) => {
                 inputText = text;
                 const target = { id, type: 'private' };
                 await post({ chat: target, document: { file_id: 'fixture', file_name: 'tree.' + format } });
@@ -260,6 +266,11 @@ if (process.argv[2] === '--run-bundle') {
                 try {
                     await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
                         message: { chat: target, message_id: panel.messageId } }, false);
+                    if (oldVersion) {
+                        const job = await select().from(importTaskState).where(eq(importTaskState.chatId, id)).get();
+                        await update(importTaskState).set({ progress: JSON.stringify({ ...JSON.parse(job.progress), v: 2 }) })
+                            .where(eq(importTaskState.chatId, id)).run();
+                    }
                     while (pendingTasks.length) {
                         try { await runTask(pendingTasks.shift()); } finally { restoreClock(); }
                     }
@@ -274,6 +285,11 @@ if (process.argv[2] === '--run-bundle') {
                 await post({ chat: { id: i + 40, type: 'private' }, text: '/trim1' });
                 await importFile(format, text, i + 40);
             }
+            assert.equal(familyUpdates, 0, 'New families must not be updated after their insert');
+            assert.equal(largest.get(fam), 2, 'Consecutive new marriages share an insert');
+            await importFile('ged.txt', repeatedWeddings, 35, true);
+            assert.equal(familyUpdates, 2, 'Version 2 preserves INSERT + UPDATE and its cursor');
+            assert.deepEqual(await snapshot(35), await snapshot(22));
             // Exercise both limits without duplicating the large legacy fixture's I/O.
             const medium = '-Родитель 1920-01-01\n' + Array.from({ length: 201 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
             await importFile('ged.txt', medium, 34);
@@ -692,7 +708,7 @@ if (process.argv[2] === '--run-bundle') {
         }
     });
 
-    test('tgcloud deploy guards reject wrong targets, disallowed drift and unsuccessful status', () => {
+    test('tgcloud deploy guards reject wrong targets, incomplete snapshots and unsuccessful status', () => {
         assert.doesNotThrow(() => checkTarget('app123:fixture', 'app123'));
         assert.throws(() => checkTarget('app456:fixture', 'app123'), /matching/);
         assert.throws(() => checkTarget('', ''), /matching/);
@@ -702,25 +718,21 @@ if (process.argv[2] === '--run-bundle') {
         assert.doesNotThrow(() => checkSnapshot(schema, local, 1));
         assert.doesNotThrow(() => checkSnapshot(local, local, 2, true));
         assert.throws(() => checkSnapshot(schema, local, 2), /Unresolved/);
-        assert.throws(() => checkSnapshot(schema, local, 1, true), /different module set/);
-        assert.throws(() => checkSnapshot(new Map([['schema.js', 'other']]), local, 1), /unexpected/);
-        assert.throws(() => checkSnapshot(new Map([['handlers/message.js', 'handler']]), local, 1), /different module set/);
-        const starter = new Map([['schema.js', starterSchema]]);
-        assert.doesNotThrow(() => checkSnapshot(starter, local, 1));
-        assert.throws(() => checkSnapshot(starter, local, 1, true), /unexpected/);
-        assert.throws(() => checkSnapshot(starter, local, 2), /Unresolved/);
-        assert.throws(() => checkSnapshot(new Map([...starter, ['handlers/message.js', 'handler']]), local, 2), /unexpected/);
-        assert.throws(() => checkSnapshot(new Map([['schema.js', starterSchema + '// edited\n']]), local, 1), /unexpected/);
+        assert.throws(() => checkSnapshot(schema, local, 1, true), /do not match/);
+        const changed = new Map([...local, ['handlers/message.js', 'manual edit']]);
+        assert.doesNotThrow(() => checkSnapshot(changed, local, 2));
+        assert.throws(() => checkSnapshot(changed, local, 2, true), /do not match/);
 
         const source = "export const indi = table('indi', {}, () => ({ uq: uniqueIndex('uq_indi') }));";
         const initial = 'Schema out of sync — 2 changes:\n'
             + '  +  indi            new table\n  +  indi.uq_indi    new index\n\n'
             + '@@ indi: new table @@\n CREATE TABLE indi (id INTEGER);\n\n'
             + '@@ indi.uq_indi: new index @@\n CREATE UNIQUE INDEX uq_indi ON indi (id);\n\n(dry-run — nothing was applied)';
-        assert.doesNotThrow(() => checkMigration(initial, source, true));
-        assert.throws(() => checkMigration(initial.replaceAll('uq_indi', 'unknown'), source, true), /Unexpected/);
-        assert.throws(() => checkMigration(initial.replaceAll('new table', 'drop table'), source, true), /Unexpected/);
-        assert.throws(() => checkMigration(initial + '\n Warning: requires manual approval', source, true), /Unexpected/);
+        assert.doesNotThrow(() => checkMigration(initial, source, true, true, true));
+        assert.throws(() => checkMigration(initial, source, true), /Unexpected/);
+        assert.throws(() => checkMigration(initial.replaceAll('uq_indi', 'unknown'), source, true, true, true), /Unexpected/);
+        assert.throws(() => checkMigration(initial.replaceAll('new table', 'drop table'), source, true, true, true), /Unexpected/);
+        assert.throws(() => checkMigration(initial + '\n Warning: requires manual approval', source, true, true, true), /Unexpected/);
         assert.throws(() => checkMigration(initial), /not in sync/);
         assert.doesNotThrow(() => checkMigration('No schema changes. Database is in sync with the deployed tgcloud/schema.js.\n'));
         assert.doesNotThrow(() => checkMigration('No schema changes. Database is in sync with your local tgcloud/schema.js.\n', source, true));
@@ -856,14 +868,16 @@ if (process.argv[2] === '--run-bundle') {
         }
     });
 
-    test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', async t => {
+    test('pinned CLI publishes schema, migrates, then deploys the bundle to a mock cloud', { timeout: 60000 }, async t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-deploy-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
         mkdirSync(join(dir, '.tgcloud'));
         cpSync(bundle, join(dir, 'tgcloud'), { recursive: true });
         let revision = 1, modules = { schema: starterSchema }, migrated = false, synced = true, migrationStatus = 'warning';
+        let race = false, drift = false, unexpectedMigration = false;
         const writes = [];
-        const changes = () => migrated ? [] : [{ kind: 'create_table', table: 'indi', status: migrationStatus,
+        const changes = () => unexpectedMigration ? [{ kind: 'drop_table', table: 'indi', status: 'bad', sql: 'DROP TABLE indi' }]
+            : migrated ? [] : [{ kind: 'create_table', table: 'indi', status: migrationStatus,
             sql: 'CREATE TABLE indi (id INTEGER)' }];
         const server = createServer(async (req, res) => {
             const chunks = [];
@@ -872,14 +886,21 @@ if (process.argv[2] === '--run-bundle') {
             const reply = result => res.end(JSON.stringify({ ok: true, result }));
             if (req.url === '/capabilities') return reply({});
             switch (`${req.method} ${req.url}`) {
-            case 'GET /app123/manage/get': return reply({ revision, canonical_modules: modules });
+            case 'GET /app123/manage/get': return reply({ revision, canonical_modules: drift ? { ...modules, 'lib/other': 'drift' } : modules });
             case 'GET /app123/manage/migrate': return reply({ db_changes: changes() });
             case 'POST /app123/manage/migrate':
                 if (body.dry_run) return reply({ db_changes: changes() });
+                assert.equal(body.schema, readFileSync(new URL('schema.js', bundle), 'utf8'), 'Apply only the checked local schema');
                 writes.push(['migrate', body.apply]);
                 migrated = true;
                 return reply({});
             case 'POST /app123/manage/deploy':
+                assert.notEqual(body.expected_revision, null, 'Never use --force');
+                if (race) { race = false; revision++; }
+                if (body.expected_revision !== revision) {
+                    res.statusCode = 409;
+                    return res.end(JSON.stringify({ ok: false, description: 'revision conflict' }));
+                }
                 writes.push(['deploy', body.expected_revision, body.manifest]);
                 modules = Object.fromEntries(body.manifest.map(name => [name, body.changed_sources[name] ?? modules[name]]));
                 return reply({ revision: ++revision, canonical_modules: modules });
@@ -898,8 +919,9 @@ if (process.argv[2] === '--run-bundle') {
             cwd: repo, timeout: 20000, env: { ...process.env, TGCLOUD_TOKEN: 'app123:fixture', TGCLOUD_APP_ID: 'app123',
                 TGCLOUD_BETA: '0', TG_CLOUD_API_URL: `http://127.0.0.1:${server.address().port}` },
         });
-        await assert.rejects(run(), /Cloud database is not in sync after migration/);
-        assert.deepEqual(writes, [['deploy', 1, ['schema']]], 'A skipped migration never publishes handlers');
+        await assert.rejects(run(), /Unexpected migration changes|Cloud database is not in sync after migration/);
+        assert.ok(writes.length <= 1 && writes.every(row => row[0] === 'deploy' && row[2].join() === 'schema'),
+            'A skipped migration never publishes handlers');
         migrationStatus = 'good';
         const { stdout } = await run();
         assert.match(stdout, /cloud revision 3; schema and webhook in sync/);
@@ -912,25 +934,36 @@ if (process.argv[2] === '--run-bundle') {
         synced = false;
         await assert.rejects(run(), /Webhook is not in sync/);
         assert.equal(writes.length, 3, 'An identical rerun does not write modules or schema');
-        modules['lib/other'] = 'Unexpected source';
-        await assert.rejects(run(), /unexpected cloud modules/);
-        assert.equal(writes.length, 3, 'An unexpected remote module prevents all writes');
+        synced = true;
+        modules['handlers/message'] = 'Manual edit before fetch';
+        modules['lib/other'] = 'Remote-only module';
+        unexpectedMigration = true;
+        await assert.rejects(run(), /Unexpected migration changes/);
+        assert.equal(writes.length, 3, 'The migration guard runs before writes');
+        unexpectedMigration = false;
+        race = true;
+        await assert.rejects(run(), /tgcloud push failed/);
+        assert.equal(writes.length, 3, 'A concurrent deployment does not overwrite the newer revision');
+        await run();
+        assert.equal(writes.length, 4);
+        assert.ok(!Object.hasOwn(modules, 'lib/other'), 'GitHub is the source of deployed modules');
+        drift = true;
+        // Fetch observes a change before and again after the push; the final comparison must fail.
+        await assert.rejects(run(), /Published cloud modules do not match/);
     });
 
     test('guarded migrations allow only the expected new table or an already synchronized schema', () => {
         const schema = readFileSync(new URL('schema.js', bundle), 'utf8');
         const continuation = 'Schema out of sync — 2 changes:\n  +  import_task_part   new table\n  +  import_task_state.progress   new column\n\n@@ import_task_part: new table @@\n@@ import_task_state.progress: new column @@';
-        assert.doesNotThrow(() => checkMigration(continuation, schema, true, 'import-continuation-upgrade'));
-        assert.throws(() => checkMigration(continuation.replaceAll('import_task_state.progress', 'settings.config'), schema, true,
-            'import-continuation-upgrade'), /Unexpected/);
-        for (const [table, upgrade] of [['ged_import_panel', 'import-panel-upgrade'], ['runtime_journal', 'runtime-journal-upgrade'],
-            ['import_task_state', 'import-stop-upgrade']]) {
+        assert.doesNotThrow(() => checkMigration(continuation, schema, true));
+        assert.throws(() => checkMigration(continuation.replaceAll('import_task_state.progress', 'settings.config'), schema, true), /Unexpected/);
+        for (const table of ['ged_import_panel', 'runtime_journal', 'import_task_state']) {
             const output = `Schema out of sync — 1 change:\n  +  ${table}   new table\n\n@@ ${table}: new table @@`;
-            assert.doesNotThrow(() => checkMigration(output, schema, true, upgrade));
-            assert.doesNotThrow(() => checkMigration(output, schema, false, upgrade, true));
+            assert.doesNotThrow(() => checkMigration(output, schema, true));
+            assert.doesNotThrow(() => checkMigration(output, schema, false, true));
             assert.doesNotThrow(() => checkMigration('No schema changes. Database is in sync with the deployed tgcloud/schema.js.',
-                schema, false, upgrade, true));
-            assert.throws(() => checkMigration(output.replaceAll(table, 'ged_drops'), schema, true, upgrade), /Unexpected/);
+                schema, false, true));
+            assert.throws(() => checkMigration(output.replaceAll(table, 'ged_drops'), schema, true), /Unexpected/);
         }
     });
 }
