@@ -39,24 +39,11 @@ export function withUpdateLog(kind, handle) {
             error(name, error) {
                 console.error(`tgcloud ${kind}: ${name ?? stage}: ${errorCode(error)}`);
             },
-            checkpoints(progressText) {
-                let dots = 0;
+            checkpoints() {
                 journal.checkpoint = async name => {
                     journal.step(name);
                     try { await api.sendMessage({ ...target, text: `Импорт +${Date.now() - started}мс: ${name}` }); }
                     catch (error) { journal.error('import.checkpoint.delivery', error); }
-                };
-                journal.pace = async () => {
-                    for (let i = 0; i < 2; i++) {
-                        dots = dots % 3 + 1;
-                        try {
-                            await api.editMessageText({ chat_id: chatId, message_id: message.message_id,
-                                text: progressText + '\n' + '.'.repeat(dots), reply_markup: { inline_keyboard: [] } });
-                        } catch (error) {
-                            journal.step(`import.pace.edit.${i + 1}`);
-                            throw error;
-                        }
-                    }
                 };
             },
         };

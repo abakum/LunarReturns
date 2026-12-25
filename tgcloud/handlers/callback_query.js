@@ -676,9 +676,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 return;
             }
         }
-        const progressText = 'Идёт замена древа: ' + row.fileName;
-        journal?.checkpoints(progressText);
-        await measure('progress', () => editText(progressText, emptyMarkup));
+        journal?.checkpoints();
+        await measure('progress', () => editText('Идёт замена древа: ' + row.fileName, emptyMarkup));
         const commit = local && (run => local.replaceTree(async () => {
             if (!deferred && !await local.imports.consume(chatId, id)) throw new Error('Import request superseded');
             return run();

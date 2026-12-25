@@ -83,8 +83,8 @@ if (process.argv[2] === '--run-bundle') {
         ];
         const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
         const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
-        let inputText, panel, measuring = false, edits = 0, reads = 0;
-        const writes = [];
+        let inputText, panel, measuring = false, reads = 0;
+        const writes = new Map(), labels = new Map([[indi, 'persons'], [fam, 'families'], [chil, 'children'], [edges, 'edges']]);
         const insert = db.insert.bind(db), select = db.select.bind(db);
         db.select = (...args) => {
             const query = select(...args);
@@ -96,8 +96,15 @@ if (process.argv[2] === '--run-bundle') {
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
                     assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
-                    assert.equal(edits, 2 * (writes.length + 1), 'Every batch waits for two panel edits, including the first');
-                    writes.push([table.__name, rows.length]);
+                    const label = labels.get(table);
+                    const { number, count } = writes.get(label) ?? { number: 0, count: 0 };
+                    if (number < 3) {
+                        const encoder = new TextEncoder();
+                        const bytes = rows.reduce((sum, row) => sum + encoder.encode(JSON.stringify(row)).length, 0);
+                        assert.ok(trace.at(-1)?.params.text?.includes(`import.write.${label} batch=${number + 1} rows=${rows.length} params=${rows.length * Object.keys(rows[0]).length} data_bytes=${bytes} before=${count}/`),
+                            'The batch parameters must be published before the insert');
+                    }
+                    writes.set(label, { number: number + 1, count: count + rows.length });
                 }
                 return query.values(rows);
             } };
@@ -105,7 +112,6 @@ if (process.argv[2] === '--run-bundle') {
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') return new TextEncoder().encode(inputText);
             if (method === 'deleteMessage') return true;
-            if (method === 'editMessageText' && /\n\.{1,3}$/.test(params.text ?? '')) { await Promise.resolve(); edits++; }
             const row = { method, params, messageId: params.message_id ?? trace.length + 101 };
             trace.push(row);
             if (method === 'sendMessage' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:')) panel = row;
@@ -125,7 +131,6 @@ if (process.argv[2] === '--run-bundle') {
                 await importFile(format, text, i + 20);
                 assert.deepEqual(await snapshot(i + 20), await snapshot(i + 10));
             }
-            edits = 0;
             measuring = true;
             await importFile('ged.txt', large, 30);
             measuring = false;
@@ -136,12 +141,12 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(children.length, 5256);
             assert.equal(edges.length, 5256);
             assert.ok(reads < 40, `Expected bounded table reads, got ${reads}`);
-            assert.ok(writes.length < 400);
+            assert.ok([...writes.values()].reduce((sum, batch) => sum + batch.number, 0) < 400);
             assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt' || row.params.text?.includes('import.clear')));
             assert.ok(!trace.some(row => /import\.(?:prepare\.|apply\.(?:persons|estimated|families|children|edges|adoptions)\b)/.test(row.params.text ?? '')));
             assert.ok(trace.some(row => row.params.text?.includes('import.write.persons written=47/5257')));
-            assert.deepEqual(trace.filter(row => row.params.chat_id === 30 && row.method === 'editMessageText'
-                && /\n\.{1,3}$/.test(row.params.text ?? '')).slice(0, 3).map(row => row.params.text.split('\n').at(-1)), ['.', '..', '...']);
+            assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.params.text ?? '')));
+            assert.equal(trace.filter(row => row.params.chat_id === 30 && /import\.write\.persons batch=/.test(row.params.text ?? '')).length, 3);
         });
     } else if (panels) {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
@@ -190,8 +195,6 @@ if (process.argv[2] === '--run-bundle') {
                 throw new BotApiError('Cannot send panel', 403);
             if (mode === 'success' && params.text?.includes(': import.write.families total='))
                 throw new BotApiError('Checkpoint unavailable', 403);
-            if (mode === 'no-pace' && method === 'editMessageText' && /\n\.\.$/.test(params.text ?? ''))
-                throw new BotApiError('Panel edit unavailable', 429);
             if (method === 'deleteMessage') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
@@ -256,11 +259,10 @@ if (process.argv[2] === '--run-bundle') {
             await tap(panel);
             assert.equal((await pending()).panelId, newest.messageId);
             assert.deepEqual(await people(), ['Прежний']);
-            for (mode of ['no-backup', 'success', 'no-apply', 'no-pace']) {
+            for (mode of ['no-backup', 'success', 'no-apply']) {
                 panel = await offer();
                 const calls = trace.filter(row => row.method === 'getFileContent').length;
                 if (mode === 'no-apply') await assert.rejects(tap(panel), /SQLITE_FULL/);
-                else if (mode === 'no-pace') await assert.rejects(tap(panel), /Panel edit unavailable/);
                 else await tap(panel);
                 await tap(panel);
                 assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + 1);
@@ -479,13 +481,12 @@ if (process.argv[2] === '--run-bundle') {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        assert.ok(trace.some(row => row.text?.endsWith('ERROR import.write.persons total=4: SQLITE_FULL')));
-        assert.ok(trace.some(row => row.text?.endsWith('ERROR import.pace.edit.2: code=429')));
+        assert.ok(trace.some(row => /ERROR import\.write\.persons batch=1 rows=4 params=76 data_bytes=\d+ before=0\/4: SQLITE_FULL$/.test(row.text ?? '')));
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0 && trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
         assert.match(trace[report + 1].text, /: import\.done persons=4 families=2 children=2$/);
-        assert.ok(trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
+        assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '') || row.filename === 'log.txt'));
     });

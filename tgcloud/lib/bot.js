@@ -414,9 +414,12 @@ async function writeImportRows(table, rows, journal, label) {
     const encoder = new TextEncoder();
     const columns = [...new Set(rows.flatMap(Object.keys))];
     const limit = Math.min(50, Math.floor(900 / columns.length));
-    let from = 0, batch = [], bytes = 0;
+    let from = 0, number = 0, batch = [], bytes = 0;
     const flush = async () => {
-        await journal.pace();
+        if (!batch.length) return;
+        const stage = `import.write.${label} batch=${++number} rows=${batch.length} params=${batch.length * columns.length} data_bytes=${bytes} before=${from}/${rows.length}`;
+        if (number <= 3) await journal.checkpoint(stage);
+        else journal.step(stage);
         await db.insert(table).values(batch).run();
         from += batch.length;
         if (from === batch.length || from % (limit * 20) === 0 || from === rows.length)
@@ -442,7 +445,7 @@ async function writeImportRows(table, rows, journal, label) {
 // внутри росписи и не половина пары; его дети привязываются его семьями.
 // → { persons, fams, links, errors }
 export async function applyTree(chatId, tree, journal, cleared = false) {
-    const plan = cleared && journal?.pace ? flatWritePlan() : null;
+    const plan = cleared && journal?.checkpoint ? flatWritePlan() : null;
     const rep = { persons: 0, fams: 0, links: 0, errors: tree.errors.map(e => ({ ...e })) };
     const sexN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].sex : null);
     const nameN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].rec.n : "");
@@ -2115,7 +2118,7 @@ async function uniqueImportKey(name, birtD, yearly, xref, exists) {
 export async function importGedcom(chatId, g, journal) {
     g = mskGedcom(g);
     await clearChatTree(chatId);
-    const batched = Boolean(journal?.pace);
+    const batched = Boolean(journal?.checkpoint);
     const people = [], families = [], children = new Map(), links = [], keys = new Set();
     const insertPerson = async row => {
         if (!batched) return db.insert(indi).values(row).run();
