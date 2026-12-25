@@ -12,12 +12,13 @@ const schema = join(source, 'schema.js');
 const externalSchema = '__tgcloud_schema__';
 const sdk = ['sdk', 'sdk/db'];
 const posix = name => name.split(sep).join('/');
-const modulePath = /^(?:schema\.js|(?:handlers|lib)\/(?:[\w-]+\/)*[\w-]+\.js)$/;
+const modulePath = /^(?:schema\.js|(?:handlers|tasks|lib)\/(?:[\w-]+\/)*[\w-]+\.js)$/;
+const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js'];
 
 const result = await build({
     absWorkingDir: root, outbase: source, outdir: output, format: 'esm', platform: 'neutral', target: 'es2025',
     bundle: true, splitting: true, chunkNames: 'lib/[name]-[hash]', minify: true, write: false, metafile: true,
-    entryPoints: ['handlers/message.js', 'handlers/callback_query.js'].map(name => join(source, name)),
+    entryPoints: entries.map(name => join(source, name)),
     external: sdk,
     plugins: [{ name: 'standalone-schema', setup(b) {
         b.onResolve({ filter: /(?:^|\/)schema\.js$/ }, args => {
@@ -33,7 +34,7 @@ const files = new Map(result.outputFiles.map(file => {
 }));
 files.set('schema.js', await readFile(schema, 'utf8'));
 for (const name of files.keys()) assert.match(name, modulePath);
-for (const name of ['handlers/message.js', 'handlers/callback_query.js']) assert.ok(files.has(name), `Missing ${name}`);
+for (const name of entries) assert.ok(files.has(name), `Missing ${name}`);
 
 // Resolve the final JS, including the unbundled schema, using only the platform's import rules.
 const verified = await build({

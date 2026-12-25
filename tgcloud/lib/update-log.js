@@ -21,11 +21,10 @@ function errorCode(error) {
 export function withUpdateLog(kind, handle) {
     return async (payload, ctx) => {
         if (ctx?.local) return handle(payload, ctx);
-        const message = kind === 'callback_query' ? payload.message : payload;
-        const chatId = message?.chat?.id;
+        const chatId = kind === 'task' ? payload.chatId : (kind === 'callback_query' ? payload.message : payload)?.chat?.id;
         const started = Date.now();
         let answered = false, stage = kind;
-        const updateId = ctx?.update?.update_id ?? 0;
+        const updateId = kind === 'task' ? payload.panelId : ctx?.update?.update_id ?? 0;
         let buffer = '', active = false, startedLog = false;
         const record = text => {
             const line = `+${Date.now() - started}ms ${text}`;

@@ -47,12 +47,25 @@ if (process.argv[2] === '--run-bundle') {
     const load = async name => (await import(new URL(name, bundle))).default;
     const message = await load('handlers/message.js');
     const callback = await load('handlers/callback_query.js');
+    const importTask = await load('tasks/importTree.js');
+    const pendingTasks = [];
+    let failEnqueue = false;
+    globalThis.__tgdev = { enqueueTask(name, input) {
+        if (failEnqueue) throw new Error('Queue unavailable');
+        assert.equal(name, 'importTree');
+        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'panelId', 'sourceId', 'threadId']);
+        pendingTasks.push(input);
+    } };
     assert.equal(typeof callback, 'function');
     const trace = [];
     const chat = { id: 1, type: 'private', first_name: 'Tester' };
     const from = { id: 1, is_bot: false, first_name: 'Tester' };
     let updateId = 0;
-    const deliver = (handler, field, payload) => handler(payload, { update: { update_id: ++updateId, [field]: payload } });
+    const deliver = async (handler, field, payload, drain = true) => {
+        await handler(payload, { update: { update_id: ++updateId, [field]: payload } });
+        if (drain && handler === callback) while (pendingTasks.length) await runTask(pendingTasks.shift());
+    };
+    const runTask = input => importTask(input, { task: { name: 'importTree' } });
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     if (legacy) {
@@ -168,6 +181,8 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(caption, /indi \| 20 \| 5257 \| \d+/);
             assert.match(caption, /ged_drops \| 5 \| 1 \| \d+/);
             const content = new TextDecoder().decode(document.bytes);
+            assert.match(content, /import\.task\.start/);
+            assert.doesNotMatch(content, /import\.ack/);
             assert.match(content, /import\.write\.persons written=47\/5257/);
             assert.match(content, /import\.backup\.skipped/);
             assert.match(content, /import\.done persons=5257 families=1 children=5256/);
@@ -235,8 +250,8 @@ if (process.argv[2] === '--run-bundle') {
             await command('Прежний 1940-01-01');
             const people = async () => (await db.select().from(indi).where(eq(indi.chatId, chat.id)).all()).map(row => row.name).sort();
             const pending = () => db.select().from(gedImportPanel).where(eq(gedImportPanel.chatId, chat.id)).get();
-            const tap = (panel, yes = 1) => deliver(callback, 'callback_query', { id: 'test', from, data: panel.markup.inline_keyboard[0][yes].callback_data,
-                message: { chat, message_id: panel.messageId } });
+            const tap = (panel, yes = 1, drain = true) => deliver(callback, 'callback_query', { id: 'test', from, data: panel.markup.inline_keyboard[0][yes].callback_data,
+                message: { chat, message_id: panel.messageId } }, drain);
             const offer = async () => {
                 const start = trace.length;
                 const previous = await people();
@@ -264,6 +279,17 @@ if (process.argv[2] === '--run-bundle') {
             const before = trace.filter(row => row.method === 'getFileContent').length;
             mode = undefined;
             const first = await offer();
+            failEnqueue = true;
+            await tap(first, 1, false);
+            assert.match(trace.at(-1).text, /Не удалось поставить импорт в очередь/);
+            assert.equal(pendingTasks.length, 0);
+            assert.equal((await pending()).panelId, first.messageId);
+            failEnqueue = false;
+            await tap(first, 1, false);
+            assert.deepEqual(await people(), ['Прежний']);
+            assert.equal(trace.filter(row => row.method === 'getFileContent').length, before);
+            assert.equal(pendingTasks.length, 1);
+            assert.match(trace.at(-1).text, /Импорт поставлен в очередь/);
             mode = 'no-send';
             await offer();
             assert.equal((await pending()).panelId, first.messageId);
@@ -271,6 +297,7 @@ if (process.argv[2] === '--run-bundle') {
             const second = await offer();
             mode = undefined;
             panel = await offer();
+            await runTask(pendingTasks.shift());
             for (const stale of [first, second]) await tap(stale);
             await tap(panel, 0);
             assert.equal(trace.filter(row => row.method === 'getFileContent').length, before);
@@ -466,7 +493,7 @@ if (process.argv[2] === '--run-bundle') {
             const toast = trace.findIndex(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === document.file_id);
             const applied = trace.findIndex((row, at) => at > toast && row.method === 'editMessageText'
                 && row.params.text.startsWith('✅ древо: персон ' + (i ? 3 : 1)));
-            assert.match(trace[toast]?.params.text, /идёт замена/);
+            assert.match(trace[toast]?.params.text, /запускаю импорт/);
             assert.ok(toast >= 0 && toast < applied);
         }
         const reports = trace.filter(row => row.method === 'editMessageText' && /^Галина |^Анна |^Борис |^Вера /.test(row.params.text));
@@ -587,6 +614,7 @@ if (process.argv[2] === '--run-bundle') {
         assert.deepEqual(writes.slice(0, 2), [['deploy', 1, ['schema']], ['migrate', ['create_table:indi']]]);
         assert.deepEqual(writes[2].slice(0, 2), ['deploy', 2]);
         assert.ok(writes[2][2].includes('handlers/message') && writes[2][2].includes('handlers/callback_query'));
+        assert.ok(writes[2][2].includes('tasks/importTree'));
 
         synced = false;
         await assert.rejects(run(), /Webhook is not in sync/);

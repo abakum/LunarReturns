@@ -1,4 +1,4 @@
-import { api, db, InputFile } from 'sdk';
+import { api, db, InputFile, tasks } from 'sdk';
 import { and, eq } from 'sdk/db';
 import { gedDrops, focusView } from '../schema.js';
 import { jubileeText } from '../lib/text.js';
@@ -647,6 +647,22 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await local?.imports.consume(chatId, id);
             await editText("Файл не добавлен: " + row.fileName, emptyMarkup);
             journal?.step('import.cancelled');
+            return;
+        }
+        if (deferred && !local) {
+            await answer('запускаю импорт…');
+            const message = cq.message;
+            const threadId = message.message_thread_id;
+            const target = { chat_id: chatId,
+                ...(threadId > 0 ? { message_thread_id: threadId } : {}),
+                reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
+            try { await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0 }); }
+            catch (error) {
+                journal.error('import.task.enqueue', error);
+                await api.sendMessage({ ...target, text: '💥 Не удалось поставить импорт в очередь. Нажмите «Да» ещё раз.' });
+                return;
+            }
+            await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.' });
             return;
         }
         const timing = local?.importTiming?.({ chat: chatId, request: id, ...(deferred ? {} : { file: row.fileName }) });
