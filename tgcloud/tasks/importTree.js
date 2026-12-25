@@ -1,4 +1,5 @@
 import { api } from 'sdk';
+import runImportContinuation from '../lib/import-continuation.js';
 import { parseTree, parseGedcom, trimImport } from '../lib/parse.cjs';
 import { applyTree, clearChatTree, getSettings, replaceWithGedcom, sendTreeBackup, splitText, treeReport } from '../lib/bot.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
@@ -6,9 +7,11 @@ import { withUpdateLog } from '../lib/update-log.js';
 import { downloadDoc } from '../handlers/message.js';
 import { importTaskStatus, releaseImportTask, setImportTaskStatus } from '../lib/import-task-state.js';
 
-export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadId, noticeId }, _ctx, journal) => {
+export default withUpdateLog('task', async (input, _ctx, journal) => {
+    const { chatId, panelId, sourceId, threadId, noticeId } = input;
     if (!Number.isSafeInteger(chatId) || !chatId || !Number.isSafeInteger(panelId) || panelId <= 0
         || !Number.isSafeInteger(sourceId) || sourceId <= 0) return;
+    if (input.step !== undefined) return runImportContinuation(input, journal);
     const target = { chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}) };
     const emptyMarkup = { inline_keyboard: [] };
     const notify = text => api.sendMessage({ ...target, text,

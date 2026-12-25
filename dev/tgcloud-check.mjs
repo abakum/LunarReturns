@@ -59,7 +59,7 @@ if (process.argv[2] === '--run-bundle') {
     globalThis.__tgdev = { enqueueTask(name, input) {
         if (failEnqueue) throw new Error('Queue unavailable');
         assert.equal(name, 'importTree');
-        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'noticeId', 'panelId', 'sourceId', 'threadId']);
+        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'noticeId', 'panelId', 'sourceId', 'step', 'threadId']);
         pendingTasks.push(input);
     } };
     assert.equal(typeof callback, 'function');
@@ -178,7 +178,7 @@ if (process.argv[2] === '--run-bundle') {
         db.insert = table => {
             const query = insert(table);
             return { values(rows) {
-                if (expectSingleRows && tables.includes(table)) assert.ok(!Array.isArray(rows), 'New cloud imports use the WB row writer');
+                if (expectSingleRows && tables.includes(table)) assert.ok(Array.isArray(rows), 'Cloud continuations write batches');
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
                     assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
@@ -257,7 +257,7 @@ if (process.argv[2] === '--run-bundle') {
             const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
             assert.match(newImportLog.content, /callback_query\.start[\s\S]+import\.confirmed[\s\S]+import\.task\.start/);
             assert.doesNotMatch(newImportLog.content, /message\.start|import\.pending\.ready/);
-            assert.doesNotMatch(newImportLog.content, /import\.write\.persons batch=/);
+            assert.match(newImportLog.content, /phase=prepare[\s\S]+phase=backup[\s\S]+phase=clear[\s\S]+phase=write[\s\S]+phase=report/);
             assert.match(content, /import\.write\.persons written=47\/5257/);
             assert.match(content, /import\.done persons=5257 families=1 children=5256/);
             assert.match(content, /import\.write\.done[\s\S]+import\.apply\.chart\.done[\s\S]+import\.done/);
@@ -291,8 +291,21 @@ if (process.argv[2] === '--run-bundle') {
         db.insert = table => {
             const query = insert(table);
             if (table === indi && mode === 'no-apply') return {
-                values: () => ({ run: async () => { throw new Error('SQLITE_FULL'); } }),
+                values: () => ({ onConflictDoNothing() { return this; }, run: async () => { throw new Error('SQLITE_FULL'); } }),
             };
+            if (table === indi && mode === 'yield-write') return { values(rows) {
+                const statement = query.values(rows);
+                const run = statement.run;
+                statement.run = async () => {
+                    const result = await run();
+                    const realNow = Date.now;
+                    Date.now = () => realNow() + 11001;
+                    restoreClock = () => { Date.now = realNow; };
+                    mode = undefined;
+                    return result;
+                };
+                return statement;
+            } };
             assert.notEqual(table, gedDrops, 'New imports must not store the file body');
             if (table === gedImportPanel) {
                 const values = query.values;
@@ -309,6 +322,7 @@ if (process.argv[2] === '--run-bundle') {
             }
             return query;
         };
+        let restoreClock = () => {};
         const doc = { file_id: 'large', file_name: 'probe.ged.txt' };
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') {
@@ -331,7 +345,7 @@ if (process.argv[2] === '--run-bundle') {
             }
             if (params.document?.filename.endsWith('-old.ged')) {
                 const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
-                assert.match(saved.content, /import\.panel\.consumed[\s\S]+import\.backup_check[\s\S]+import\.backup_build[\s\S]+import\.backup\.built[\s\S]+import\.backup_upload_publish/);
+                assert.match(saved.content, /import\.backup_check[\s\S]+import\.backup_build[\s\S]+import\.backup\.built[\s\S]+import\.backup_upload_publish/);
                 if (mode === 'no-backup') throw new BotApiError('Backup unavailable', 403);
                 if (mode === 'stop-backup') await pendingRace();
             }
@@ -420,7 +434,8 @@ if (process.argv[2] === '--run-bundle') {
             const stoppedDuringBackup = trace.at(-1);
             pendingRace = () => stop(stoppedDuringBackup);
             await runTask(pendingTasks.shift());
-            assert.equal(await pending(), null);
+            await runTask(pendingTasks.shift());
+            assert.equal((await pending()).panelId, panel.messageId);
             assert.deepEqual(await people(), ['Прежний']);
 
             panel = await offer();
@@ -435,14 +450,32 @@ if (process.argv[2] === '--run-bundle') {
             await tap(panel);
             assert.equal((await pending()).panelId, newest.messageId);
             assert.deepEqual(await people(), ['Прежний']);
+            mode = undefined;
+            panel = await offer();
+            await tap(panel, 1, false);
+            for (let i = 0; i < 3; i++) await runTask(pendingTasks.shift());
+            const write = pendingTasks.shift();
+            mode = 'yield-write';
+            failEnqueue = true;
+            try { await runTask(write); } finally { restoreClock(); failEnqueue = false; }
+            await runTask(write); // An obsolete step cannot write again.
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('import:resume:'));
+            assert.ok(resume);
+            await tap(resume, 0);
+            const resumed = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
+            assert.match(resumed.content, /phase=write cursor=1[\s\S]+import\.done/);
+            await command('/rm gedcom');
+            await command('Прежний 1940-01-01');
             for (mode of ['no-backup', 'success', 'no-apply']) {
                 panel = await offer();
                 const calls = trace.filter(row => row.method === 'getFileContent').length;
                 if (mode === 'no-apply') await assert.rejects(tap(panel), /SQLITE_FULL/);
                 else await tap(panel);
-                await tap(panel);
+                if (mode !== 'no-backup') await tap(panel);
                 assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + 1);
-                assert.equal(await pending(), null);
+                if (mode === 'no-backup') assert.equal((await pending()).panelId, panel.messageId);
+                else assert.equal(await pending(), null);
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
                 assert.deepEqual(await people(), expected);
             }
@@ -659,8 +692,8 @@ if (process.argv[2] === '--run-bundle') {
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).runtime_journal.find(row => row.chatId === 1);
-        assert.match(stored.content, /ERROR import\.apply\.persons total=4: SQLITE_FULL/);
-        assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.apply\.persons/);
+        assert.match(stored.content, /ERROR import\.write\.persons cursor=0.*SQLITE_FULL/);
+        assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.write\.persons/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
         assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
@@ -793,6 +826,10 @@ if (process.argv[2] === '--run-bundle') {
 
     test('guarded migrations allow only the expected new table or an already synchronized schema', () => {
         const schema = readFileSync(new URL('schema.js', bundle), 'utf8');
+        const continuation = 'Schema out of sync — 2 changes:\n  +  import_task_part   new table\n  +  import_task_state.progress   new column\n\n@@ import_task_part: new table @@\n@@ import_task_state.progress: new column @@';
+        assert.doesNotThrow(() => checkMigration(continuation, schema, true, 'import-continuation-upgrade'));
+        assert.throws(() => checkMigration(continuation.replaceAll('import_task_state.progress', 'settings.config'), schema, true,
+            'import-continuation-upgrade'), /Unexpected/);
         for (const [table, upgrade] of [['ged_import_panel', 'import-panel-upgrade'], ['runtime_journal', 'runtime-journal-upgrade'],
             ['import_task_state', 'import-stop-upgrade']]) {
             const output = `Schema out of sync — 1 change:\n  +  ${table}   new table\n\n@@ ${table}: new table @@`;

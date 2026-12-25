@@ -22,7 +22,7 @@ import {
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
-import { importStopMarkup, importTaskStatus, releaseImportTask, setImportTaskStatus, startImportTask } from '../lib/import-task-state.js';
+import { cancelImportTask, importStopMarkup, importTaskStatus, releaseImportTask, startImportTask } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
@@ -40,6 +40,18 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
     const stopImport = !ctx?.local && /^import:stop:([1-9]\d*)$/.exec(data);
+    const resumeImport = !ctx?.local && /^import:resume:([1-9]\d*)$/.exec(data);
+    if (resumeImport) {
+        const panelId = Number(resumeImport[1]);
+        const job = Number.isSafeInteger(panelId) && await importTaskStatus(chatId, panelId);
+        if (job?.status !== 'queued' || job.fromId !== cq.from?.id) { await answer('запрос устарел или недоступен'); return; }
+        const saved = JSON.parse(job.progress ?? '{}');
+        if (!saved.input || saved.step <= 0) { await answer('запрос устарел или недоступен'); return; }
+        try { await tasks.enqueue('importTree', { ...saved.input, step: saved.step }); }
+        catch (error) { journal.error('import.continue.enqueue', error); await answer('Не удалось продолжить импорт'); return; }
+        await answer('продолжаю импорт…');
+        return;
+    }
     if (stopImport) {
         const panelId = Number(stopImport[1]);
         const job = Number.isSafeInteger(panelId) && await importTaskStatus(chatId, panelId);
@@ -47,9 +59,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await answer('Кнопка недоступна');
             return;
         }
-        const stopped = await setImportTaskStatus(chatId, panelId, 'queued', 'cancelled')
-            || await setImportTaskStatus(chatId, panelId, 'preparing', 'cancelled');
-        await answer(stopped ? 'импорт остановлен' : (await importTaskStatus(chatId, panelId))?.status === 'applying'
+        const stopped = await cancelImportTask(chatId, panelId);
+        const current = !stopped && await importTaskStatus(chatId, panelId);
+        await answer(stopped ? 'импорт остановлен' : current?.status === 'applying' || ['write', 'report'].includes(JSON.parse(current?.progress ?? '{}').phase)
             ? 'запись уже началась' : 'запрос устарел или недоступен');
         if (stopped) {
             journal.step('import.cancelled');
@@ -707,7 +719,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
                 notice = await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.', reply_markup: importStopMarkup(message.message_id) });
                 if (!Number.isSafeInteger(notice?.message_id) || notice.message_id <= 0) throw new Error('Import notice not confirmed');
                 await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0,
-                    noticeId: notice.message_id });
+                    noticeId: notice.message_id, step: 0 });
             }
             catch (error) {
                 journal.error('import.task.enqueue', error);

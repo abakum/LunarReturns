@@ -412,7 +412,7 @@ function flatWritePlan() {
 
 async function writeImportRows(table, rows, journal, label) {
     if (!rows.length) return;
-    await journal.checkpoint(`import.write.${label} total=${rows.length}`);
+    if (!journal.stageRows) await journal.checkpoint(`import.write.${label} total=${rows.length}`);
     // Stay below the classic SQLite parameter limit and bound each request's text.
     const encoder = new TextEncoder();
     const columns = [...new Set(rows.flatMap(Object.keys))];
@@ -421,11 +421,14 @@ async function writeImportRows(table, rows, journal, label) {
     const flush = async () => {
         if (!batch.length) return;
         const stage = `import.write.${label} batch=${++number} rows=${batch.length} params=${batch.length * columns.length} data_bytes=${bytes} before=${from}/${rows.length}`;
-        journal.step(stage);
-        await journal.flush();
-        await db.insert(table).values(batch).run();
+        if (!journal.stageRows) journal.step(stage);
+        if (journal.stageRows) await journal.stageRows(label, batch);
+        else {
+            await journal.flush();
+            await db.insert(table).values(batch).run();
+        }
         from += batch.length;
-        if (from === batch.length || from % (limit * 20) === 0 || from === rows.length)
+        if (!journal.stageRows && (from === batch.length || from % (limit * 20) === 0 || from === rows.length))
             await journal.checkpoint(`import.write.${label} written=${from}/${rows.length}`);
         batch = [];
         bytes = 0;
@@ -433,6 +436,7 @@ async function writeImportRows(table, rows, journal, label) {
     for (const values of rows) {
         const row = Object.fromEntries(columns.map(key => [key, values[key] ?? null]));
         const size = encoder.encode(JSON.stringify(row)).length;
+        if (journal.stageRows && size + 128 > 480 * 1024) throw new Error('Import row too large');
         if (batch.length && (batch.length >= limit || bytes + size > 480 * 1024)) await flush();
         batch.push(row);
         bytes += size;
@@ -577,7 +581,7 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
         else journal?.step('import.apply.edges');
         await restoreEdges(chatId, journal);
     }
-    rep.chartWarnings = await importChartWarnings(chatId, journal);
+    if (!journal?.stageRows) rep.chartWarnings = await importChartWarnings(chatId, journal);
     return rep;
 }
 
@@ -1722,7 +1726,7 @@ import { checkChartLimit, chartModel, chartPdf, chartRows, chartFont, chartDiagn
 // — просто «Год» (древо чата). Бездатные именованные супруги датированных
 // персон — строками с якорем (бар от года ДР супруга, колонка года пустая);
 // без датированного супруга — не рисуются
-async function importChartWarnings(chatId, journal) {
+export async function importChartWarnings(chatId, journal) {
     if (journal?.checkpoint) {
         journal.step('import.write.done');
         journal.step('import.apply.chart');
@@ -2159,7 +2163,7 @@ async function uniqueImportKey(name, birtD, yearly, xref, exists) {
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
 export async function importGedcom(chatId, g, journal, batched = false) {
     g = mskGedcom(g);
-    await clearChatTree(chatId, journal);
+    if (!journal?.stageRows) await clearChatTree(chatId, journal);
     const people = [], families = [], children = new Map(), links = [], keys = new Set();
     const insertPerson = async row => {
         if (!batched) return db.insert(indi).values(row).run();
@@ -2340,13 +2344,13 @@ export async function importGedcom(chatId, g, journal, batched = false) {
         await writeImportRows(edges, links, journal, 'edges');
     }
     return { persons, fams: famCount, links: childCount, errors: [], dups, birthOrderErrors,
-        chartWarnings: await importChartWarnings(chatId, journal) };
+        chartWarnings: journal?.stageRows ? undefined : await importChartWarnings(chatId, journal) };
 }
 
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
 export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal) {
-    if (!(await measure('backup_check', () => indiRows(chatId))).length) {
+    if (!(await measure('backup_check', () => db.select({ id: indi.id }).from(indi).where(eq(indi.chatId, chatId)).get()))) {
         await journal?.checkpoint?.('import.backup.empty');
         return true;
     }

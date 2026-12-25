@@ -128,6 +128,16 @@ const deleteGedcomDiagnosticsRelease = new Map([
     ['lib/chunk-VIKWBRXX.js', '2668231c8d3e02db899615bf46ce62e10ef4359cdef9413074122dc341302ed1'],
 ]);
 
+// Exact build of deployed revision 21 (6bb2219).
+const importStopRelease = new Map([
+    ['schema.js', 'b0763eada0f50648dc18fb9c96755320e7d1ca8785bba75240a97811e18b5a4b'],
+    ['handlers/callback_query.js', '9d5d406df5337edd189d10f3e729656ba01cba81f64dc9eb54df799b10ae872d'],
+    ['handlers/message.js', 'f72b318269cec5dc23c6156571f57525f8aa89a08d0466e368815fd4e543cfc9'],
+    ['tasks/importTree.js', '049040eb9ec025ea96542c550276d22a71c6aad8505f9afcb6a6b0c5d4755ca6'],
+    ['lib/chunk-43NSO6OC.js', '3bfbe6857bb3af34a40469620601ebcaac427691586a46db797f093be035aa85'],
+    ['lib/chunk-LZGLJ4TJ.js', 'c91d634787d2d3cc1bebe4521d80cdfc369ce16f25426070c592e12d6a2dcae4'],
+]);
+
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
         'Set TGCLOUD_TOKEN and matching TGCLOUD_APP_ID for the test app');
@@ -139,7 +149,8 @@ export function checkSnapshot(remote, local, count, exact = false) {
     if (!exact && remote.size === count && remote.has('schema.js')) {
         for (const [release, schemaHash, upgrade] of [[normalImportRelease, importPanelSchemaHash, 'import-panel-upgrade'],
             [importTaskRelease, runtimeJournalSchemaHash, 'runtime-journal-upgrade'],
-            [deleteGedcomDiagnosticsRelease, 'b0763eada0f50648dc18fb9c96755320e7d1ca8785bba75240a97811e18b5a4b', 'import-stop-upgrade']]) {
+            [deleteGedcomDiagnosticsRelease, importStopRelease.get('schema.js'), 'import-stop-upgrade'],
+            [importStopRelease, '5e9c0221d78ff353ccf186c6e6aa8342b3c7bbd7e0d94fb2e0bf6b5485ed8036', 'import-continuation-upgrade']]) {
             if (count === release.size && localSchemaHash === schemaHash && [...remote].every(([name, text]) =>
                 (name === 'schema.js' && text === local.get(name)) || release.get(name) === sha256(text))) return upgrade;
         }
@@ -155,7 +166,9 @@ export function checkSnapshot(remote, local, count, exact = false) {
 
 export function checkMigration(output, schema, local = false, upgrade, preview = local) {
     const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
-    const addedTable = ({ 'runtime-journal-upgrade': 'runtime_journal', 'import-stop-upgrade': 'import_task_state' })[upgrade] ?? 'ged_import_panel';
+    const allowed = new Set(upgrade === 'import-continuation-upgrade'
+        ? ['import_task_part:new table', 'import_task_state.progress:new column']
+        : [(({ 'runtime-journal-upgrade': 'runtime_journal', 'import-stop-upgrade': 'import_task_state' })[upgrade] ?? 'ged_import_panel') + ':new table']);
     if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
     assert.ok(preview, 'Cloud database is not in sync after migration');
     const tables = new Set([...schema.matchAll(/\btable\('([\w]+)'/g)].map(match => match[1]));
@@ -165,12 +178,12 @@ export function checkMigration(output, schema, local = false, upgrade, preview =
     const count = Number(lines[brief]?.match(/(\d+) changes?:$/)?.[1]);
     const rows = lines.slice(brief + 1, brief + 1 + count);
     const cards = lines.filter(line => line.startsWith('@@ '));
-    assert.ok(count > 0 && (!upgrade || count === 1) && cards.length === count && rows.length === count && rows.every((row, i) => {
-        const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index)$/.exec(row);
+    assert.ok(count > 0 && cards.length === count && rows.length === count && rows.every((row, i) => {
+        const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index|column)$/.exec(row);
         if (!match || cards[i] !== `@@ ${match[1]}: new ${match[2]} @@`) return false;
         const [table, index] = match[1].split('.');
-        return (!upgrade || table === addedTable && match[2] === 'table')
-            && tables.has(table) && (match[2] === 'table' ? !index : indexes.has(index));
+        if (upgrade) return allowed.delete(`${match[1]}:new ${match[2]}`);
+        return tables.has(table) && (match[2] === 'table' ? !index : match[2] === 'index' && indexes.has(index));
     }) && !lines.some(line => /^\s*(?:warning:|action:)/i.test(line)), 'Unexpected initial migration changes; refusing to deploy');
 }
 

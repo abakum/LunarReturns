@@ -114,6 +114,15 @@ export const importTaskState = table('import_task_state', {
   panelId: integer('panel_id').notNull(),
   fromId: integer('from_id').notNull(),
   status: text('status').notNull(),
+  progress: text('progress').notNull().default('{}'),
+});
+
+export const importTaskPart = table('import_task_part', {
+  key: text('part_key').primaryKey(),
+  chatId: integer('chat_id').notNull(),
+  panelId: integer('panel_id').notNull(),
+  kind: text('kind').notNull(),
+  content: text('content').notNull(),
 });
 
 // фокус-сообщение («/» ответом на триггер): персона и текущий радиус родни;
