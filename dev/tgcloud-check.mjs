@@ -65,7 +65,7 @@ if (process.argv[2] === '--run-bundle') {
     globalThis.__tgdev = { enqueueTask(name, input) {
         if (failEnqueue) throw new Error('Queue unavailable');
         assert.equal(name, 'importTree');
-        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'noticeId', 'panelId', 'sourceId', 'step', 'threadId']);
+        assert.deepEqual(Object.keys(input).sort(), ['attempt', 'chatId', 'panelId', 'sourceId', 'step', 'threadId']);
         pendingTasks.push(input);
     } };
     assert.equal(typeof callback, 'function');
@@ -378,6 +378,16 @@ if (process.argv[2] === '--run-bundle') {
                 };
                 return statement;
             } };
+            if (table === indi && mode === 'stop-write') return { values(rows) {
+                const statement = query.values(rows);
+                const run = statement.run;
+                statement.run = async () => {
+                    const result = await run();
+                    await pendingRace();
+                    return result;
+                };
+                return statement;
+            } };
             if (table === indi && mode === 'yield-write') return { values(rows) {
                 const statement = query.values(rows);
                 const run = statement.run;
@@ -409,19 +419,22 @@ if (process.argv[2] === '--run-bundle') {
         };
         let restoreClock = () => {};
         const doc = { file_id: 'large', file_name: 'probe.ged.txt' };
+        let reserveWait = false;
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') {
                 const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
                 assert.match(saved.content, /import\.task\.queued[\s\S]+import\.task\.start[\s\S]+import\.download\.start/);
                 trace.push({ method, fileId: params });
-                if (mode === 'no-read') throw new BotApiError('private file_id', 400);
+                if (mode === 'no-read') throw new BotApiError('private file_id', 503);
                 if (mode === 'invalid') return new TextEncoder().encode('# empty');
                 if (mode === 'race') { mode = undefined; await pendingRace(); }
                 if (mode === 'stop-reading') await pendingRace();
                 return large;
             }
             const messageId = params.message_id ?? trace.length + 101;
-            trace.push({ method, messageId, text: params.text, markup: params.reply_markup, filename: params.document?.filename });
+            trace.push({ method, messageId, text: params.text, markup: params.reply_markup, filename: params.document?.filename, thread: params.message_thread_id });
+            if (method === 'editMessageMedia') throw new BotApiError('Cannot turn a text panel into a document', 400);
+            if (mode === 'no-dots' && params.text === '🧬 Идёт замена древа ⏳.') throw new BotApiError('Too many requests', 429);
             if (mode === 'no-send' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:'))
                 throw new BotApiError('Cannot send panel', 403);
             if (method === 'deleteMessage') {
@@ -433,6 +446,12 @@ if (process.argv[2] === '--run-bundle') {
                 assert.match(saved.content, /import\.backup_check[\s\S]+import\.backup_build[\s\S]+import\.backup\.built[\s\S]+import\.backup_upload_publish/);
                 if (mode === 'no-backup') throw new BotApiError('Backup unavailable', 403);
                 if (mode === 'stop-backup') await pendingRace();
+                if (mode === 'slow-backup') {
+                    const clock = Date.now;
+                    Date.now = () => clock() + 5200;
+                    restoreClock = () => { Date.now = clock; };
+                    reserveWait = true;
+                }
             }
             assert.ok(!params.text?.includes('Резерв прежнего древа (текстом)'), 'Do not fall back to a text backup');
             return { message_id: messageId };
@@ -441,7 +460,7 @@ if (process.argv[2] === '--run-bundle') {
             const people = async () => (await db.select().from(indi).where(eq(indi.chatId, chat.id)).all()).map(row => row.name).sort();
             const pending = () => db.select().from(gedImportPanel).where(eq(gedImportPanel.chatId, chat.id)).get();
             const tap = (panel, yes = 1, drain = true) => deliver(callback, 'callback_query', { id: 'test', from, data: panel.markup.inline_keyboard[0][yes].callback_data,
-                message: { chat, message_id: panel.messageId } }, drain);
+                message: { chat, message_id: panel.messageId, message_thread_id: 42 } }, drain);
             const stop = notice => tap(notice, 0, false);
             const offer = async () => {
                 const start = trace.length;
@@ -476,11 +495,12 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(pendingTasks.length, 0);
             assert.equal((await pending()).panelId, first.messageId);
             failEnqueue = false;
-            await tap(first, 1, false);
+            await tap(trace.at(-1), 1, false);
             assert.deepEqual(await people(), ['Прежний']);
             assert.equal(trace.filter(row => row.method === 'getFileContent').length, before);
             assert.equal(pendingTasks.length, 1);
-            assert.match(trace.at(-1).text, /Импорт поставлен в очередь/);
+            assert.equal(trace.at(-1).text, '🧬 Идёт замена древа ⏳');
+            assert.equal(trace.at(-1).messageId, first.messageId);
             mode = 'no-send';
             await offer();
             assert.equal((await pending()).panelId, first.messageId);
@@ -523,13 +543,63 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal((await pending()).panelId, panel.messageId);
             assert.deepEqual(await people(), ['Прежний']);
 
+            mode = 'no-dots';
+            panel = await offer();
+            await tap(panel);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            const quietPanel = trace.filter(row => row.messageId === panel.messageId);
+            assert.equal(quietPanel.filter(row => /^🧬 Идёт замена древа ⏳\./.test(row.text ?? '')).length, 1);
+            assert.ok(quietPanel.some(row => row.text?.startsWith('✅ древо:')));
+            mode = undefined;
+            await command('/rm gedcom');
+            await command('Прежний 1940-01-01');
+
+            mode = 'slow-backup';
+            panel = await offer();
+            await tap(panel, 1, false);
+            await runTask(pendingTasks.shift());
+            const startBackup = trace.length;
+            try { await runTask(pendingTasks.shift()); } finally { restoreClock(); }
+            assert.ok(reserveWait && trace.slice(startBackup).some(row => row.messageId === panel.messageId
+                && row.text === '🧬 Идёт замена древа ⏳..'));
+            mode = undefined;
+            while (pendingTasks.length) await runTask(pendingTasks.shift());
+            await command('/rm gedcom');
+            await command('Прежний 1940-01-01');
+
+            panel = await offer();
+            await tap(panel, 1, false);
+            const writeStop = trace.at(-1);
+            for (let i = 0; i < 3; i++) await runTask(pendingTasks.shift());
+            mode = 'stop-write';
+            pendingRace = () => stop(writeStop);
+            const afterStart = trace.length;
+            await runTask(pendingTasks.shift());
+            assert.equal(pendingTasks.length, 0);
+            assert.ok(trace.slice(afterStart).some(row => row.text === 'остановка запрошена'));
+            assert.match(trace.at(-1).text, /Импорт остановлен\. Записанные строки сохранены/);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            mode = undefined;
+            const stoppedWrite = trace.at(-1);
+            await tap(stoppedWrite, 1, false);
+            const backupCount = () => trace.filter(row => row.filename?.endsWith('-old.ged')).length;
+            const reserves = backupCount();
+            await stop(writeStop);
+            assert.equal(trace.at(-1).text, 'Кнопка недоступна');
+            while (pendingTasks.length) await runTask(pendingTasks.shift());
+            assert.equal(backupCount(), reserves, 'A retry must not back up a partial tree over the original reserve');
+            await command('/rm gedcom');
+            await command('Прежний 1940-01-01');
+
             panel = await offer();
             for (mode of ['no-read', 'invalid']) {
-                await tap(panel);
+                const active = mode === 'no-read' ? panel : trace.at(-1);
+                await tap(active);
                 assert.equal((await pending()).panelId, panel.messageId);
                 assert.deepEqual(await people(), ['Прежний']);
             }
             mode = 'race';
+            panel = await offer();
             let newest;
             pendingRace = async () => { newest = await offer(); };
             await tap(panel);
@@ -545,9 +615,9 @@ if (process.argv[2] === '--run-bundle') {
             try { await runTask(write); } finally { restoreClock(); failEnqueue = false; }
             await runTask(write); // An obsolete step cannot write again.
             assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
-            const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('import:resume:'));
+            const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[2]?.callback_data?.startsWith('job:resume:'));
             assert.ok(resume);
-            await tap(resume, 0);
+            await tap(resume, 2);
             assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             const resumed = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
             assert.match(resumed.content, /phase=write cursor=4[\s\S]+import\.done/);
@@ -566,11 +636,12 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(progress.pending, { kind: 'batch', table: 'indi', identities: [['P1'], ['P2'], ['P3'], ['P4']] });
             await db.update(importTaskState).set({ progress: JSON.stringify({ ...progress, started: Date.now() - 60001 }) })
                 .where(eq(importTaskState.chatId, chat.id)).run();
+            const recovery = trace.at(-1);
+            assert.equal(recovery.messageId, panel.messageId);
             await command('Параллельная запись 1960-01-01');
             assert.match(trace.at(-1).text, /Идёт импорт/);
             await command('/log');
-            const recovery = trace.at(-1);
-            assert.equal(recovery.filename, 'log.txt');
+            assert.equal(trace.at(-1).markup, undefined);
             await tap(recovery, 0);
             assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             await command('/rm gedcom');
@@ -582,7 +653,7 @@ if (process.argv[2] === '--run-bundle') {
                 else await tap(panel);
                 if (mode !== 'no-backup') await tap(panel);
                 assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + (mode === 'no-backup' ? 1 : 2));
-                if (mode === 'no-backup') assert.equal((await pending()).panelId, panel.messageId);
+                if (mode === 'no-backup' || mode === 'no-apply') assert.equal((await pending()).panelId, panel.messageId);
                 else assert.equal(await pending(), null);
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
                 assert.deepEqual(await people(), expected);
@@ -597,7 +668,8 @@ if (process.argv[2] === '--run-bundle') {
             return new TextEncoder().encode(params === 'ged' ? gedTree : '\uFEFF' + tree);
         }
         assert.ok(['sendMessage', 'editMessageText'].includes(method)
-            || (fileImport || errors || legacy) && ['sendDocument', 'answerCallbackQuery', 'deleteMessage', 'editMessageReplyMarkup'].includes(method), `Unexpected Bot API call: ${method}`);
+            || (fileImport || errors || legacy) && ['sendDocument', 'answerCallbackQuery', 'deleteMessage', 'editMessageReplyMarkup', 'editMessageMedia'].includes(method), `Unexpected Bot API call: ${method}`);
+        if (method === 'editMessageMedia') throw new BotApiError('Cannot edit a text panel into media', 400);
         if (!errors && method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
         trace.push({ method, params, messageId });
         return method === 'deleteMessage' ? true : { message_id: messageId };
@@ -649,7 +721,7 @@ if (process.argv[2] === '--run-bundle') {
         }
         await post({ document: documents[2] });
         await tap(trace.at(-1), 'missing');
-        assert.match(trace.findLast(row => row.method === 'sendMessage').params.text, /Не удалось скачать файл\. Прежнее древо цело/);
+        assert.match(trace.findLast(row => row.method === 'editMessageText').params.text, /Не удалось скачать файл\. Прежнее древо цело/);
         await command('/bell');
     });
     console.log('TRACE ' + JSON.stringify(trace));
@@ -757,7 +829,7 @@ if (process.argv[2] === '--run-bundle') {
             const toast = trace.findIndex(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === document.file_id);
             const applied = trace.findIndex((row, at) => at > toast && row.method === 'editMessageText'
                 && row.params.text.startsWith('✅ древо: персон ' + (i ? 3 : 1)));
-            assert.match(trace[toast]?.params.text, /запускаю импорт/);
+            assert.match(trace[toast]?.params.text, /идёт замена/);
             assert.ok(toast >= 0 && toast < applied);
         }
         const reports = trace.filter(row => row.method === 'editMessageText' && /^Галина |^Анна |^Борис |^Вера /.test(row.params.text));
@@ -801,6 +873,8 @@ if (process.argv[2] === '--run-bundle') {
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
         assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
+        assert.ok(trace.some(row => row.filename?.endsWith('-old.ged') && row.thread === 42));
+        assert.ok(!trace.some(row => row.text === 'Импорт поставлен в очередь.'));
         assert.ok(trace.some(row => row.text === '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело'));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
         assert.ok(!trace.some(row => row.text?.startsWith('Импорт +')));

@@ -2385,7 +2385,7 @@ export async function importGedcom(chatId, g, journal, batched = false, writer) 
 
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
-export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal) {
+export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal, deliver) {
     if (!(await measure('backup_check', () => db.select({ id: indi.id }).from(indi).where(eq(indi.chatId, chatId)).get()))) {
         await journal?.checkpoint?.('import.backup.empty');
         return true;
@@ -2399,7 +2399,7 @@ export async function sendTreeBackup(chatId, documentOnly = false, measure = (_s
     const document = asFile(g);
     await journal?.checkpoint?.('import.backup.built');
     try {
-        const sent = await measure('backup_upload_publish', () => api.sendDocument({
+        const sent = await measure('backup_upload_publish', () => deliver ? deliver(document) : api.sendDocument({
             chat_id: chatId,
             document,
             caption: "🧬 Резерв прежнего древа",

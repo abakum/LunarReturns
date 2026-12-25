@@ -19,7 +19,7 @@ import {
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
-import { importBlocksEdit, recoverableImport } from '../lib/import-task-state.js';
+import { importBlocksEdit } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
@@ -347,12 +347,8 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
                 ...rows.map(row => `${row.name} | ${row.fields} | ${row.row_count} | ${row.text_bytes}`),
                 'Байты текста не включают служебные данные, числа и индексы SQLite.'].join('\n');
         } catch (error) { journal?.error('log.stats', error); stats = 'Не удалось получить статистику БД.'; }
-        const recover = await recoverableImport(chatId);
         await api.sendDocument({ ...target, document: new InputFile(new TextEncoder().encode(log || 'Журнала пока нет.\n'),
             'log.txt', { type: 'text/plain' }), caption: stats,
-            ...(recover && recover.job.fromId === message.from?.id ? { reply_markup: { inline_keyboard: [[
-                { text: 'Продолжить', callback_data: `import:resume:${recover.job.panelId}` },
-            ]] } } : {}),
         });
         return;
     }

@@ -22,8 +22,8 @@ import {
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
-import { advanceImportTask, bindImportNotice, cancelImportTask, importBlocksEdit, importStopMarkup, importTaskStatus, recoverableImport,
-    releaseImportTask, startImportTask } from '../lib/import-task-state.js';
+import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importRecoveryMarkup,
+    importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
@@ -40,19 +40,69 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert })
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
+    const panelAction = !ctx?.local && /^job:(stop|no|yes|resume):([1-9]\d*):([1-9]\d*)$/.exec(data);
+    const updateImportPanel = (panelId, text, reply_markup) => api.editMessageText({ chat_id: chatId, message_id: panelId, text, reply_markup });
+    async function queueImport(input, state, reset = false) {
+        const { panelId, attempt } = input;
+        try {
+            try { await updateImportPanel(panelId, importProgressText + '.'.repeat(state.dots ?? 0), importActionMarkup(panelId, attempt, true)); }
+            catch (error) { if (!/not modified/i.test(error?.description ?? error?.message ?? '')) throw error; }
+            journal.step('import.task.enqueue');
+            await journal.flush(reset);
+            await tasks.enqueue('importTree', input);
+            journal.step('import.task.queued');
+        } catch (error) {
+            journal.error('import.task.enqueue', error);
+            const job = await readImportTask(chatId, panelId);
+            if (!job || job.status !== 'queued') return;
+            const saved = JSON.parse(job.progress);
+            if (saved.attempt !== attempt || saved.step !== input.step) return;
+            if (!await advanceImportTask(job, 'failed', { ...saved, input })) return;
+            await updateImportPanel(panelId, '💥 Не удалось поставить импорт в очередь.', importRecoveryMarkup(panelId, { ...saved, input }));
+        }
+    }
+    if (panelAction) {
+        const [, action, panel, id] = panelAction;
+        const panelId = Number(panel), attempt = Number(id);
+        const job = await readImportTask(chatId, panelId);
+        const state = JSON.parse(job?.progress ?? '{}');
+        if (!job || state.attempt !== attempt || cq.message.message_id !== panelId && cq.message.message_id !== state.backupPanel
+            || job.fromId !== cq.from?.id && (action !== 'stop' || !await chatAdmin(cq.message.chat, cq.from?.id, journal))) {
+            await answer('Кнопка недоступна');
+            return;
+        }
+        if (action === 'stop') {
+            const status = await stopPanelImport(job, state);
+            await answer(status === 'cancelled' ? 'импорт остановлен' : status === 'requested' ? 'остановка запрошена' : 'запрос устарел или недоступен');
+            if (status === 'cancelled') await updateImportPanel(panelId, state.cleared ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.',
+                importRecoveryMarkup(panelId, state));
+            return;
+        }
+        if (!['failed', 'cancelled'].includes(job.status) || state.invalid && action !== 'no' || !state.input || state.clearing || state.pending && action !== 'resume'
+            || action === 'resume' && !canResumePanelImport(state)) {
+            await answer('запрос устарел или недоступен');
+            return;
+        }
+        if (action === 'no') {
+            if (!await advanceImportTask(job, 'closed', { ...state, pending: null })) { await answer('запрос устарел или недоступен'); return; }
+            await cloudImportPanels.remove(chatId, panelId, state.input.sourceId);
+            await answer('не добавлено');
+            await updateImportPanel(panelId, 'Импорт закрыт.', { inline_keyboard: [] });
+            return;
+        }
+        const input = { ...state.input, attempt: action === 'yes' ? attempt + 1 : attempt, step: action === 'yes' ? 0 : state.step + 1 };
+        const progress = { ...state, attempt: input.attempt, input, step: input.step, started: Date.now(), stop: false,
+            ...(action === 'yes' ? { phase: 'prepare', cursor: 0, dots: 0, lastDot: 0, noDots: false,
+                backup: state.cleared ? state.backup : undefined, backupPanel: undefined, input } : {}) };
+        if (!await advanceImportTask(job, 'queued', progress)) { await answer('запрос устарел или недоступен'); return; }
+        await answer(action === 'yes' ? 'идёт замена древа…' : 'продолжаю импорт…');
+        await queueImport(input, progress, action === 'yes');
+        return;
+    }
     const stopImport = !ctx?.local && /^import:stop:([1-9]\d*)$/.exec(data);
     const resumeImport = !ctx?.local && /^import:resume:([1-9]\d*)$/.exec(data);
     if (resumeImport) {
-        const panelId = Number(resumeImport[1]);
-        const saved = await recoverableImport(chatId);
-        if (!saved || saved.job.panelId !== panelId || saved.job.fromId !== cq.from?.id) { await answer('запрос устарел или недоступен'); return; }
-        const { job, state } = saved;
-        if (job.status === 'applying') state.step++;
-        state.started = Date.now();
-        if (!await advanceImportTask(job, 'queued', state)) { await answer('запрос устарел или недоступен'); return; }
-        try { await tasks.enqueue('importTree', { ...state.input, step: state.step }); }
-        catch (error) { journal.error('import.continue.enqueue', error); await answer('Не удалось продолжить импорт'); return; }
-        await answer('продолжаю импорт…');
+        await answer('Запрос устарел. Перешлите файл.');
         return;
     }
     if (!ctx?.local && /^(?:del:yes$|del1:|dateless:delete$|ged:(?:rep|bak)(?::|$))/.test(data) && await importBlocksEdit(chatId)) {
@@ -701,6 +751,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         // идёт дольше — поздний answer теряется, «вращение» висит на кнопке
         if (action === "ign") {
             if (deferred) {
+                if (!local && await importBlocksEdit(chatId)) { await answer('Идёт импорт древа'); return; }
                 const removed = await removeRequest();
                 await answer(removed ? 'не добавлено' : 'запрос устарел или недоступен');
                 if (removed) { await deletePanel(cq.message.message_id); local?.importLog('cancelled'); journal?.step('import.cancelled'); }
@@ -714,35 +765,17 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         }
         if (deferred && !local) {
             const message = cq.message;
+            if (JSON.parse((await readImportTask(chatId, message.message_id))?.progress ?? '{}').attempt) {
+                await answer('запрос устарел или недоступен'); return;
+            }
             const source = { fileId: row.fileId, flat: /\.ged\.txt$/i.test(row.fileName), fileName: row.fileName,
                 trim: Boolean((await getSettings(chatId)).trim), importYear: new Date(Date.now() + 180 * 60000).getUTCFullYear() };
-            if (!await startImportTask(chatId, message.message_id, cq.from?.id ?? 0, source)) { await answer('импорт уже запущен или недоступен'); return; }
+            const input = { chatId, panelId: message.message_id, sourceId: Number(id), threadId: message.message_thread_id ?? 0, step: 0 };
+            const attempt = await startImportTask(chatId, message.message_id, cq.from?.id ?? 0, source, input);
+            if (!attempt) { await answer('импорт уже запущен или недоступен'); return; }
             journal.step('import.confirmed');
-            await answer('запускаю импорт…');
-            journal.step('import.task.enqueue');
-            await journal.flush(true);
-            const threadId = message.message_thread_id;
-            const target = { chat_id: chatId,
-                ...(threadId > 0 ? { message_thread_id: threadId } : {}),
-                reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
-            let notice;
-            try {
-                notice = await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.', reply_markup: importStopMarkup(message.message_id) });
-                if (!Number.isSafeInteger(notice?.message_id) || notice.message_id <= 0) throw new Error('Import notice not confirmed');
-                if (!await bindImportNotice(chatId, message.message_id, notice.message_id)) throw new Error('Import notice was superseded');
-                await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0,
-                    noticeId: notice.message_id, step: 0 });
-            }
-            catch (error) {
-                journal.error('import.task.enqueue', error);
-                await releaseImportTask(chatId, message.message_id, 'queued');
-                const text = '💥 Не удалось поставить импорт в очередь. Нажмите «Да» ещё раз.';
-                if (notice?.message_id) await api.editMessageText({ chat_id: chatId, message_id: notice.message_id, text,
-                    reply_markup: { inline_keyboard: [] } });
-                else await api.sendMessage({ ...target, text });
-                return;
-            }
-            journal.step('import.task.queued');
+            await answer('идёт замена древа…');
+            await queueImport({ ...input, attempt }, {}, true);
             await journal.flush();
             return;
         }
