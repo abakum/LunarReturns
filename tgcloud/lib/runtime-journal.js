@@ -11,11 +11,12 @@ function logKey(chatId) {
         ? Math.sign(chatId) * (2 ** 52 + Math.abs(chatId)) : null;
 }
 
-export async function appendRuntimeLog(chatId, text) {
+export async function appendRuntimeLog(chatId, text, reset = false) {
     if (logKey(chatId) === null) return;
     await db.run(`INSERT INTO runtime_journal (chat_id, content) VALUES (:chat, :text)
-        ON CONFLICT(chat_id) DO UPDATE SET content=substr(runtime_journal.content || excluded.content, -64000)`,
-    { ':chat': chatId, ':text': text.slice(-limit) });
+        ON CONFLICT(chat_id) DO UPDATE SET content=CASE WHEN :reset=1 THEN excluded.content
+            ELSE substr(runtime_journal.content || excluded.content, -64000) END`,
+    { ':chat': chatId, ':text': text.slice(-limit), ':reset': reset ? 1 : 0 });
 }
 
 export async function readRuntimeLog(chatId) {

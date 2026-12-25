@@ -109,6 +109,13 @@ export const runtimeJournal = table('runtime_journal', {
   content: text('content').notNull(),
 });
 
+export const importTaskState = table('import_task_state', {
+  chatId: integer('chat_id').primaryKey(),
+  panelId: integer('panel_id').notNull(),
+  fromId: integer('from_id').notNull(),
+  status: text('status').notNull(),
+});
+
 // фокус-сообщение («/» ответом на триггер): персона и текущий радиус родни;
 // callback_data короткий, ключ персоны живёт здесь (по сообщению с кнопками)
 export const focusView = table('focus_view', {

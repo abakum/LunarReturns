@@ -22,6 +22,7 @@ import {
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
+import { importStopMarkup, importTaskStatus, releaseImportTask, setImportTaskStatus, startImportTask } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
@@ -38,6 +39,25 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert })
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
+    const stopImport = !ctx?.local && /^import:stop:([1-9]\d*)$/.exec(data);
+    if (stopImport) {
+        const panelId = Number(stopImport[1]);
+        const job = Number.isSafeInteger(panelId) && await importTaskStatus(chatId, panelId);
+        if (!job || (job.fromId !== cq.from?.id && !await chatAdmin(cq.message.chat, cq.from?.id, journal))) {
+            await answer('Кнопка недоступна');
+            return;
+        }
+        const stopped = await setImportTaskStatus(chatId, panelId, 'queued', 'cancelled')
+            || await setImportTaskStatus(chatId, panelId, 'preparing', 'cancelled');
+        await answer(stopped ? 'импорт остановлен' : (await importTaskStatus(chatId, panelId))?.status === 'applying'
+            ? 'запись уже началась' : 'запрос устарел или недоступен');
+        if (stopped) {
+            journal.step('import.cancelled');
+            await api.editMessageText({ chat_id: chatId, message_id: cq.message.message_id,
+                text: 'Импорт остановлен. Прежнее древо не изменилось.', reply_markup: { inline_keyboard: [] } });
+        }
+        return;
+    }
     let selected;
     if (cards && !closeOnly && (card || /^(?:~|det:|mon:|del1:|foc(?:[1-5]|bell|tree|flat)$|dateless:)/.test(cq.data || ''))) {
         if (!card || card.chat !== chatId) { await answer(cards.STALE); return; }
@@ -672,23 +692,34 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             return;
         }
         if (deferred && !local) {
-            journal.step('import.confirmed');
-            journal.step('import.task.enqueue');
-            await answer('запускаю импорт…');
             const message = cq.message;
+            if (!await startImportTask(chatId, message.message_id, cq.from?.id ?? 0)) { await answer('импорт уже запущен или недоступен'); return; }
+            journal.step('import.confirmed');
+            await answer('запускаю импорт…');
+            journal.step('import.task.enqueue');
+            await journal.flush(true);
             const threadId = message.message_thread_id;
             const target = { chat_id: chatId,
                 ...(threadId > 0 ? { message_thread_id: threadId } : {}),
                 reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
-            try { await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0 }); }
+            let notice;
+            try {
+                notice = await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.', reply_markup: importStopMarkup(message.message_id) });
+                if (!Number.isSafeInteger(notice?.message_id) || notice.message_id <= 0) throw new Error('Import notice not confirmed');
+                await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0,
+                    noticeId: notice.message_id });
+            }
             catch (error) {
                 journal.error('import.task.enqueue', error);
-                await api.sendMessage({ ...target, text: '💥 Не удалось поставить импорт в очередь. Нажмите «Да» ещё раз.' });
+                await releaseImportTask(chatId, message.message_id, 'queued');
+                const text = '💥 Не удалось поставить импорт в очередь. Нажмите «Да» ещё раз.';
+                if (notice?.message_id) await api.editMessageText({ chat_id: chatId, message_id: notice.message_id, text,
+                    reply_markup: { inline_keyboard: [] } });
+                else await api.sendMessage({ ...target, text });
                 return;
             }
             journal.step('import.task.queued');
             await journal.flush();
-            await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.' });
             return;
         }
         const timing = local?.importTiming?.({ chat: chatId, request: id, ...(deferred ? {} : { file: row.fileName }) });

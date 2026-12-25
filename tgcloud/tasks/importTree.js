@@ -4,8 +4,9 @@ import { applyTree, clearChatTree, getSettings, replaceWithGedcom, sendTreeBacku
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { downloadDoc } from '../handlers/message.js';
+import { importTaskStatus, releaseImportTask, setImportTaskStatus } from '../lib/import-task-state.js';
 
-export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadId }, _ctx, journal) => {
+export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadId, noticeId }, _ctx, journal) => {
     if (!Number.isSafeInteger(chatId) || !chatId || !Number.isSafeInteger(panelId) || panelId <= 0
         || !Number.isSafeInteger(sourceId) || sourceId <= 0) return;
     const target = { chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}) };
@@ -20,6 +21,26 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
             await notify(text);
         }
     };
+    // In-flight jobs from the previous deployment have no persisted stop flag.
+    const tracked = Number.isSafeInteger(noticeId) && noticeId > 0;
+    if (tracked && !await setImportTaskStatus(chatId, panelId, 'queued', 'preparing')) {
+        journal.step('import.task.skipped');
+        return;
+    }
+    let status = 'preparing';
+    const stopped = async () => tracked && (await importTaskStatus(chatId, panelId))?.status !== status;
+    try {
+        await runImport();
+    } finally {
+        if (tracked) {
+            try { await releaseImportTask(chatId, panelId, status); }
+            catch (error) { journal.error('import.task.release', error); }
+            try { await api.editMessageReplyMarkup({ chat_id: chatId, message_id: noticeId, reply_markup: emptyMarkup }); }
+            catch (error) { journal.error('import.stop.panel', error); }
+        }
+    }
+
+    async function runImport() {
     journal.checkpoints(true);
     journal.step('import.task.start');
     await journal.checkpoint('import.panel.read');
@@ -47,6 +68,7 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
         await notify('💥 Не удалось разобрать файл. Прежнее древо цело.');
         return;
     }
+    if (await stopped()) return;
 
     let consumed = false;
     const measure = async (stage, run) => {
@@ -58,28 +80,34 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
         if ((await getSettings(chatId)).trim) trimImport(parsed);
         await journal.checkpoint('import.legacy.clear');
         await cloudImportPanels.clearLegacy(chatId);
+        if (await stopped()) return;
         await journal.checkpoint('import.panel.consume');
         if (!await cloudImportPanels.remove(chatId, panelId, sourceId)) { journal.step('import.panel.stale'); return; }
         consumed = true;
         journal.step('import.panel.consumed');
         await journal.checkpoint('import.progress');
         await showResult('Идёт замена древа: ' + row.fileName);
+        const saved = await measure('backup_total', () => sendTreeBackup(chatId, true, measure, undefined, journal));
+        if (await stopped()) { journal.step('import.task.stopped'); return; }
+        if (saved !== true) {
+            await journal.checkpoint('import.incomplete');
+            await showResult('💥 Не удалось выложить резерв — замена отменена, прежнее древо цело');
+            return;
+        }
+        await journal.checkpoint('import.backup.ready');
+        if (tracked && !await setImportTaskStatus(chatId, panelId, 'preparing', 'applying')) {
+            journal.step('import.task.stopped');
+            return;
+        }
+        status = 'applying';
         let head, done = 'import.done';
         if (flat) {
-            const saved = await measure('backup_total', () => sendTreeBackup(chatId, true, measure, undefined, journal));
-            if (saved !== true) {
-                await journal.checkpoint('import.incomplete');
-                await showResult('💥 Не удалось выложить резерв — замена отменена, прежнее древо цело');
-                return;
-            }
-            await journal.checkpoint('import.backup.ready');
             await clearChatTree(chatId, journal);
             const rep = await applyTree(chatId, parsed, journal);
             head = treeReport(rep);
             done += ` persons=${rep.persons} families=${rep.fams} children=${rep.links}`;
         } else {
-            const result = await replaceWithGedcom(chatId, parsed, true, undefined, measure, undefined, journal,
-                { documentOnly: true });
+            const result = await replaceWithGedcom(chatId, parsed, false, undefined, measure, undefined, journal);
             if (!result.ok) {
                 await journal.checkpoint('import.incomplete');
                 await showResult(result.head);
@@ -101,5 +129,6 @@ export default withUpdateLog('task', async ({ chatId, panelId, sourceId, threadI
         }
         catch (delivery) { journal.error('import.report.delivery', delivery); }
         throw error;
+    }
     }
 });

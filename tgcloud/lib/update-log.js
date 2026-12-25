@@ -50,10 +50,10 @@ export function withUpdateLog(kind, handle) {
                     await journal.flush();
                 } : journal.step;
             },
-            async flush() {
+            async flush(reset = false) {
                 if (!buffer) return;
                 try {
-                    await appendRuntimeLog(chatId, `[${callId}]\n` + buffer);
+                    await appendRuntimeLog(chatId, `[${callId}]\n` + buffer, reset);
                     buffer = '';
                 } catch (error) { console.error('tgcloud runtime log storage:', errorCode(error)); }
             },

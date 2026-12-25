@@ -119,6 +119,15 @@ const importCheckpointRelease = new Map([
     ['lib/chunk-RZQXOHVV.js', '940ff4b3965eca2133360a6959c68d7c54e0c6369703ff6857c781de5ce975ab'],
 ]);
 
+// Exact build of deployed revision 19 (1d3690d).
+const deleteGedcomDiagnosticsRelease = new Map([
+    ['schema.js', runtimeJournalSchemaHash],
+    ['handlers/callback_query.js', '0ae4d193bb70b5f7b2ca1f545e1ebd3a27bb929a39e54ef054438050a0363bf0'],
+    ['handlers/message.js', 'f85c7425fe376e155a680123e822a632ca7bb43293a55fc347d91ac67ed83693'],
+    ['tasks/importTree.js', '574a4c82da9a76beed940dd382310efac8a9cb5072a208cf2bde75d1e4783675'],
+    ['lib/chunk-VIKWBRXX.js', '2668231c8d3e02db899615bf46ce62e10ef4359cdef9413074122dc341302ed1'],
+]);
+
 export function checkTarget(token, app) {
     assert.ok(/^app\d+$/.test(app ?? '') && /^app\d+:[A-Za-z0-9_-]+$/.test(token ?? '') && token.split(':')[0] === app,
         'Set TGCLOUD_TOKEN and matching TGCLOUD_APP_ID for the test app');
@@ -129,13 +138,14 @@ export function checkSnapshot(remote, local, count, exact = false) {
     const localSchemaHash = sha256(local.get('schema.js') ?? '');
     if (!exact && remote.size === count && remote.has('schema.js')) {
         for (const [release, schemaHash, upgrade] of [[normalImportRelease, importPanelSchemaHash, 'import-panel-upgrade'],
-            [importTaskRelease, runtimeJournalSchemaHash, 'runtime-journal-upgrade']]) {
+            [importTaskRelease, runtimeJournalSchemaHash, 'runtime-journal-upgrade'],
+            [deleteGedcomDiagnosticsRelease, 'b0763eada0f50648dc18fb9c96755320e7d1ca8785bba75240a97811e18b5a4b', 'import-stop-upgrade']]) {
             if (count === release.size && localSchemaHash === schemaHash && [...remote].every(([name, text]) =>
                 (name === 'schema.js' && text === local.get(name)) || release.get(name) === sha256(text))) return upgrade;
         }
     }
     if (!exact && remote.size === count && remote.has('schema.js') && remote.get('schema.js') === local.get('schema.js')
-        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease, importCheckpointRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
+        && [previousRelease, fileImportRelease, diagnosticRelease, writeProbeRelease, normalImportRelease, importPanelRelease, checkpointRelease, batchedWriteRelease, secondBatchPaceRelease, everyBatchPaceRelease, batchDiagnosticsRelease, dbLogRelease, wbAlignedImportRelease, importCheckpointRelease, deleteGedcomDiagnosticsRelease].some(release => count === release.size && [...remote].every(([name, text]) =>
             release.get(name) === sha256(text)))) return;
     assert.ok(remote.size === count && [...remote].every(([name, text]) => local.get(name) === text),
         'Unresolved or unexpected cloud modules; refusing to deploy');
@@ -145,7 +155,7 @@ export function checkSnapshot(remote, local, count, exact = false) {
 
 export function checkMigration(output, schema, local = false, upgrade, preview = local) {
     const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
-    const addedTable = upgrade === 'runtime-journal-upgrade' ? 'runtime_journal' : 'ged_import_panel';
+    const addedTable = ({ 'runtime-journal-upgrade': 'runtime_journal', 'import-stop-upgrade': 'import_task_state' })[upgrade] ?? 'ged_import_panel';
     if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
     assert.ok(preview, 'Cloud database is not in sync after migration');
     const tables = new Set([...schema.matchAll(/\btable\('([\w]+)'/g)].map(match => match[1]));

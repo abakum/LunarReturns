@@ -59,7 +59,7 @@ if (process.argv[2] === '--run-bundle') {
     globalThis.__tgdev = { enqueueTask(name, input) {
         if (failEnqueue) throw new Error('Queue unavailable');
         assert.equal(name, 'importTree');
-        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'panelId', 'sourceId', 'threadId']);
+        assert.deepEqual(Object.keys(input).sort(), ['chatId', 'noticeId', 'panelId', 'sourceId', 'threadId']);
         pendingTasks.push(input);
     } };
     assert.equal(typeof callback, 'function');
@@ -255,7 +255,8 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(caption, /runtime_journal \| 2 \| 1 \| \d+/);
             const content = new TextDecoder().decode(document.bytes);
             const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
-            assert.match(newImportLog.content, /message\.start[\s\S]+callback_query\.start[\s\S]+import\.task\.start/);
+            assert.match(newImportLog.content, /callback_query\.start[\s\S]+import\.confirmed[\s\S]+import\.task\.start/);
+            assert.doesNotMatch(newImportLog.content, /message\.start|import\.pending\.ready/);
             assert.doesNotMatch(newImportLog.content, /import\.write\.persons batch=/);
             assert.match(content, /import\.write\.persons written=47\/5257/);
             assert.match(content, /import\.done persons=5257 families=1 children=5256/);
@@ -317,6 +318,7 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'no-read') throw new BotApiError('private file_id', 400);
                 if (mode === 'invalid') return new TextEncoder().encode('# empty');
                 if (mode === 'race') { mode = undefined; await pendingRace(); }
+                if (mode === 'stop-reading') await pendingRace();
                 return large;
             }
             const messageId = params.message_id ?? trace.length + 101;
@@ -331,6 +333,7 @@ if (process.argv[2] === '--run-bundle') {
                 const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
                 assert.match(saved.content, /import\.panel\.consumed[\s\S]+import\.backup_check[\s\S]+import\.backup_build[\s\S]+import\.backup\.built[\s\S]+import\.backup_upload_publish/);
                 if (mode === 'no-backup') throw new BotApiError('Backup unavailable', 403);
+                if (mode === 'stop-backup') await pendingRace();
             }
             assert.ok(!params.text?.includes('Резерв прежнего древа (текстом)'), 'Do not fall back to a text backup');
             return { message_id: messageId };
@@ -340,6 +343,7 @@ if (process.argv[2] === '--run-bundle') {
             const pending = () => db.select().from(gedImportPanel).where(eq(gedImportPanel.chatId, chat.id)).get();
             const tap = (panel, yes = 1, drain = true) => deliver(callback, 'callback_query', { id: 'test', from, data: panel.markup.inline_keyboard[0][yes].callback_data,
                 message: { chat, message_id: panel.messageId } }, drain);
+            const stop = notice => tap(notice, 0, false);
             const offer = async () => {
                 const start = trace.length;
                 const previous = await people();
@@ -392,6 +396,34 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(await pending(), null);
 
             panel = await offer();
+            await tap(panel, 1, false);
+            const cancelled = trace.at(-1);
+            await stop(cancelled);
+            await runTask(pendingTasks.shift());
+            assert.equal(trace.filter(row => row.method === 'getFileContent').length, before);
+            assert.deepEqual(await people(), ['Прежний']);
+
+            panel = await offer();
+            await tap(panel, 1, false);
+            const stoppedDuringRead = trace.at(-1);
+            await stop(cancelled);
+            assert.equal(trace.at(-1).text, 'Кнопка недоступна');
+            mode = 'stop-reading';
+            pendingRace = () => stop(stoppedDuringRead);
+            await runTask(pendingTasks.shift());
+            assert.equal((await pending()).panelId, panel.messageId);
+            assert.deepEqual(await people(), ['Прежний']);
+
+            mode = 'stop-backup';
+            panel = await offer();
+            await tap(panel, 1, false);
+            const stoppedDuringBackup = trace.at(-1);
+            pendingRace = () => stop(stoppedDuringBackup);
+            await runTask(pendingTasks.shift());
+            assert.equal(await pending(), null);
+            assert.deepEqual(await people(), ['Прежний']);
+
+            panel = await offer();
             for (mode of ['no-read', 'invalid']) {
                 await tap(panel);
                 assert.equal((await pending()).panelId, panel.messageId);
@@ -424,7 +456,7 @@ if (process.argv[2] === '--run-bundle') {
             return new TextEncoder().encode(params === 'ged' ? gedTree : '\uFEFF' + tree);
         }
         assert.ok(['sendMessage', 'editMessageText'].includes(method)
-            || (fileImport || errors || legacy) && ['sendDocument', 'answerCallbackQuery', 'deleteMessage'].includes(method), `Unexpected Bot API call: ${method}`);
+            || (fileImport || errors || legacy) && ['sendDocument', 'answerCallbackQuery', 'deleteMessage', 'editMessageReplyMarkup'].includes(method), `Unexpected Bot API call: ${method}`);
         if (!errors && method !== 'answerCallbackQuery') assert.equal(params.chat_id, chat.id);
         trace.push({ method, params, messageId });
         return method === 'deleteMessage' ? true : { message_id: messageId };
@@ -476,7 +508,7 @@ if (process.argv[2] === '--run-bundle') {
         }
         await post({ document: documents[2] });
         await tap(trace.at(-1), 'missing');
-        assert.match(trace.at(-1).params.text, /Не удалось скачать файл\. Прежнее древо цело/);
+        assert.match(trace.findLast(row => row.method === 'sendMessage').params.text, /Не удалось скачать файл\. Прежнее древо цело/);
         await command('/bell');
     });
     console.log('TRACE ' + JSON.stringify(trace));
@@ -761,7 +793,8 @@ if (process.argv[2] === '--run-bundle') {
 
     test('guarded migrations allow only the expected new table or an already synchronized schema', () => {
         const schema = readFileSync(new URL('schema.js', bundle), 'utf8');
-        for (const [table, upgrade] of [['ged_import_panel', 'import-panel-upgrade'], ['runtime_journal', 'runtime-journal-upgrade']]) {
+        for (const [table, upgrade] of [['ged_import_panel', 'import-panel-upgrade'], ['runtime_journal', 'runtime-journal-upgrade'],
+            ['import_task_state', 'import-stop-upgrade']]) {
             const output = `Schema out of sync — 1 change:\n  +  ${table}   new table\n\n@@ ${table}: new table @@`;
             assert.doesNotThrow(() => checkMigration(output, schema, true, upgrade));
             assert.doesNotThrow(() => checkMigration(output, schema, false, upgrade, true));
