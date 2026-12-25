@@ -22,7 +22,8 @@ import {
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
-import { cancelImportTask, importStopMarkup, importTaskStatus, releaseImportTask, startImportTask } from '../lib/import-task-state.js';
+import { advanceImportTask, bindImportNotice, cancelImportTask, importBlocksEdit, importStopMarkup, importTaskStatus, recoverableImport,
+    releaseImportTask, startImportTask } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
@@ -43,19 +44,27 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
     const resumeImport = !ctx?.local && /^import:resume:([1-9]\d*)$/.exec(data);
     if (resumeImport) {
         const panelId = Number(resumeImport[1]);
-        const job = Number.isSafeInteger(panelId) && await importTaskStatus(chatId, panelId);
-        if (job?.status !== 'queued' || job.fromId !== cq.from?.id) { await answer('запрос устарел или недоступен'); return; }
-        const saved = JSON.parse(job.progress ?? '{}');
-        if (!saved.input || saved.step <= 0) { await answer('запрос устарел или недоступен'); return; }
-        try { await tasks.enqueue('importTree', { ...saved.input, step: saved.step }); }
+        const saved = await recoverableImport(chatId);
+        if (!saved || saved.job.panelId !== panelId || saved.job.fromId !== cq.from?.id) { await answer('запрос устарел или недоступен'); return; }
+        const { job, state } = saved;
+        if (job.status === 'applying') state.step++;
+        state.started = Date.now();
+        if (!await advanceImportTask(job, 'queued', state)) { await answer('запрос устарел или недоступен'); return; }
+        try { await tasks.enqueue('importTree', { ...state.input, step: state.step }); }
         catch (error) { journal.error('import.continue.enqueue', error); await answer('Не удалось продолжить импорт'); return; }
         await answer('продолжаю импорт…');
+        return;
+    }
+    if (!ctx?.local && /^(?:del:yes$|del1:|dateless:delete$|ged:(?:rep|bak)(?::|$))/.test(data) && await importBlocksEdit(chatId)) {
+        await answer('Идёт импорт древа');
         return;
     }
     if (stopImport) {
         const panelId = Number(stopImport[1]);
         const job = Number.isSafeInteger(panelId) && await importTaskStatus(chatId, panelId);
-        if (!job || (job.fromId !== cq.from?.id && !await chatAdmin(cq.message.chat, cq.from?.id, journal))) {
+        const notice = job && JSON.parse(job.progress ?? '{}').noticeId;
+        if (!job || notice !== undefined && notice !== cq.message.message_id
+            || job.fromId !== cq.from?.id && !await chatAdmin(cq.message.chat, cq.from?.id, journal)) {
             await answer('Кнопка недоступна');
             return;
         }
@@ -705,7 +714,9 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         }
         if (deferred && !local) {
             const message = cq.message;
-            if (!await startImportTask(chatId, message.message_id, cq.from?.id ?? 0)) { await answer('импорт уже запущен или недоступен'); return; }
+            const source = { fileId: row.fileId, flat: /\.ged\.txt$/i.test(row.fileName), fileName: row.fileName,
+                trim: Boolean((await getSettings(chatId)).trim), importYear: new Date(Date.now() + 180 * 60000).getUTCFullYear() };
+            if (!await startImportTask(chatId, message.message_id, cq.from?.id ?? 0, source)) { await answer('импорт уже запущен или недоступен'); return; }
             journal.step('import.confirmed');
             await answer('запускаю импорт…');
             journal.step('import.task.enqueue');
@@ -718,6 +729,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             try {
                 notice = await api.sendMessage({ ...target, text: 'Импорт поставлен в очередь.', reply_markup: importStopMarkup(message.message_id) });
                 if (!Number.isSafeInteger(notice?.message_id) || notice.message_id <= 0) throw new Error('Import notice not confirmed');
+                if (!await bindImportNotice(chatId, message.message_id, notice.message_id)) throw new Error('Import notice was superseded');
                 await tasks.enqueue('importTree', { chatId, panelId: message.message_id, sourceId: Number(id), threadId: threadId ?? 0,
                     noticeId: notice.message_id, step: 0 });
             }

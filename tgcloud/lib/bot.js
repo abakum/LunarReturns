@@ -321,7 +321,11 @@ export async function upsertPerson(chatId, rec, plan) {
         if (rec.note !== undefined) set.note = rec.note || null;
         if (rec.abt !== undefined) set.birtAbt = rec.abt || 0;
         if (rec.dabt !== undefined) set.deatAbt = rec.dabt || 0;
-        if (plan) { Object.assign(existing, set); return recOfIndi(existing); }
+        if (plan) {
+            if (Object.keys(set).length) await plan.update?.(indi, existing, set);
+            Object.assign(existing, set);
+            return recOfIndi(existing);
+        }
         if (Object.keys(set).length)
             await db.update(indi).set(set)
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, existing.xref))).run();
@@ -337,7 +341,7 @@ export async function upsertPerson(chatId, rec, plan) {
         sex: rec.sex ?? null, plac: rec.plac ?? null, deatPlac: rec.plac2 ?? null, note: rec.note ?? null,
         birtAbt: rec.abt ?? 0, deatAbt: rec.dabt ?? 0,
     };
-    if (plan) { plan.person(row); return recOfIndi(row); }
+    if (plan) { await plan.person(row); return recOfIndi(row); }
     await db.insert(indi).values(row).run();
     return (await personRows(chatId)).find(r => r.xref === xref) || null;
 }
@@ -348,7 +352,7 @@ async function stubOf(chatId, name, plan) {
     if (cur) return cur.xref;
     const xref = plan ? plan.next('S') : await nextIndiXref(chatId, "S");
     const row = { chatId, xref, name, birtD: null };
-    if (plan) plan.person(row);
+    if (plan) await plan.person(row);
     else await db.insert(indi).values(row).run();
     return xref;
 }
@@ -373,7 +377,7 @@ async function upsertWedding(chatId, rec, plan) {
                 ...(rec.dd !== undefined ? { divD: rec.dd || null, divAbt: rec.dabt ?? 0 } : {}),
                 ...(rec.plac2 !== undefined ? { divPlac: rec.plac2 || null } : {}),
             };
-            if (plan) { Object.assign(f, fields); return { fx: f.xref }; }
+            if (plan) { await plan.update?.(fam, f, fields); Object.assign(f, fields); return { fx: f.xref }; }
             await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, f.xref))).run();
             return weddingByFx(chatId, f.xref);
         }
@@ -385,25 +389,27 @@ async function upsertWedding(chatId, rec, plan) {
         marrD: rec.d, marrAbt: rec.abt ?? 0, marrPlac: rec.plac ?? null, note: rec.note ?? null,
         divD: rec.dd ?? null, divAbt: rec.dabt ?? 0, divPlac: rec.plac2 ?? null,
     };
-    if (plan) { plan.family(row); return { fx: xref }; }
+    if (plan) { await plan.family(row); return { fx: xref }; }
     await db.insert(fam).values(row).run();
     return weddingByFx(chatId, xref);
 }
 
-function flatWritePlan() {
+function flatWritePlan(writer) {
     const people = new Map(), named = new Map(), stubs = new Map(), dated = new Map(), families = new Map(), children = new Map();
     const counters = { P: 0, S: 0, W: 0 };
     return {
-        people, named, stubs, dated, families, children,
+        people, named, stubs, dated, families, children, update: writer?.update,
         next: prefix => prefix + ++counters[prefix],
-        person(row) {
+        async person(row) {
+            if (writer) await writer.insert(indi, row);
             people.set(row.xref, row);
             if (!named.has(row.name)) named.set(row.name, []);
             named.get(row.name).push(row);
             if (row.birtD == null) stubs.set(row.name, row);
             else dated.set(JSON.stringify([row.name, row.birtD]), row);
         },
-        family(row) {
+        async family(row) {
+            if (writer) await writer.insert(fam, row);
             families.set(row.xref, row);
             if (row.xref.startsWith('W')) counters.W = Math.max(counters.W, Number(row.xref.slice(1)) || 0);
         },
@@ -412,7 +418,7 @@ function flatWritePlan() {
 
 async function writeImportRows(table, rows, journal, label) {
     if (!rows.length) return;
-    if (!journal.stageRows) await journal.checkpoint(`import.write.${label} total=${rows.length}`);
+    await journal.checkpoint(`import.write.${label} total=${rows.length}`);
     // Stay below the classic SQLite parameter limit and bound each request's text.
     const encoder = new TextEncoder();
     const columns = [...new Set(rows.flatMap(Object.keys))];
@@ -421,14 +427,11 @@ async function writeImportRows(table, rows, journal, label) {
     const flush = async () => {
         if (!batch.length) return;
         const stage = `import.write.${label} batch=${++number} rows=${batch.length} params=${batch.length * columns.length} data_bytes=${bytes} before=${from}/${rows.length}`;
-        if (!journal.stageRows) journal.step(stage);
-        if (journal.stageRows) await journal.stageRows(label, batch);
-        else {
-            await journal.flush();
-            await db.insert(table).values(batch).run();
-        }
+        journal.step(stage);
+        await journal.flush();
+        await db.insert(table).values(batch).run();
         from += batch.length;
-        if (!journal.stageRows && (from === batch.length || from % (limit * 20) === 0 || from === rows.length))
+        if (from === batch.length || from % (limit * 20) === 0 || from === rows.length)
             await journal.checkpoint(`import.write.${label} written=${from}/${rows.length}`);
         batch = [];
         bytes = 0;
@@ -436,7 +439,6 @@ async function writeImportRows(table, rows, journal, label) {
     for (const values of rows) {
         const row = Object.fromEntries(columns.map(key => [key, values[key] ?? null]));
         const size = encoder.encode(JSON.stringify(row)).length;
-        if (journal.stageRows && size + 128 > 480 * 1024) throw new Error('Import row too large');
         if (batch.length && (batch.length >= limit || bytes + size > 480 * 1024)) await flush();
         batch.push(row);
         bytes += size;
@@ -451,8 +453,8 @@ async function writeImportRows(table, rows, journal, label) {
 // Роспись самодостаточна: корень (герой ветви) — первая персона, не ребёнок
 // внутри росписи и не половина пары; его дети привязываются его семьями.
 // → { persons, fams, links, errors }
-export async function applyTree(chatId, tree, journal, cleared = false) {
-    const plan = cleared && journal?.checkpoint ? flatWritePlan() : null;
+export async function applyTree(chatId, tree, journal, cleared = false, writer) {
+    const plan = writer || cleared && journal?.checkpoint ? flatWritePlan(writer) : null;
     const rep = { persons: 0, fams: 0, links: 0, errors: tree.errors.map(e => ({ ...e })) };
     const sexN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].sex : null);
     const nameN = i => (i !== null && i !== undefined && tree.persons[i] ? tree.persons[i].rec.n : "");
@@ -465,7 +467,7 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
         usedSolo.add(x);
         if (rows.some(f => f.xref === x)) return x;
         const row = { chatId, xref: x, adhoc: true, husb: mx || null, wife: fx || null };
-        if (plan) plan.family(row);
+        if (plan) await plan.family(row);
         else await db.insert(fam).values(row).run();
         rep.fams++;
         if (mx === null || fx === null) usedSolo.add(x);
@@ -485,7 +487,12 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
             const fields = { sex: p.sex || null, ...(p.note ? { note: p.note } : {}), ...(rec.plac ? { plac: rec.plac } : {}) };
             const death = rec.dd || rec.dabt === DEAT_Y_ABT ? { deatD: rec.dd, deatH: rec.dh ?? null, deatM: rec.dm ?? null,
                 dsrcH: rec.dsrcH ?? null, dsrcM: rec.dsrcM ?? null, deatPlac: rec.plac2 ?? null, deatAbt: rec.dabt ?? 0 } : null;
-            if (plan) Object.assign(plan.people.get(x), fields, death);
+            if (plan) {
+                const row = plan.people.get(x);
+                await writer?.update(indi, row, fields);
+                if (death) await writer?.update(indi, row, death);
+                Object.assign(row, fields, death);
+            }
             else {
                 const match = and(eq(indi.chatId, chatId), eq(indi.xref, x));
                 await db.update(indi).set(fields).where(match).run();
@@ -522,7 +529,11 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
             marrD: w.rec.d ?? null, marrAbt: w.rec.abt ?? 0, marrPlac: w.rec.plac ?? null, note: w.note || null,
             divD: w.rec.dd ?? null, divAbt: w.rec.dabt ?? 0, divPlac: w.rec.plac2 ?? null,
         };
-        if (plan) Object.assign(plan.families.get(fxx), fields);
+        if (plan) {
+            const row = plan.families.get(fxx);
+            await writer?.update(fam, row, fields);
+            Object.assign(row, fields);
+        }
         else await db.update(fam).set(fields).where(and(eq(fam.chatId, chatId), eq(fam.xref, fxx))).run();
     }
     if (!plan) await journal?.checkpoint?.(`import.apply.children families=${rep.fams}`);
@@ -562,26 +573,31 @@ export async function applyTree(chatId, tree, journal, cleared = false) {
             .where(and(eq(chil.chatId, chatId), eq(chil.fam, fxx), eq(chil.indi, cx))).get();
         if (!has) {
             const row = { chatId, fam: fxx, indi: cx };
-            if (plan) plan.children.set(key, row);
+            if (plan) {
+                if (writer) await writer.insert(chil, row);
+                plan.children.set(key, row);
+            }
             else await db.insert(chil).values(row).run();
             rep.links++;
         }
     }
     // роспись без гедкома тоже восстанавливает интерактивные связи (edges) — иначе
     // /gedcom после импорта росписи .txt не видит связей
-    if (plan) {
+    if (writer) {
+        for (const edge of missingEdges(chatId, [...plan.people.values()], plan.families.values(), plan.children.values(), []))
+            await writer.insert(edges, edge);
+    } else if (plan) {
         const people = [...plan.people.values()], families = [...plan.families.values()], children = [...plan.children.values()];
-        const links = [...missingEdges(chatId, people, families, children, [])];
         await writeImportRows(indi, people, journal, 'persons');
         await writeImportRows(fam, families, journal, 'families');
         await writeImportRows(chil, children, journal, 'children');
-        await writeImportRows(edges, links, journal, 'edges');
+        await writeImportRows(edges, [...missingEdges(chatId, people, families, children, [])], journal, 'edges');
     } else {
         if (journal?.checkpoint) await journal.checkpoint(`import.apply.edges children=${rep.links}`);
         else journal?.step('import.apply.edges');
         await restoreEdges(chatId, journal);
     }
-    if (!journal?.stageRows) rep.chartWarnings = await importChartWarnings(chatId, journal);
+    if (!writer) rep.chartWarnings = await importChartWarnings(chatId, journal);
     return rep;
 }
 
@@ -2161,16 +2177,17 @@ async function uniqueImportKey(name, birtD, yearly, xref, exists) {
 // именованные дети без ДР получают оценку с учётом порядка CHIL;
 // бездатные супруги вне CHIL могут остаться заглушками (birtD null).
 // Возвращает краткий отчёт. Повторный импорт лечит любые старые данные
-export async function importGedcom(chatId, g, journal, batched = false) {
-    g = mskGedcom(g);
-    if (!journal?.stageRows) await clearChatTree(chatId, journal);
+export async function importGedcom(chatId, g, journal, batched = false, writer) {
+    g = mskGedcom(g, writer?.importYear);
+    if (!writer) await clearChatTree(chatId, journal);
     const people = [], families = [], children = new Map(), links = [], keys = new Set();
     const insertPerson = async row => {
-        if (!batched) return db.insert(indi).values(row).run();
-        people.push(row);
+        if (writer) await writer.insert(indi, row);
+        else if (!batched) return db.insert(indi).values(row).run();
+        else people.push(row);
         if (row.birtD != null) keys.add(JSON.stringify([row.name, row.birtD]));
     };
-    const unique = (name, date, yearly, xref) => batched
+    const unique = (name, date, yearly, xref) => batched || writer
         ? uniqueImportKey(name, date, yearly, xref, (n, d) => keys.has(JSON.stringify([n, d])))
         : uniqueKeyOf(chatId, name, date, false, yearly, xref);
     const byX = new Map(); // xref файла → xref в базе (совпавшие «Имя Д» — один)
@@ -2185,7 +2202,7 @@ export async function importGedcom(chatId, g, journal, batched = false) {
     const dups = []; // разруленные коллизии ключа «Имя Д»
     const resolved = new Map(); // xref → итоговая дата дубля (наследование ДР супругой)
     const personInterval = Math.max(250, Math.ceil(g.indis.length / 8));
-    if (!batched) await journal?.checkpoint?.(`import.apply.persons total=${g.indis.length}`);
+    if (!batched && !writer) await journal?.checkpoint?.(`import.apply.persons total=${g.indis.length}`);
     for (const ind of g.indis) {
         if (!ind.name || !(ind.birt && ind.birt.date)) continue;
         const u = await unique(ind.name, ind.birt.date, false, ind.__xref);
@@ -2213,17 +2230,17 @@ export async function importGedcom(chatId, g, journal, batched = false) {
         byX.set(ind.__xref, ind.__xref);
         datedKeys.set(ind.__xref, u.name + ' ' + u.birtD);
         persons++;
-        if (!batched && journal?.checkpoint && (persons === 25 || persons === 100 || persons % personInterval === 0))
+        if (!batched && !writer && journal?.checkpoint && (persons === 25 || persons === 100 || persons % personInterval === 0))
             await journal.checkpoint(`import.apply.persons persons=${persons}`);
     }
-    if (!batched) await journal?.checkpoint?.(`import.apply.estimated persons=${persons}`);
+    if (!batched && !writer) await journal?.checkpoint?.(`import.apply.estimated persons=${persons}`);
     const { dateOf, birthOrderErrors, childrenByFamily } = gedFictiveDates(g, famRefs, resolved);
     const dateProtectedRefs = new Set(g.fams.flatMap(f => [...f.chil, ...(f.chil.length ? [f.husb, f.wife] : [])]));
     // Второй проход: бездатным супругам и детям — EST с точностью опоры.
     for (const ind of g.indis) {
         if (!ind.name || (ind.birt && ind.birt.date)) continue;
         if (!famRefs.has(ind.__xref)) continue;
-        if (!batched && journal?.checkpoint && persons && persons % personInterval === 0)
+        if (!batched && !writer && journal?.checkpoint && persons && persons % personInterval === 0)
             await journal.checkpoint(`import.apply.estimated persons=${persons}`);
         const estimated = dateOf.get(ind.__xref);
         if (!estimated) {
@@ -2274,7 +2291,8 @@ export async function importGedcom(chatId, g, journal, batched = false) {
     let famCount = 0, childCount = 0;
     const importedEdges = new Set();
     const familyInterval = Math.max(250, Math.ceil(g.fams.length / 8));
-    if (!batched) await journal?.checkpoint?.(`import.apply.families persons=${persons} total=${g.fams.length}`);
+    if (!batched && !writer) await journal?.checkpoint?.(`import.apply.families persons=${persons} total=${g.fams.length}`);
+    const familyRefs = new Set();
     for (const f of g.fams) {
         const h = f.husb && byX.get(f.husb), w = f.wife && byX.get(f.wife);
         const hasMarr = f.marr && f.marr.date;
@@ -2288,7 +2306,8 @@ export async function importGedcom(chatId, g, journal, batched = false) {
             divAbt: f.div?.date ? f.div.abt ?? 0 : f.div?.yes ? DIV_Y_ABT : 0,
             divPlac: f.div && f.div.plac ? f.div.plac : null,
         };
-        if (batched) families.push(family);
+        if (writer) { await writer.insert(fam, family); familyRefs.add(family.xref); }
+        else if (batched) families.push(family);
         else await db.insert(fam).values(family).run();
         famCount++;
         for (const cx of childrenByFamily.get(f)) {
@@ -2296,11 +2315,17 @@ export async function importGedcom(chatId, g, journal, batched = false) {
             if (!c) continue;
             try {
                 const row = { chatId, fam: f.__xref, indi: c, adopted: f.adopted.includes(cx) };
-                if (batched) {
+                if (writer) {
+                    const key = JSON.stringify([f.__xref, c]);
+                    const duplicate = children.has(key);
+                    await writer.insert(chil, row, duplicate);
+                    if (!duplicate) { children.set(key, row); childCount++; }
+                } else if (batched) {
                     const key = JSON.stringify([f.__xref, c]);
                     if (!children.has(key)) { children.set(key, row); childCount++; }
                 } else { await db.insert(chil).values(row).run(); childCount++; }
             } catch (error) {
+                if (writer) throw error;
                 if (journal && !/UNIQUE constraint failed|SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)/i.test(error?.code + ' ' + error?.message)) {
                     journal.error('import.children.write', error);
                 }
@@ -2312,21 +2337,29 @@ export async function importGedcom(chatId, g, journal, batched = false) {
                 const edge = JSON.stringify([pk, ck]);
                 if (importedEdges.has(edge)) continue;
                 const row = { chatId, parent: pk, child: ck, who: 'c', famXref: f.__xref };
-                if (batched) links.push(row);
+                if (writer) await writer.insert(edges, row);
+                else if (batched) links.push(row);
                 else await db.insert(edges).values(row).run();
                 importedEdges.add(edge);
             }
         }
-        if (!batched && journal?.checkpoint && famCount % familyInterval === 0 && famCount < g.fams.length)
+        if (!batched && !writer && journal?.checkpoint && famCount % familyInterval === 0 && famCount < g.fams.length)
             await journal.checkpoint(`import.apply.families families=${famCount}/${g.fams.length} children=${childCount}`);
     }
     // ADOP + FAMC у персоны: усыновление в указанной семье (PEDI мог не быть)
-    if (!batched) await journal?.checkpoint?.(`import.apply.adoptions families=${famCount} children=${childCount}`);
+    if (!batched && !writer) await journal?.checkpoint?.(`import.apply.adoptions families=${famCount} children=${childCount}`);
     for (const ind of g.indis) {
         if (!ind.adopFams || !ind.adopFams.length) continue;
         const c = byX.get(ind.__xref);
         if (!c) continue;
         for (const fx of ind.adopFams) {
+            if (writer) {
+                if (!familyRefs.has(fx)) continue;
+                const child = children.get(JSON.stringify([fx, c]));
+                await writer.update(chil, { chatId, fam: fx, indi: c }, { adopted: true }, !child);
+                if (child) child.adopted = true;
+                continue;
+            }
             if (batched) {
                 const child = children.get(JSON.stringify([fx, c]));
                 if (child) child.adopted = true;
@@ -2344,7 +2377,7 @@ export async function importGedcom(chatId, g, journal, batched = false) {
         await writeImportRows(edges, links, journal, 'edges');
     }
     return { persons, fams: famCount, links: childCount, errors: [], dups, birthOrderErrors,
-        chartWarnings: journal?.stageRows ? undefined : await importChartWarnings(chatId, journal) };
+        chartWarnings: writer ? undefined : await importChartWarnings(chatId, journal) };
 }
 
 // резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);

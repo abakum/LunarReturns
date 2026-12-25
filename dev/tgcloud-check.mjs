@@ -19,9 +19,11 @@ const tree = names.map((name, i) => '-'.repeat(i + 1) + name).join('\n');
 const input = ['/bell', tree, '/bell'];
 const gedTree = '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n0 @I1@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR';
 const gedWithDateless = gedTree.replace('0 TRLR', '0 @I42@ INDI\n1 NAME Бездатный\n0 @I43@ INDI\n1 NAME Супруга\n0 @F1@ FAM\n1 HUSB @I42@\n1 WIFE @I43@\n0 TRLR');
+const importedChild = '0 @I45@ INDI\n1 NAME Ребёнок\n1 BIRT\n2 DATE 10 APR 2000\n1 ADOP\n2 FAMC @F1@\n';
 const importFixtures = [
     ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
-    ['ged', gedWithDateless.replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
+    ['ged', gedWithDateless.replace('0 @F1@ FAM', importedChild + '0 @F1@ FAM\n1 CHIL @I45@')
+        .replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
 ];
 const documents = [
     { file_id: 'ged', file_name: 'Древо чата.ged' },
@@ -148,15 +150,36 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
         });
     } else if (batches) {
-        const { indi, fam, chil, edges, gedDrops, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { indi, fam, chil, edges, gedDrops, runtimeJournal, importTaskPart } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const tables = [indi, fam, chil, edges];
         const storedLog = id => db.select().from(gedDrops).where(eq(gedDrops.chatId, 2 ** 52 + id)).get();
         const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
         const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
         let inputText, panel, measuring = false, expectSingleRows = false, reads = 0;
+        let interrupted = [], forced = new Set(), restoreClock = () => {};
         const writes = new Map(), labels = new Map([[indi, 'persons'], [fam, 'families'], [chil, 'children'], [edges, 'edges']]);
         const insert = db.insert.bind(db), select = db.select.bind(db);
+        const update = db.update.bind(db);
+        const exhaustBudget = () => {
+            const realNow = Date.now;
+            Date.now = () => realNow() + 11001;
+            restoreClock = () => { Date.now = realNow; };
+        };
+        let interruptedUpdate = false;
+        db.update = table => {
+            const query = update(table);
+            if (!expectSingleRows || interruptedUpdate || ![indi, chil].includes(table)) return query;
+            return { set: fields => ({ where(...conditions) {
+                const statement = query.set(fields).where(...conditions);
+                return { async run() {
+                    const result = await statement.run();
+                    interruptedUpdate = true;
+                    exhaustBudget();
+                    return result;
+                } };
+            } }) };
+        };
         const run = db.run.bind(db);
         let lastSaved = '', savedBatches = 0;
         const durableSteps = [];
@@ -178,7 +201,10 @@ if (process.argv[2] === '--run-bundle') {
         db.insert = table => {
             const query = insert(table);
             return { values(rows) {
-                if (expectSingleRows && tables.includes(table)) assert.ok(Array.isArray(rows), 'Cloud continuations write batches');
+                if (expectSingleRows) {
+                    assert.notEqual(table, importTaskPart, 'No staged rows during a new import');
+                    if (tables.includes(table)) assert.ok(!Array.isArray(rows), 'Cloud continuations write one row');
+                }
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
                     assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
@@ -190,7 +216,18 @@ if (process.argv[2] === '--run-bundle') {
                         'The batch parameters must be saved before every insert');
                     writes.set(label, { number: number + 1, count: count + rows.length });
                 }
-                return query.values(rows);
+                const statement = query.values(rows);
+                if (expectSingleRows && tables.includes(table) && !forced.has(table)) {
+                    forced.add(table);
+                    const run = statement.run;
+                    statement.run = async () => {
+                        const result = await run();
+                        exhaustBudget();
+                        interrupted.push(table);
+                        return result;
+                    };
+                }
+                return statement;
             } };
         };
         await withBotApi(async (method, params) => {
@@ -210,10 +247,18 @@ if (process.argv[2] === '--run-bundle') {
                 inputText = text;
                 const target = { id, type: 'private' };
                 await post({ chat: target, document: { file_id: 'fixture', file_name: 'tree.' + format } });
+                forced = new Set();
+                interrupted = [];
+                interruptedUpdate = false;
                 expectSingleRows = true;
                 try {
                     await deliver(callback, 'callback_query', { id: 'tap', from, data: panel.params.reply_markup.inline_keyboard[0][1].callback_data,
-                        message: { chat: target, message_id: panel.messageId } });
+                        message: { chat: target, message_id: panel.messageId } }, false);
+                    while (pendingTasks.length) {
+                        try { await runTask(pendingTasks.shift()); } finally { restoreClock(); }
+                    }
+                    assert.deepEqual(interrupted, tables);
+                    assert.ok(interruptedUpdate);
                 } finally { expectSingleRows = false; }
             };
             for (const [i, [format, text]] of importFixtures.entries()) {
@@ -257,7 +302,8 @@ if (process.argv[2] === '--run-bundle') {
             const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
             assert.match(newImportLog.content, /callback_query\.start[\s\S]+import\.confirmed[\s\S]+import\.task\.start/);
             assert.doesNotMatch(newImportLog.content, /message\.start|import\.pending\.ready/);
-            assert.match(newImportLog.content, /phase=prepare[\s\S]+phase=backup[\s\S]+phase=clear[\s\S]+phase=write[\s\S]+phase=report/);
+            assert.match(newImportLog.content, /phase=prepare[\s\S]+phase=backup[\s\S]+phase=clear[\s\S]+phase=write[\s\S]+import\.report/);
+            assert.doesNotMatch(newImportLog.content, /import\.apply\.chart/);
             assert.match(content, /import\.write\.persons written=47\/5257/);
             assert.match(content, /import\.done persons=5257 families=1 children=5256/);
             assert.match(content, /import\.write\.done[\s\S]+import\.apply\.chart\.done[\s\S]+import\.done/);
@@ -281,7 +327,7 @@ if (process.argv[2] === '--run-bundle') {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
         const large = new TextEncoder().encode(longText);
         let mode, pendingRace;
-        const { gedDrops, gedImportPanel, indi, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { gedDrops, gedImportPanel, indi, importTaskState, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const insert = db.insert.bind(db);
         await insert(gedDrops).values({ chatId: chat.id, fileName: 'old.ged.txt', content: '-Старая заявка 1940-01-01', fromId: from.id, ts: Date.now() }).run();
@@ -293,6 +339,15 @@ if (process.argv[2] === '--run-bundle') {
             if (table === indi && mode === 'no-apply') return {
                 values: () => ({ onConflictDoNothing() { return this; }, run: async () => { throw new Error('SQLITE_FULL'); } }),
             };
+            if (table === indi && mode === 'committed-without-reply') return { values(rows) {
+                const statement = query.values(rows);
+                const run = statement.run;
+                statement.run = async () => {
+                    await run();
+                    throw new Error('SQLITE_IOERR');
+                };
+                return statement;
+            } };
             if (table === indi && mode === 'yield-write') return { values(rows) {
                 const statement = query.values(rows);
                 const run = statement.run;
@@ -459,12 +514,35 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = true;
             try { await runTask(write); } finally { restoreClock(); failEnqueue = false; }
             await runTask(write); // An obsolete step cannot write again.
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            assert.deepEqual(await people(), ['Анна']);
             const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('import:resume:'));
             assert.ok(resume);
             await tap(resume, 0);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             const resumed = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
             assert.match(resumed.content, /phase=write cursor=1[\s\S]+import\.done/);
+            await command('/rm gedcom');
+            await command('Прежний 1940-01-01');
+            panel = await offer();
+            await tap(panel, 1, false);
+            for (let i = 0; i < 3; i++) await runTask(pendingTasks.shift());
+            mode = 'committed-without-reply';
+            await assert.rejects(runTask(pendingTasks.shift()), /SQLITE_IOERR/);
+            mode = undefined;
+            assert.deepEqual(await people(), ['Анна']);
+            const lock = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chat.id)).get();
+            const progress = JSON.parse(lock.progress);
+            assert.equal(progress.cursor, 0);
+            assert.deepEqual(progress.pending, { kind: 'insert', table: 'indi', identity: ['P1'] });
+            await db.update(importTaskState).set({ progress: JSON.stringify({ ...progress, started: Date.now() - 60001 }) })
+                .where(eq(importTaskState.chatId, chat.id)).run();
+            await command('Параллельная запись 1960-01-01');
+            assert.match(trace.at(-1).text, /Идёт импорт/);
+            await command('/log');
+            const recovery = trace.at(-1);
+            assert.equal(recovery.filename, 'log.txt');
+            await tap(recovery, 0);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             await command('/rm gedcom');
             await command('Прежний 1940-01-01');
             for (mode of ['no-backup', 'success', 'no-apply']) {
@@ -473,7 +551,7 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'no-apply') await assert.rejects(tap(panel), /SQLITE_FULL/);
                 else await tap(panel);
                 if (mode !== 'no-backup') await tap(panel);
-                assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + 1);
+                assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + (mode === 'no-backup' ? 1 : 2));
                 if (mode === 'no-backup') assert.equal((await pending()).panelId, panel.messageId);
                 else assert.equal(await pending(), null);
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
@@ -648,7 +726,7 @@ if (process.argv[2] === '--run-bundle') {
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         assert.deepEqual(trace.filter(row => row.method === 'getFileContent').map(row => row.params),
-            ['ged', 'txt', 'missing']);
+            ['ged', 'ged', 'txt', 'txt', 'missing']);
         for (const [i, document] of documents.slice(0, 2).entries()) {
             const toast = trace.findIndex(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === document.file_id);
             const applied = trace.findIndex((row, at) => at > toast && row.method === 'editMessageText'
@@ -692,8 +770,8 @@ if (process.argv[2] === '--run-bundle') {
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         const stored = JSON.parse(readFileSync(join(dir, 'cloud.json'), 'utf8')).runtime_journal.find(row => row.chatId === 1);
-        assert.match(stored.content, /ERROR import\.write\.persons cursor=0.*SQLITE_FULL/);
-        assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.write\.persons/);
+        assert.match(stored.content, /ERROR import\.write\.indi row=1: SQLITE_FULL/);
+        assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.write\.indi/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
         assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
@@ -702,7 +780,8 @@ if (process.argv[2] === '--run-bundle') {
         assert.ok(!trace.some(row => row.text?.startsWith('Импорт +')));
         assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
-        assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '') || row.filename === 'log.txt'));
+        assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '')));
+        assert.equal(trace.filter(row => row.filename === 'log.txt').length, 1, 'Only explicit /log sends a journal');
     });
 
     test('built tgcloud consumes a pre-upgrade import once without downloading it again', t => {

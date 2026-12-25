@@ -19,6 +19,7 @@ import {
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
+import { importBlocksEdit, recoverableImport } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
@@ -296,6 +297,11 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     }
     const replyTo = local && message.message_id;
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+    const editBlocked = async () => {
+        if (local || !await importBlocksEdit(chatId)) return false;
+        await api.sendMessage({ chat_id: chatId, text: 'Идёт импорт древа. Повторите команду после завершения.' });
+        return true;
+    };
 
     const removeGedcom = !local && /^\/rm(?:@(\w+))?\s+gedcom$/i.exec(text);
     if (removeGedcom) {
@@ -308,6 +314,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
             await api.sendMessage({ ...target, text: 'Удалять древо могут только администраторы чата.' });
             return;
         }
+        if (await editBlocked()) return;
         try { await clearChatTree(chatId, undefined, trace); }
         catch (error) {
             journal.error(null, error);
@@ -340,8 +347,13 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
                 ...rows.map(row => `${row.name} | ${row.fields} | ${row.row_count} | ${row.text_bytes}`),
                 'Байты текста не включают служебные данные, числа и индексы SQLite.'].join('\n');
         } catch (error) { journal?.error('log.stats', error); stats = 'Не удалось получить статистику БД.'; }
+        const recover = await recoverableImport(chatId);
         await api.sendDocument({ ...target, document: new InputFile(new TextEncoder().encode(log || 'Журнала пока нет.\n'),
-            'log.txt', { type: 'text/plain' }), caption: stats });
+            'log.txt', { type: 'text/plain' }), caption: stats,
+            ...(recover && recover.job.fromId === message.from?.id ? { reply_markup: { inline_keyboard: [[
+                { text: 'Продолжить', callback_data: `import:resume:${recover.job.panelId}` },
+            ]] } } : {}),
+        });
         return;
     }
 
@@ -411,6 +423,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     // триггер — сразу применяем (ветвь цитируемого срезана, роспись привита);
     // просто дроп — то же подтверждение замены, что у .ged
     if (message.document && /\.ged\.txt$/i.test(message.document.file_name || "")) {
+        if (await editBlocked()) return;
         await txtDrop(chatId, message.document, message.from?.id, message.reply_to_message, local, message.message_id, journal);
         return;
     }
@@ -676,6 +689,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     if (g) {
         const st = gedStats(g);
         if (st.persons || st.links) {
+            if (await editBlocked()) return;
             const measure = journal && ((stage, run) => { journal.step('import.' + stage); return run(); });
             const r = await replaceWithGedcom(chatId, g, true, local?.replaceTree, measure, undefined, journal);
             await sendLong(chatId, r.head, undefined, undefined, 0, false, journal);
@@ -825,6 +839,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     if (lines0.some(l => /^[-+=]/.test(l))) {
         const tree = parseTree(text);
         if (tree.persons.length || tree.errors.length) {
+            if (await editBlocked()) return;
             // The reply resolver has already validated the current hero.
             let anchor = null;
             if (resolved) {
@@ -848,6 +863,7 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     // росписью -+= в ответе на героя (cutAndGraft выше)
 
     const lines = text.split(/\s*\n+\s*/).filter(Boolean);
+    if (!local && lines.some(line => { const result = parseTrigger(line); return result && !result.error; }) && await editBlocked()) return;
     // точечная правка: одна строка без маркера в ответе на триггер (сообщение
     // пользователя) — ПОЛНАЯ замена записи цитируемого (пол не трогается,
     // ветвь и связи целы); якорь не персона — правки нет, обычный ввод

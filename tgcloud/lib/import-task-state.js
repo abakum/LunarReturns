@@ -3,19 +3,21 @@ import { eq } from 'sdk/db';
 import { importTaskPart, importTaskState } from '../schema.js';
 
 const key = (chatId, panelId) => [eq(importTaskState.chatId, chatId), eq(importTaskState.panelId, panelId)];
+const active = progress => [1, 2].includes(progress.v) && Date.now() - (progress.started ?? 0) < 60000;
+const destructive = progress => ['clear', 'write', 'report'].includes(progress.phase);
 
 export const importTaskStatus = (chatId, panelId) => db.select({ status: importTaskState.status, fromId: importTaskState.fromId, progress: importTaskState.progress }).from(importTaskState)
     .where(...key(chatId, panelId)).get();
 
-export async function startImportTask(chatId, panelId, fromId) {
+export async function startImportTask(chatId, panelId, fromId, source) {
     const current = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
     const previous = JSON.parse(current?.progress ?? '{}');
     const running = ['preparing', 'applying'].includes(current?.status)
-        || current?.status === 'queued' && ['clear', 'write', 'report'].includes(previous.phase);
-    const fresh = previous.v === 1 && Date.now() - (previous.started ?? 0) < 60000;
+        || current?.status === 'queued' && destructive(previous);
+    const fresh = active(previous);
     // Old deployments could leave an applying row without any continuation state.
     if (current && (current.panelId >= panelId || running && fresh)) return false;
-    const progress = JSON.stringify({ v: 1, step: 0, started: Date.now() });
+    const progress = JSON.stringify({ v: 2, step: 0, started: Date.now(), source });
     const result = current
         ? await db.update(importTaskState).set({ panelId, fromId, status: 'queued', progress })
             .where(...key(chatId, current.panelId), eq(importTaskState.status, current.status), eq(importTaskState.progress, current.progress)).run()
@@ -29,6 +31,30 @@ export async function startImportTask(chatId, panelId, fromId) {
 }
 
 export const readImportTask = (chatId, panelId) => db.select().from(importTaskState).where(...key(chatId, panelId)).get();
+
+export async function bindImportNotice(chatId, panelId, noticeId) {
+    const job = await readImportTask(chatId, panelId);
+    if (!job || job.status !== 'queued') return false;
+    const progress = JSON.parse(job.progress);
+    if (progress.v !== 2 || progress.step !== 0 || progress.noticeId !== undefined) return false;
+    return advanceImportTask(job, 'queued', { ...progress, noticeId });
+}
+
+export async function importBlocksEdit(chatId) {
+    const job = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
+    if (!job || job.status === 'cancelled') return false;
+    const progress = JSON.parse(job.progress);
+    // A timed-out writer can still resume from its cursor. No edits until it is resumed or replaced.
+    return active(progress) || progress.v === 2 && destructive(progress);
+}
+
+export async function recoverableImport(chatId) {
+    const job = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
+    if (!job) return;
+    const state = JSON.parse(job.progress);
+    if (state.v === 2 && state.input && (job.status === 'queued' && state.step > 0
+        || job.status === 'applying' && state.phase === 'write' && !active(state))) return { job, state };
+}
 
 export async function advanceImportTask(job, status, progress) {
     const result = await db.update(importTaskState).set({ status, progress: JSON.stringify(progress) })
@@ -49,14 +75,6 @@ export async function cancelImportTask(chatId, panelId) {
     return true;
 }
 
-const partKey = (chatId, panelId, kind) => `${chatId}:${panelId}:${kind}`;
-export async function saveImportPart(chatId, panelId, kind, content) {
-    await db.insert(importTaskPart).values({ key: partKey(chatId, panelId, kind), chatId, panelId, kind, content })
-        .run();
-}
-export async function readImportPart(chatId, panelId, kind) {
-    return (await db.select().from(importTaskPart).where(eq(importTaskPart.key, partKey(chatId, panelId, kind))).get())?.content;
-}
 export const clearImportParts = (chatId, panelId) => db.delete(importTaskPart)
     .where(eq(importTaskPart.chatId, chatId), eq(importTaskPart.panelId, panelId)).run();
 
