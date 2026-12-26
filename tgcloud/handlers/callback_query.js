@@ -226,17 +226,15 @@ async function handleCallback(cq, ctx, journal) {
     // finalText — сообщение с ✂️
     const tailDoc = async (text, nameBase, ext = ".ged.txt", finalText = null, markup = undefined) => {
         const base = fileBaseOf(nameBase || "Продолжение") + ext;
-        // BOM и метка «не для прививки»; если роспись уже несёт метку — не двоим
-        const content = "\uFEFF" + (text.trimStart().toLowerCase()
-            .startsWith(NOT_FOR_GRAFT.toLowerCase())
-            ? text : NOT_FOR_GRAFT + "\n" + text);
+        const make = () => {
+            const content = "\uFEFF" + (text.trimStart().toLowerCase().startsWith(NOT_FOR_GRAFT.toLowerCase())
+                ? text : NOT_FOR_GRAFT + "\n" + text);
+            return new InputFile(new TextEncoder().encode(content), base, { type: "text/plain" });
+        };
+        const reply_parameters = { message_id: cq.message.message_id, allow_sending_without_reply: false };
         try {
-            await api.sendDocument({
-                chat_id: chatId,
-                document: new InputFile(new TextEncoder().encode(content), base,
-                    { type: "text/plain" }),
-                reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: false },
-            });
+            if (ctx?.local?.publishAttachment) await ctx.local.publishAttachment(chatId, reply_parameters, ext.slice(1), () => [make()]);
+            else await api.sendDocument({ chat_id: chatId, document: make(), reply_parameters });
             if (finalText !== null)
                 await editWorkText(chatId, cq.message.message_id, finalText, markup);
             return;
@@ -300,10 +298,10 @@ async function handleCallback(cq, ctx, journal) {
         // «-+=» — родословная роспись -+= древа чата: ВСЕГДА файлом .ged.txt — правка
         // этого сообщения «⏳», файл ответом на него, потом ⏳ → невидимый
         // символ (sendFlatPack с key=null; клавиатура остаётся на сообщении)
-        if (ctx?.local) await answer('пачка древа чата');
+        if (ctx?.local) await answer('родословная роспись чата');
         const markup = await startMarkup(cq.message.chat, await chatAdmin(cq.message.chat, cq.from?.id, journal),
             chatId, await getSettings(chatId));
-        if (!ctx?.local) await answer("пачка древа чата");
+        if (!ctx?.local) await answer("родословная роспись чата");
         await sendFlatPack(chatId, null, "", null,
             { edit: { message_id: cq.message.message_id, markup } }, ctx?.local, journal);
         return;
@@ -511,7 +509,7 @@ async function handleCallback(cq, ctx, journal) {
                     timing, ctx?.local?.exportSignal, ctx?.local, journal);
                 } finally { timing?.finish(status); }
             } else {
-                await answer('пачка ветви');
+                await answer('роспись ветви');
                 await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
                      { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local, journal);
             }
@@ -626,7 +624,7 @@ async function handleCallback(cq, ctx, journal) {
         if (selectRadius && !card)
             await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
         if (data !== "foctree") await answer(data === "focbell" ? "список " + focusLabel(radius)
-            : (data === "focflat" ? "пачка ветви " : "") + focusLabel(radius));
+            : (data === "focflat" ? "роспись ветви " : "") + focusLabel(radius));
         const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
         if (selectRadius) {
             await editText(head, cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref), radius));

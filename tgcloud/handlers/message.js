@@ -163,7 +163,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
     }
-    const name = doc.file_name || "пачка.ged.txt";
+    const name = doc.file_name || "роспись.ged.txt";
     let content;
     try {
         content = await downloadDoc(doc, false, journal);
@@ -181,7 +181,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         return;
     }
     if (!tree.persons.length && !tree.errors.length) {
-        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось разобрать файл " + name + " (ждём пачку «плоское древо»)" });
+        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось разобрать файл " + name + " (ждём роспись «плоское древо»)" });
         return;
     }
     // в ответе на триггер (сообщение пользователя) — ветвь цитируемого:
@@ -193,7 +193,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         if (!anchor) {
             // цитата на триггера не нашлась — добавлять молча нельзя: так
             // роспись применилась бы целиком (мимо героя)
-            await api.sendMessage({ chat_id: chatId, text: "💥 В ответе — не триггер: пачка не применена. Герой ветви должен быть «Имя ГГГГ-ММ-ДД» из древа чата." });
+            await api.sendMessage({ chat_id: chatId, text: "💥 В ответе — не триггер: роспись не применена. Герой ветви должен быть «Имя ГГГГ-ММ-ДД» из древа чата." });
             console.log("txt drop reply: триггера нет, мимо, чат", chatId);
             return;
         }

@@ -4,17 +4,19 @@ import callback from '../tgcloud/handlers/callback_query.js';
 import { getSettings, missingWorkMessage } from '../tgcloud/lib/bot.js';
 import { acquireGate, readGate, releaseGate, updateGate } from '../tgcloud/lib/chat-gate.js';
 import { fileBaseOf } from '../tgcloud/lib/chart.cjs';
-import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib/import-timing.cjs';
+import { createImportTiming, createExportTiming, logFields, workDots } from '../tgcloud/lib/import-timing.cjs';
 import { setTimeout as delay, setImmediate as yieldIO } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
+import { TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
+const fileProgress = format => `${format === 'gedcom' ? 'ged' : format}⏳`;
 
 export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool, log }) {
     const { openState } = await import('sdk/db');
@@ -46,6 +48,10 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         if (!work && /^work:cancel:\d+:[a-f0-9]{24}$/.test(query?.data ?? '')) {
             if (urgentOnly) return false;
             await call('answerCallbackQuery', { callback_query_id: query.id, text: 'Запрос устарел или недоступен' }).catch(() => {});
+            const buttons = query.message?.reply_markup?.inline_keyboard;
+            if (platform === 'wb' && buttons?.length === 1 && buttons[0]?.length === 1 && buttons[0][0].callback_data === query.data)
+                await call('editMessageReplyMarkup', { chat_id: query.message.chat.id, message_id: query.message.message_id,
+                    reply_markup: { inline_keyboard: [] } }, undefined, true).catch(() => {});
             return true;
         }
         const exporting = exportToClose(query) || work;
@@ -123,14 +129,14 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                 return;
             }
             record('gate.acquired');
-            const panel = await call('sendMessage', { ...reply, text: '⏳', reply_markup: markup }, signal, true);
+            const panel = await call('sendMessage', { ...reply, text: fileProgress('gedcom'), reply_markup: markup }, signal, true);
             const panelId = panel?.message_id;
             if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('Export panel not confirmed');
             target = { chat_id: chatId, message_id: panelId };
             key = `${chatId}:${panelId}`;
             standalone.set(key, { controller, user, button });
             stop = state.watchWork?.();
-            dots = indicator(target, '⏳', markup, signal, error => record('progress.failed', { panelId, code: failCode(error) }));
+            dots = indicator(target, fileProgress('gedcom'), markup, signal, error => record('progress.failed', { panelId, code: failCode(error) }));
 
             const saveGate = async (step, phase, retryAt) => {
                 signal.throwIfAborted();
@@ -324,19 +330,20 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             flush: () => tail,
         };
     }
-        async function publish(args, file, signal, onRetry) {
+    async function publish(args, file, signal, onRetry, onConfirmed) {
         const body = multipart(args, file);
         for (let attempt = 1;; attempt++) {
             signal.throwIfAborted();
             try {
                 const result = await call('editMessageMedia', body, signal, true);
                 signal.throwIfAborted();
-                if (result?.message_id === args.message_id) return result;
+                if (result?.message_id === args.message_id) { onConfirmed?.(); return result; }
                 throw new Error('Document edit not confirmed');
             } catch (err) {
                 signal.throwIfAborted();
-                if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)) throw err;
-                console.warn('export publish retry:', JSON.stringify({ platform, chat: args.chat_id, message_id: args.message_id,
+                if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)
+                    && !/message is not modified/i.test(err.description ?? err.message)) throw err;
+                console.warn('export publish retry:', logFields({ platform, chat: args.chat_id, message_id: args.message_id,
                     attempt, code: err.code ?? null, reason: err.message }));
                 await onRetry?.();
                 signal.throwIfAborted();
@@ -405,6 +412,52 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         }
         let stopStandalone;
         let stopDna;
+        const attachmentSet = platform === 'wb' && state ? randomBytes(12).toString('hex') : null;
+        const publishAttachment = attachmentSet ? async (chat_id, reply_parameters, format, make, measure = (_stage, run) => run()) => {
+            const operation = randomBytes(12).toString('hex');
+            const user = (cq?.from ?? incoming.from)?.id;
+            const button = `work:cancel:${user}:${operation}`;
+            const markup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
+            const empty = { inline_keyboard: [] };
+            const controller = new AbortController();
+            const signal = AbortSignal.any([controller.signal, ...[exportSignal, exportWork?.signal, state.pollSignal].filter(Boolean)]);
+            const mark = (stage, fields = {}) => log.log('WB Chat: attachment ' + JSON.stringify({ set: attachmentSet,
+                operation, format, stage, ms: Math.round(performance.now() - started), ...fields }));
+            const started = performance.now();
+            let target, key, stop, dots;
+            try {
+                const label = fileProgress(format);
+                const panel = await call('sendMessage', { chat_id, reply_parameters, text: label, reply_markup: markup,
+                    ...(thread > 0 ? { message_thread_id: thread } : {}) }, signal, true);
+                if (!Number.isSafeInteger(panel?.message_id) || panel.message_id <= 0) throw new Error('Export panel not confirmed');
+                target = { chat_id, message_id: panel.message_id };
+                key = `${chat_id}:${panel.message_id}`;
+                standalone.set(key, { controller, user, button });
+                stop = state.watchWork?.();
+                dots = indicator(target, label, markup, signal, err => mark('progress.error', { code: err.code ?? null }));
+                mark('build');
+                const [document, caption] = await make(signal, () => dots.show());
+                signal.throwIfAborted();
+                if (!document) { await call('deleteMessage', target, signal, true); return; }
+                await dots.flush();
+                mark('publish', { bytes: document.bytes.length });
+                const sent = await measure('upload_publish', () => publish({ ...target, reply_markup: empty,
+                    media: { type: 'document', media: document, caption } }, document, signal, () => dots.show(), () => standalone.delete(key)), Boolean,
+                { format, bytes: document.bytes.length });
+                mark('sent');
+                return sent;
+            } catch (err) {
+                mark(signal.aborted ? 'cancelled' : 'error', { code: err.code ?? null });
+                if (key) standalone.delete(key);
+                if (target && !controller.signal.aborted) {
+                    await dots?.flush();
+                    if (signal.aborted) await call('deleteMessage', target, undefined, true).catch(() => {});
+                    else await call('editMessageText', { ...target, text: 'Не удалось выложить файл.', reply_markup: empty }, signal, true)
+                        .catch(() => call('editMessageReplyMarkup', { ...target, reply_markup: empty }, signal, true).catch(() => {}));
+                }
+                if (!controller.signal.aborted) throw err;
+            } finally { if (key) standalone.delete(key); stop?.(); }
+        } : undefined;
         const buildExport = async (chat, format, settings, input) => {
             const signal = exportSignal || exportWork?.signal;
             if (!signal) throw new Error('Export indicator not available');
@@ -458,15 +511,15 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                 if (!signal.aborted) await call('deleteMessage', target, signal, true).catch(() => {});
             }
         };
-        const buildFlat = async (chat, keys, branch = false, publicExport = false) => {
-            const signal = exportSignal || exportWork?.signal || state.pollSignal || new AbortController().signal;
+        const buildFlat = async (chat, keys, branch = false, publicExport = false, fileSignal, progress) => {
+            const signal = fileSignal || exportSignal || exportWork?.signal || state.pollSignal || new AbortController().signal;
             const selection = keys?.xrefs ? { xrefs: keys.xrefs, heroXref: keys.heroXref } : keys;
             const lease = await openExport(chat, {}, { keys: selection, publicExport }, signal,
-                () => (dnaProgress || exportWork?.progress)?.show());
+                progress ?? (() => (dnaProgress || exportWork?.progress)?.show()));
             try { return await lease.step(branch ? 'branch' : publicExport ? 'export_flat' : 'flat', branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
             finally { lease.release(); }
         };
-        const context = cq && state ? { ...local, parseImport, buildFlat,
+        const context = cq && state ? { ...local, parseImport, buildFlat, publishAttachment,
             startImport: platform === 'wb' ? startImport : undefined, async publishBackup(chat, makeFile, caption, measure) {
             const id = randomBytes(12).toString('hex');
             const controller = new AbortController();
@@ -518,7 +571,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                             await call('editMessageReplyMarkup', { ...target, reply_markup: empty }, undefined, true).catch(() => {});
                             return false;
                         }
-                        console.warn('backup publish retry:', JSON.stringify({ platform, chat, attempt, code: err.code ?? null }));
+                        console.warn('backup publish retry:', logFields({ platform, chat, attempt, code: err.code ?? null }));
                         importWork?.show();
                         await backupProgress.show(true);
                         await wait(Math.max(10000, err.retryMs || 0), undefined, { signal }).catch(err => {
@@ -532,9 +585,9 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         }, exportSignal, activateExport: dna ? () => {
             exports.set(panelKey(cq), dna);
             stopDna = state.watchWork?.();
-        } : undefined, buildExport, openExport: dna ? (chat, settings, input) => openExport(chat, settings, input, exportSignal,
-            () => dnaProgress?.show()) : undefined }
-            : { ...local, buildExport, parseImport, buildFlat };
+        } : undefined, buildExport, openExport: dna ? (chat, settings, input, signal = exportSignal, onProgress = () => dnaProgress?.show()) =>
+            openExport(chat, settings, input, signal, onProgress) : undefined }
+            : { ...local, buildExport, parseImport, buildFlat, publishAttachment };
         let answered = false;
         const acknowledge = (text, params = {}) => {
             if (answered) return Promise.resolve();
@@ -553,7 +606,10 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             const args = { ...params };
             const isExportPanel = state && update.message && method === 'sendMessage' && /^(?:🧬|🖨️|📖|-\+=)⏳$/m.test(args.text ?? '')
                 && args.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === `work:cancel:${incoming.from?.id}`;
-            if (isExportPanel && !args.text.endsWith('-+=⏳')) args.text = '⏳';
+            if (isExportPanel && !args.text.endsWith('-+=⏳')) {
+                const format = platform === 'wb' && TREE_EXPORT_COMMAND.exec(incoming.text?.trim() ?? '')?.[1].toLowerCase();
+                args.text = format ? fileProgress(format) : '⏳';
+            }
             if (['sendMessage', 'sendDocument'].includes(method) && args.chat_id === incoming?.chat?.id
                 && Number.isSafeInteger(thread) && thread > 0) args.message_thread_id ??= thread;
             let body = args;
@@ -580,7 +636,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                     await exportWork.progress.flush();
                     exportWork.timing.mark('prepare');
                     const sent = await exportWork.timing.measure('upload_publish',
-                        () => publish({ ...args, reply_markup: exportWork.markup }, file, exportWork.signal, () => exportWork.progress.show(true)), Boolean, { bytes: file.bytes?.length });
+                        () => publish({ ...args, reply_markup: exportWork.markup }, file, exportWork.signal,
+                            () => exportWork.progress.show(true), () => standalone.delete(exportWork.key)), Boolean, { bytes: file.bytes?.length });
                     exportWork.status = 'ok';
                     standalone.delete(exportWork.key);
                     await call('editMessageReplyMarkup', { chat_id: args.chat_id, message_id: args.message_id,
@@ -590,7 +647,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                 if (method === 'editMessageText' && dna && args.message_id === incoming.message_id) await dnaProgress?.flush();
                 if (method === 'editMessageText' && args.message_id === exportWork?.messageId) await exportWork.progress.flush();
                 if (file instanceof InputFile) body = multipart(args, file);
-                const result = await call(method, body, exportSignal || exportWork?.signal);
+                if (isExportPanel && publishAttachment) args.reply_markup.inline_keyboard[0][0].callback_data += ':' + attachmentSet;
+                const result = await call(method, body, exportSignal || exportWork?.signal, Boolean(isExportPanel && publishAttachment));
                 if (dna && method === 'editMessageText' && args.message_id === incoming.message_id && args.text?.endsWith('⏳')) {
                     dnaProgress = indicator({ chat_id: args.chat_id, message_id: args.message_id }, args.text, args.reply_markup, exportSignal);
                 }
@@ -598,7 +656,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                     const controller = new AbortController();
                     const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
                     const key = `${args.chat_id}:${result.message_id}`;
-                    exportWork = { controller, signal, key, user: incoming.from.id, messageId: result.message_id, markup: args.reply_markup,
+                    exportWork = { controller, signal, key, user: incoming.from.id, button: args.reply_markup.inline_keyboard[0][0].callback_data,
+                        messageId: result.message_id, markup: args.reply_markup,
                         progress: indicator({ chat_id: args.chat_id, message_id: result.message_id }, args.text, args.reply_markup, signal),
                         status: 'error', timing: createExportTiming({ platform, chat: args.chat_id,
                             message_id: result.message_id, scope: 'command', command: incoming.text?.trim().split(/\s/, 1)[0] }) };

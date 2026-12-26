@@ -622,7 +622,7 @@ if (process.argv.includes('--tg-cancel-only')) {
         }
     }
 
-    const flat = run('tg', 'cancel-flat', [...setup, '/links'], 'cancel-pack');
+    const flat = run('tg', 'cancel-flat', [...setup, '/csv1', '/links'], 'cancel-pack');
     assert.deepEqual(flat.files.map(f => f.name), ['Древо чата.ged.txt']);
     assert.ok(flat.events.some(e => e.method === 'deleteMessage'));
     assert.ok(flat.events.filter(e => e.method === 'sendDocument').every(e => e.params.reply_parameters.allow_sending_without_reply === false));

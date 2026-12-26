@@ -2299,7 +2299,7 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg, ap
         await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
         return;
     }
-    const name = doc.title || "пачка.ged.txt";
+    const name = doc.title || "роспись.ged.txt";
     let text;
     try {
         text = await fetchDocText(doc.url);
@@ -2321,7 +2321,7 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg, ap
         return;
     }
     if (!tree.persons.length && !tree.errors.length) {
-        await messagesSend(peerId, "💥 Не удалось разобрать файл " + name + " (ждём пачку «плоское древо»)", msgId, convMsgId);
+        await messagesSend(peerId, "💥 Не удалось разобрать файл " + name + " (ждём роспись «плоское древо»)", msgId, convMsgId);
         return;
     }
     if (resolved) {
@@ -2332,7 +2332,7 @@ async function handleTxtDrop(peerId, doc, msgId, convMsgId, fromId, replyMsg, ap
         if (!anchor) {
             // цитата на триггера не нашлась — добавлять молча нельзя: так
             // роспись применилась бы целиком (мимо героя)
-            await messagesSend(peerId, "💥 В ответе — не триггер: пачка не применена. Герой ветви должен быть «Имя ГГГГ-ММ-ДД» из древа чата.", msgId, convMsgId);
+            await messagesSend(peerId, "💥 В ответе — не триггер: роспись не применена. Герой ветви должен быть «Имя ГГГГ-ММ-ДД» из древа чата.", msgId, convMsgId);
             console.log("txt drop reply: триггера нет, мимо, peer", peerId);
             return;
         }
@@ -2526,7 +2526,7 @@ async function sendChatFlatArtifacts(peerId, pack, target, keyboard, log = "flat
         const artifacts = chatFlatArtifacts(pack);
         const att = await vkUploadDoc(peerId, artifacts.txt.name, artifacts.txt.content);
         let csv = "";
-        try {
+        if (getSettings(peerId).csv) try {
             const file = artifacts.csv();
             csv = await vkUploadDoc(peerId, file.name, file.content);
         } catch (e) { console.error(log + " csv upload:", e.message); }

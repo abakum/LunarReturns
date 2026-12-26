@@ -102,7 +102,8 @@ async function runPollingInbox({ state, inbox, receive, dispatch, signal, logCan
                 urgent.add(last);
                 const query = JSON.parse(row.payload).callback_query;
                 try {
-                    if (await executor.launch(null, () => state.cancelWork(query, true), { urgent: true })) {
+                    // The worker already awaits this tap. An unhandled stale tap must not wake it to retry itself.
+                    if (await state.cancelWork(query, true)) {
                         logCancel(query);
                         await complete(last);
                     }

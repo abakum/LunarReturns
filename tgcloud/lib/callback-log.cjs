@@ -1,7 +1,9 @@
 'use strict';
 
+const { logFields } = require('./import-timing.cjs');
+
 function logCallback(log, platform, { chat, messageId, callback, payload }) {
-    log.log('кнопка: ' + JSON.stringify({ platform, chat: chat ?? null, message_id: messageId ?? null,
+    log.log('кнопка: ' + logFields({ platform, chat: chat ?? null, message_id: messageId ?? null,
         callback: callback ?? null, payload: payload ?? null }));
 }
 

@@ -84,7 +84,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
             return;
         }
         const { head, kb, scope, radius } = deps.datelessView(peerId, panel, p.a === 'radius' ? p.r : panel.radius);
-        const label = { radius: '', bell: 'список ', tree: 'древо ', branch: 'пачка ветви ' }[p.a];
+        const label = { radius: '', bell: 'список ', tree: 'древо ', branch: 'роспись ветви ' }[p.a];
         await answer(label + focusLabel(radius));
         await job?.progressTail;
         if (!current()) return;
@@ -157,7 +157,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         const radius = normalizeFocusRadius(p.r, depth);
         await answerEvent(o.event_id || o.id, o.user_id, peerId,
             p.c === "foc" ? focusLabel(radius)
-                : (p.c === "foc:bell" ? "список " : (p.c === "foc:flat" ? "пачка ветви " : "древо ")) + focusLabel(radius));
+                : (p.c === "foc:bell" ? "список " : (p.c === "foc:flat" ? "роспись ветви " : "древо ")) + focusLabel(radius));
         if (p.c === "foc:tree") {
             const head = focusHead(key, radius, rec.dd, rec.dabt);
             const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
@@ -447,7 +447,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         // (kb0) остаётся на сообщении; провал — правка «💥». Метка
         // NOT_FOR_GRAFT — первой строкой файла
         const kb0 = await peerKeyboard(peerId, o.user_id);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "пачка древа чата");
+        await answerEvent(o.event_id || o.id, o.user_id, peerId, "родословная роспись чата");
         try {
         const flat = await computeExport(peerId, 'flat', {}, undefined,
             { cmid: o.conversation_message_id, text: '-+=⏳', keyboard: kb0 });

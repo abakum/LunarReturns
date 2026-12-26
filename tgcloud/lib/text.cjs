@@ -25,7 +25,8 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "/bell0 и /bell1 без ответа выключают и включают ежедневные оповещения о годовщинах, не затрагивая религиозные дни и список 🔔.\n"
     + DAILY_HELP
     + "/epub, /pdf и /html — древо одним файлом. В ответ на запись или фокус у /bell, /gedcom, /epub, /pdf и /html суффикс 1–9 задаёт радиус (например, /html9). Без суффикса экспорты берут радиус из заголовка, иначе 1; /bell берёт 1. Без ответа суффиксы 2–9 не ограничивают выдачу по чату.\n"
-    + "🧬 показывает роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
+     + "🧬 показывает роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
+     + "/csv1 добавляет .ged.csv к полной росписи через /links, связи и -+=; /csv0 отключает CSV (по умолчанию).\n"
     + DNA_HELP
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
@@ -109,7 +110,7 @@ function resolveReplyRecord(records, text, bot = false, context = null, strict =
 
 const TREE_EXPORT_COMMAND = /^\/(gedcom|epub|pdf|html)([1-9])?(?:@\S+)?$/i;
 const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
-const CHAT_SWITCH_COMMAND = /^\/(gedcom|pdf|epub|html|bell)([01])(?:@[a-z0-9_]+)?$/i;
+const CHAT_SWITCH_COMMAND = /^\/(gedcom|pdf|epub|html|bell|csv)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
 function chatPersonKey(name, date, abt) {
@@ -152,6 +153,7 @@ function findPersonSearch(rows, parsed, ambiguousRows) {
 
 function chatSwitchText(key, enabled) {
     if (key === 'bell') return 'Ежедневные оповещения о годовщинах ' + (enabled ? 'включены.' : 'выключены.');
+    if (key === 'csv') return 'CSV для полной росписи ' + (enabled ? 'включён.' : 'выключен.');
     return '🧬 ' + key.toUpperCase() + ': ' + (enabled ? 'включён.' : 'выключен.');
 }
 
