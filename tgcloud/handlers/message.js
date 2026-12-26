@@ -22,6 +22,7 @@ import { cloudImportPanels } from '../lib/import-panel.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
+import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate } from '../lib/chat-gate.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
@@ -291,6 +292,11 @@ async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journa
 
 export default withUpdateLog('message', async (message, ctx, journal) => {
     const text = (message.text || '').trim();
+    const format = TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase();
+    const toggle = CHAT_SWITCH_COMMAND.exec(text);
+    if (!ctx?.local && !message.document && !(toggle && !message.reply_to_message) &&
+        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/links(?:@\S+)?$|^связи$/i.test(text)))
+        return queueFileExport('message', message, format, journal);
     if (ctx?.local || /^\/log(?:@\w+)?$/i.test(text)
         || !message.reply_to_message && TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase() === 'gedcom')
         return handleMessage(message, ctx, journal);
@@ -299,10 +305,11 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
         text: 'Древо чата занято. Повторите после завершения операции.' }), () => handleMessage(message, ctx, journal));
 });
 
-async function handleMessage(message, ctx, journal) {
+export async function handleMessage(message, ctx, journal) {
     const chatId = message.chat.id;
     const text = (message.text || "").trim();
     const local = ctx?.local;
+    const fileExport = ctx?.fileExport;
     if (local && message.reply_to_message?.from?.is_bot && message.reply_to_message.text == null
         && typeof message.reply_to_message.caption === 'string') {
         message = { ...message, reply_to_message: { ...message.reply_to_message, text: message.reply_to_message.caption } };
@@ -521,7 +528,7 @@ async function handleMessage(message, ctx, journal) {
         await queueGedcomExport(message, journal);
         return;
     }
-    if (journal && exportCommand?.[1].toLowerCase() === 'gedcom' && !await importBlocksEdit(chatId)) {
+    if (!fileExport && journal && exportCommand?.[1].toLowerCase() === 'gedcom' && !await importBlocksEdit(chatId)) {
         journal.step('export.gedcom.command');
         await journal.flush(true);
     }
@@ -581,7 +588,7 @@ async function handleMessage(message, ctx, journal) {
     // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
     // отрезаем (целые строки)
     if (bm) {
-        const { finish } = await startWork(chatId, message, "🔔⏳");
+        const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, "🔔⏳");
         try {
         const radius = Number(bm[1]) || 1;
         if (resolved) {
@@ -644,16 +651,16 @@ async function handleMessage(message, ctx, journal) {
             const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
-                await sendPdf(chatId, head, skey, r, message, hero.xref, local, journal);
+                await sendPdf(chatId, head, skey, r, message, hero.xref, local, journal, fileExport);
                 return;
             }
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
             const keys = focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
             if (format === 'epub' || format === 'html') {
-                await sendViewer(format, chatId, keys, head, skey, hero.xref, message, local, journal);
+                await sendViewer(format, chatId, keys, head, skey, hero.xref, message, local, journal, fileExport);
                 return;
             }
-            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal);
+            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal, fileExport);
             console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
@@ -664,11 +671,11 @@ async function handleMessage(message, ctx, journal) {
             return;
         }
         if (format === 'epub' || format === 'html') {
-            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message, local, journal);
+            await sendViewer(format, chatId, undefined, 'Древо чата', null, null, message, local, journal, fileExport);
             return;
         }
         if (format === 'pdf') {
-            await sendPdf(chatId, 'Древо чата', null, null, message, null, local, journal);
+            await sendPdf(chatId, 'Древо чата', null, null, message, null, local, journal, fileExport);
             return;
         }
         await sendGedcom(chatId, undefined, "Древо чата", message, null, null, local, journal);
@@ -690,7 +697,7 @@ async function handleMessage(message, ctx, journal) {
             const rec = resolved;
             if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
         }
-        await sendFlatPack(chatId, key, head, message, null, local, journal);
+        await sendFlatPack(chatId, key, head, message, null, local, journal, fileExport);
         console.log("links flat pack:", key || "chat", "chat", chatId);
         return;
     }

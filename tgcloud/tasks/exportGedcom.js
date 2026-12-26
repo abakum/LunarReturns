@@ -21,7 +21,7 @@ export async function queueGedcomExport(message, journal) {
         if (await importBlocksEdit(chatId)) return await api.sendMessage({ ...target, text: busy });
         journal.step('export.gedcom.command');
         await journal.flush(true);
-        ({ message_id: panelId } = await api.sendMessage({ ...target, text: '⏳', reply_markup: markup }));
+        ({ message_id: panelId } = await api.sendMessage({ ...target, text: 'ged⏳', reply_markup: markup }));
         if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('GEDCOM panel not confirmed');
         state = { ...state, panelId, queued: true };
         const saved = await updateGate(row, state);
@@ -103,7 +103,7 @@ export default withUpdateLog('task', async ({ chatId, panelId, step }, _ctx, jou
         if (state.noDots || now - (state.lastDot ?? -Infinity) < 5000 || now >= deadline - 500) return;
         const dots = Math.min(4000, (state.dots ?? 0) + 1);
         if (!await save({ dots, lastDot: now })) return;
-        try { await api.editMessageText({ ...target, text: '⏳' + '.'.repeat(dots), reply_markup: markup }); }
+        try { await api.editMessageText({ ...target, text: 'ged⏳' + '.'.repeat(dots), reply_markup: markup }); }
         catch (error) {
             journal.error('gedcom.progress', error);
             await save({ noDots: true });

@@ -44,6 +44,7 @@ if (process.argv[2] === '--run-bundle') {
     const batches = process.argv[3] === '--batches';
     const deleteGedcom = process.argv[3] === '--delete-gedcom';
     const largeGedcom = process.argv[3] === '--large-gedcom';
+    const filePanels = process.argv[3] === '--export-panels';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -62,11 +63,17 @@ if (process.argv[2] === '--run-bundle') {
     const callback = await load('handlers/callback_query.js');
     const importTask = await load('tasks/importTree.js');
     const exportTask = await load('tasks/exportGedcom.js');
+    const fileTask = await load('tasks/exportFiles.js');
     const pendingTasks = [], delayed = [];
     let failEnqueue = false;
     globalThis.__tgdev = { enqueueTask(name, input, options) {
         if (failEnqueue) throw new Error('Queue unavailable');
         if (options?.delay) delayed.push(options.delay);
+        if (name === 'exportFiles') {
+            assert.deepEqual(Object.keys(input).sort(), ['chatId', 'id', 'step']);
+            pendingTasks.push(input);
+            return;
+        }
         if (name === 'exportGedcom') {
             assert.deepEqual(Object.keys(input).sort(), ['chatId', 'panelId', 'step']);
             pendingTasks.push(input);
@@ -83,14 +90,103 @@ if (process.argv[2] === '--run-bundle') {
     let updateId = 0;
     const deliver = async (handler, field, payload, drain = true) => {
         await handler(payload, { update: { update_id: ++updateId, [field]: payload } });
-        if (drain && (handler === callback || /^\/gedcom(?:@\w+)?$/i.test(payload.text ?? '')))
+        if (drain && (handler === callback || /^\/(?:gedcom|html|pdf|epub)(?:\d+)?(?:@\w+)?$|^\/(?:bell\d*|links)(?:@\w+)?$|^связи$/i.test(payload.text ?? '')))
             while (pendingTasks.length) await runTask(pendingTasks.shift());
     };
-    const runTask = input => input.attempt === undefined ? exportTask(input, { task: { name: 'exportGedcom' } })
+    const runTask = input => input.id ? fileTask(input, { task: { name: 'exportFiles' } })
+        : input.attempt === undefined ? exportTask(input, { task: { name: 'exportGedcom' } })
         : importTask(input, { task: { name: 'importTree' } });
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
-    if (errors) {
+    if (filePanels) {
+        const { gedExportJob, gedExportPart } = await import(new URL('schema.js', bundle));
+        const media = [], panelsByLabel = new Map(), edits = [], toasts = [], deletes = [];
+        let id = 100, rejectCsv = true;
+        const submit = text => deliver(message, 'message', { chat, from, text, message_id: ++id, message_thread_id: 42 }, false);
+        const click = (panel, data, user = from) => deliver(callback, 'callback_query', { id: String(++id), from: user, data,
+            message: { chat, message_id: panel, message_thread_id: 42 } }, false);
+        const runNext = async () => {
+            const input = pendingTasks.shift();
+            assert.ok(input);
+            await runTask(input);
+            const count = media.length;
+            await runTask(input);
+            assert.equal(media.length, count, 'Duplicate delivery cannot repeat the upload');
+        };
+        const drain = async () => { while (pendingTasks.length) await runNext(); };
+        await withBotApi(async (method, params) => {
+            if (method === 'answerCallbackQuery') { toasts.push(params.text); return true; }
+            if (method === 'sendMessage') {
+                const message_id = ++id;
+                if (/^[\w.]+⏳$/.test(params.text)) {
+                    assert.equal(params.message_thread_id, 42);
+                    panelsByLabel.set(params.text, { message_id, params });
+                }
+                return { message_id };
+            }
+            if (method === 'editMessageText') { edits.push(params); return { message_id: params.message_id }; }
+            if (method === 'getChatMember') return { status: 'administrator' };
+            if (method === 'deleteMessage') { deletes.push(params.message_id); return true; }
+            assert.notEqual(method, 'sendDocument');
+            if (method === 'editMessageMedia') {
+                const doc = params.media.media;
+                const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
+                assert.ok(panel);
+                media.push({ name: doc.filename, id: params.message_id, bytes: doc.bytes });
+                if (rejectCsv && doc.filename.endsWith('.csv')) throw new BotApiError('Too many requests', 429, { retry_after: 17 });
+                return { message_id: params.message_id };
+            }
+            return true;
+        }, async () => {
+            await submit('-Анна 1970-01-07\n--Борис 2000-01-07');
+            await submit('/csv1');
+            await submit('/links');
+            assert.equal(panelsByLabel.size, 0, 'The update handler only queues the export');
+            while (!delayed.length) await runNext();
+            assert.deepEqual(delayed, [17]);
+            assert.deepEqual([...panelsByLabel.keys()], ['ged.txt⏳', 'ged.csv⏳']);
+            assert.match(new TextDecoder().decode(media[0].bytes), /Анна/);
+            const csv = panelsByLabel.get('ged.csv⏳');
+            const button = csv.params.reply_markup.inline_keyboard[0][0].callback_data;
+            await click(csv.message_id, button, { id: 42 });
+            assert.equal(toasts.at(-1), 'Только инициатор операции');
+            await click(csv.message_id, button);
+            assert.equal(toasts.at(-1), 'Выгрузка отменена');
+            await drain();
+            assert.deepEqual(deletes, [csv.message_id]);
+            assert.equal(media.length, 2);
+            assert.equal(await db.$count(gedExportJob), 0);
+            assert.equal(await db.$count(gedExportPart), 0);
+            rejectCsv = false;
+            await submit('/csv0');
+            await click(87, 'flat');
+            assert.ok(toasts.at(-1));
+            await drain();
+            assert.equal(media.length, 3);
+            assert.match(media.at(-1).name, /\.ged\.txt$/);
+            await submit('/html');
+            await drain();
+            assert.match(media.at(-1).name, /\.html$/);
+            await submit('/pdf');
+            await drain();
+            assert.match(media.at(-1).name, /\.pdf$/);
+            assert.equal(new TextDecoder().decode(media.at(-1).bytes.subarray(0, 4)), '%PDF');
+            await submit('/epub');
+            await drain();
+            assert.match(media.at(-1).name, /\.epub$/);
+            assert.deepEqual(Array.from(media.at(-1).bytes.subarray(0, 4)), [80, 75, 3, 4]);
+            const count = media.length;
+            await submit('/bell');
+            await drain();
+            assert.equal(media.length, count);
+            assert.ok(edits.some(row => /Анна/.test(row.text)));
+            await submit('/gedcom1');
+            await submit('/html1');
+            await click(88, 'tree');
+            await drain();
+            assert.deepEqual(media.slice(count).map(file => file.name), ['Древо чата.ged', 'Древо чата.html']);
+        });
+    } else if (errors) {
         const schema = await import(new URL('schema.js', bundle));
         const insert = db.insert.bind(db);
         db.insert = table => {
@@ -157,7 +253,7 @@ if (process.argv[2] === '--run-bundle') {
             const id = params.message_id ?? ++requestId;
             trace.push({ method, params, id });
             if (method === 'getFileContent') return new TextEncoder().encode(params === 'ged' ? gedTree : tree);
-            if (rejectDots && method === 'editMessageText' && /^⏳\.+$/.test(params.text))
+            if (rejectDots && method === 'editMessageText' && /^ged⏳\.+$/.test(params.text))
                 throw new BotApiError('Too many requests', 429);
             if (method === 'editMessageMedia') {
                 const panel = trace.find(row => row.method === 'sendMessage' && row.id === id);
@@ -175,7 +271,7 @@ if (process.argv[2] === '--run-bundle') {
         }, async () => {
             const exportStart = async () => {
                 await deliver(message, 'message', { ...topic, from, message_id: ++updateId, text: '/gedcom' }, false);
-                assert.equal(trace.at(-1).params.text, '⏳');
+                assert.equal(trace.at(-1).params.text, 'ged⏳');
                 return trace.at(-1).id;
             };
             const firstPanel = await exportStart();
@@ -194,7 +290,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(files.length, 0);
             assert.equal(pendingTasks.length, 1);
             await drain();
-            assert.ok(trace.some(row => row.id === firstPanel && row.params.text === '⏳.'
+            assert.ok(trace.some(row => row.id === firstPanel && row.params.text === 'ged⏳.'
                 && row.params.reply_markup.inline_keyboard[0][0].callback_data === 'gedexport:stop'));
             const full = files.at(-1).ged;
             const parsed = parseGedcom(full);
@@ -208,7 +304,7 @@ if (process.argv[2] === '--run-bundle') {
             const privatePanel = await exportStart();
             await drain();
             rejectDots = false;
-            assert.equal(trace.filter(row => row.id === privatePanel && /^⏳\.+$/.test(row.params.text)).length, 1);
+            assert.equal(trace.filter(row => row.id === privatePanel && /^ged⏳\.+$/.test(row.params.text)).length, 1);
             assert.doesNotMatch(files.at(-1).ged, /личное примечание|7 FEB 1990/);
             assert.equal(parseGedcom(files.at(-1).ged).indis.length, 5000);
 
@@ -526,7 +622,7 @@ if (process.argv[2] === '--run-bundle') {
             await post({ chat: { id: -30, type: 'supergroup' }, text: '/log' });
             assert.match(trace.at(-1).params.text, /только администраторам/);
             await db.update(runtimeJournal).set({ content: 'OUTDATED' + 'x'.repeat(63993) }).where(eq(runtimeJournal.chatId, 31)).run();
-            await post({ chat: { id: 31, type: 'private' }, text: '/bell' });
+            await post({ chat: { id: 31, type: 'private' }, text: '/' });
             const retained = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 31)).get();
             assert.equal(retained.content.length, 64000);
             assert.doesNotMatch(retained.content, /OUTDATED/);
@@ -892,6 +988,14 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud retries and cancels individual export panels, preserving text and binary files', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-export-files-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--export-panels'], {
+            cwd: repo, encoding: 'utf8', timeout: 35000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+    });
+
     test('built tgcloud exports and reserves a 5,000-person tree across background calls', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-large-gedcom-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));

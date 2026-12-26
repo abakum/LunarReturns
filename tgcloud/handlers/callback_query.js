@@ -23,12 +23,23 @@ import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { stopGedcomExport } from '../tasks/exportGedcom.js';
+import { cancelFileExport, queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate } from '../lib/chat-gate.js';
 import { deleteGedcomBuffer, reserveBufferKey } from '../lib/gedcom-job.js';
 import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importRecoveryMarkup,
     importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
+    if (!ctx?.local && cq.message?.chat?.id != null) {
+        const answer = async text => {
+            await api.answerCallbackQuery({ callback_query_id: cq.id, text });
+            journal.answered();
+        };
+        if (/^xf:[\da-z]+:(?:all|\d+)$/.test(cq.data ?? '')) return cancelFileExport(cq, answer, journal);
+        if (['bell', 'flat', 'tree', 'focbell', 'foctree', 'focflat'].includes(cq.data) || /^dateless:(?:bell|tree|flat):/.test(cq.data ?? ''))
+            return queueFileExport('callback', cq, null, journal, answer);
+        if (cq.data === 'close' && await cancelFileExport(cq, answer, journal, true)) return;
+    }
     if (ctx?.local || cq.message?.chat?.id == null || cq.data === 'gedexport:stop' || /^job:stop:/.test(cq.data ?? ''))
         return handleCallback(cq, ctx, journal);
     return withChatGate(cq.message.chat.id, cq.id, async () => {
@@ -37,7 +48,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     }, () => handleCallback(cq, ctx, journal));
 });
 
-async function handleCallback(cq, ctx, journal) {
+export async function handleCallback(cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
     const localDelete = ctx?.local?.deletions;
     const deleteTap = localDelete && /^del:(yes|no)(?::([a-f0-9]{24}))?$/.exec(cq.data || '');
@@ -48,7 +59,8 @@ async function handleCallback(cq, ctx, journal) {
     const exportTiming = () => ctx?.local?.exportTiming?.({ chat: chatId, message_id: cq.message?.message_id,
         callback: cq.id, scope: data === 'tree' ? 'chat' : 'focus' });
     const timed = (timing, stage, run) => timing ? timing.measure(stage, run) : run();
-    const answer = (text, alert) =>
+    const fileExport = ctx?.fileExport;
+    const answer = (text, alert) => fileExport ? undefined :
         api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert })
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
@@ -229,11 +241,13 @@ async function handleCallback(cq, ctx, journal) {
         const make = () => {
             const content = "\uFEFF" + (text.trimStart().toLowerCase().startsWith(NOT_FOR_GRAFT.toLowerCase())
                 ? text : NOT_FOR_GRAFT + "\n" + text);
-            return new InputFile(new TextEncoder().encode(content), base, { type: "text/plain" });
+            const bytes = new TextEncoder().encode(content);
+            return fileExport ? fileExport.file(bytes, base, { type: 'text/plain' }) : new InputFile(bytes, base, { type: 'text/plain' });
         };
         const reply_parameters = { message_id: cq.message.message_id, allow_sending_without_reply: false };
         try {
-            if (ctx?.local?.publishAttachment) await ctx.local.publishAttachment(chatId, reply_parameters, ext.slice(1), () => [make()]);
+            const publish = fileExport?.publishAttachment ?? ctx?.local?.publishAttachment;
+            if (publish) await publish(chatId, reply_parameters, ext.slice(1), () => [make()]);
             else await api.sendDocument({ chat_id: chatId, document: make(), reply_parameters });
             if (finalText !== null)
                 await editWorkText(chatId, cq.message.message_id, finalText, markup);
@@ -303,7 +317,7 @@ async function handleCallback(cq, ctx, journal) {
             chatId, await getSettings(chatId));
         if (!ctx?.local) await answer("родословная роспись чата");
         await sendFlatPack(chatId, null, "", null,
-            { edit: { message_id: cq.message.message_id, markup } }, ctx?.local, journal);
+            { edit: { message_id: cq.message.message_id, markup } }, ctx?.local, journal, fileExport);
         return;
     }
 
@@ -506,12 +520,12 @@ async function handleCallback(cq, ctx, journal) {
                 if (!pack) { status = 'empty'; await answer('древо пусто'); return; }
                 await answer('древо ' + focusLabel(radius));
                 status = await sendGedPdf(chatId, keys, head, person.name, pack, await getSettings(chatId), messageId, kb, snapshot, person.key,
-                    timing, ctx?.local?.exportSignal, ctx?.local, journal);
+                     timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
                 } finally { timing?.finish(status); }
             } else {
                 await answer('роспись ветви');
                 await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
-                     { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local, journal);
+                      { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local, journal, fileExport);
             }
         } catch (e) {
             journal?.error('dateless.focus', e);
@@ -598,7 +612,7 @@ async function handleCallback(cq, ctx, journal) {
             }
             if (!ctx?.local) await answer("древо чата");
             status = await sendGedPdf(chatId, undefined, "Древо чата", null, pack,
-                await getSettings(chatId), cq.message.message_id, kb, snapshot, undefined, timing, ctx?.local?.exportSignal, ctx?.local, journal);
+                await getSettings(chatId), cq.message.message_id, kb, snapshot, undefined, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
         } catch (e) {
             if (ctx?.local?.exportSignal?.aborted) { status = 'closed'; return; }
             journal?.error('export.dna', e);
@@ -666,7 +680,7 @@ async function handleCallback(cq, ctx, journal) {
                 await answer("древо " + focusLabel(radius));
                 const s = await getSettings(chatId);
                 status = await sendGedPdf(chatId, keys, head, row.pkey, pack, s, cq.message.message_id,
-                    (card ? null : kb) ?? cardMarkup(focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), radius), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local, journal);
+                    (card ? null : kb) ?? cardMarkup(focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), radius), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
             } catch (e) {
                 journal?.error('export.dna', e);
                 console.error("DNA export:", e);
@@ -681,7 +695,7 @@ async function handleCallback(cq, ctx, journal) {
             try {
             const fKb0 = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, fxref), radius);
             await sendFlatPack(chatId, row.pkey, head, null,
-                 { edit: { message_id: cq.message.message_id, markup: fKb0 } }, ctx?.local, journal);
+                  { edit: { message_id: cq.message.message_id, markup: fKb0 } }, ctx?.local, journal, fileExport);
             } catch (e) {
                 journal?.error('export.flat', e);
                 console.error("flat export:", e);

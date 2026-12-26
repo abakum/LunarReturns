@@ -225,6 +225,11 @@ globalThis.__tgdev = {
 const messageHandler = (await import(path.join(ROOT, 'tgcloud/handlers/message.js'))).default;
 const callbackHandler = (await import(path.join(ROOT, 'tgcloud/handlers/callback_query.js'))).default;
 const importTask = !localSQLite && (await import(path.join(ROOT, 'tgcloud/tasks/importTree.js'))).default;
+const exportTasks = !localSQLite ? {
+    importTree: importTask,
+    exportGedcom: (await import(path.join(ROOT, 'tgcloud/tasks/exportGedcom.js'))).default,
+    exportFiles: (await import(path.join(ROOT, 'tgcloud/tasks/exportFiles.js'))).default,
+} : {};
 const pendingTasks = [];
 if (importTask) globalThis.__tgdev.enqueueTask = (name, input) => { pendingTasks.push({ name, input }); };
 const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPollingHandlers({ bot: { id: 999, is_bot: true }, file: dbAbs, platform: WB ? 'wb' : 'tg',
@@ -272,13 +277,13 @@ const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPoll
 
 async function dispatch(update) {
     if (wb) return wb.dispatch(update);
-    if (update.message) return messageHandler(update.message, { update });
-    await callbackHandler(update.callback_query, { update });
+    if (update.message) await messageHandler(update.message, { update });
+    else await callbackHandler(update.callback_query, { update });
     while (pendingTasks.length) {
         const { name, input } = pendingTasks.shift();
-        if (name !== 'importTree') throw new Error('Unknown REPL task: ' + name);
+        if (!Object.hasOwn(exportTasks, name)) throw new Error('Unknown REPL task: ' + name);
         const now = Math.floor(Date.now() / 1000);
-        await importTask(input, { task: { name, enqueued_at: now, run_at: now } });
+        await exportTasks[name](input, { task: { name, enqueued_at: now, run_at: now } });
     }
 }
 

@@ -20,11 +20,12 @@ export const tasks = {
 export { db, table, integer, text, boolean, json, index, uniqueIndex, check, sql, eq, and, or, not, ne, gt, gte, lt, lte, asc, desc, inArray };
 
 export class BotApiError extends Error {
-    constructor(description, code) {
+    constructor(description, code, parameters) {
         super(description);
         this.name = 'BotApiError';
         this.description = description;
         this.code = code;
+        this.parameters = parameters;
     }
 }
 export class EndpointError extends Error {}
