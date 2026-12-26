@@ -102,20 +102,18 @@ globalThis.__tgdev = {
             throw new BotApiError('injected export rejection', 403);
         }
         if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_REJECT
-            && params.media?.media?.filename?.endsWith('-old.ged')) throw new BotApiError('injected backup rejection', 403);
+            && params.media?.media?.filename === 'Прежнее древо чата.ged') throw new BotApiError('injected backup rejection', 403);
         if (method === 'editMessageMedia' && process.env.LR_PARITY_BACKUP_RETRY && !backupRetried
-            && params.media?.media?.filename?.endsWith('-old.ged')) {
+            && params.media?.media?.filename === 'Прежнее древо чата.ged') {
             backupRetried = true;
             throw new BotApiError('injected temporary backup failure', 502);
         }
         if (process.env.LR_PARITY_REPORT_FAIL && ['editMessageText', 'sendMessage'].includes(method)
             && /^✅ древо:/.test(params.text)) throw new BotApiError('injected report rejection', 403);
-        if (process.env.LR_BACKUP_FAIL && (
-            method === 'sendDocument' && /-old\.ged$/.test(params.document?.filename || '')
-            || process.env.LR_BACKUP_FAIL === 'all' && method === 'sendMessage'
-                && String(params.text).startsWith('🧬 Резерв прежнего древа'))) {
+        if (process.env.LR_BACKUP_FAIL && method === 'editMessageMedia'
+            && params.media?.media?.filename === 'Прежнее древо чата.ged') {
             console.log('    injected backup failure: ' + method);
-            throw new Error('injected backup failure');
+            throw new BotApiError('injected backup failure', 403);
         }
         if (method === 'getFile') return { file_path: params.file_id };
         if (method === 'sendMessage') {

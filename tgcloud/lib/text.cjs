@@ -12,6 +12,7 @@ const REPLY_TARGET_ERROR = "Не удалось найти цитируемую 
 
 const DAILY_HELP = 'Блок «Сейчас» приходит ежедневно, если включён колокольчик или хотя бы один религиозный календарь.\n';
 const DNA_HELP = '🧬 Сейчас: роспись без дополнительных файлов.\n';
+const GEDCOM_BACKUP_NAME = 'Прежнее древо чата.ged';
 const HELP = "Отправьте событие, покажу лунно-солнечные юбилеи:\n"
     + "Иван 1950-01-02 12:30 (Пермь)\n"
     + "Без времени — полдень, без зоны — МСК. Можно указать дату смерти.\n\n"
@@ -29,7 +30,7 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
     + "/trim1 — импорт .ged/.ged.txt: инициалы, без мест и примечаний; /trim0 — полные данные (trim=0).\n"
-    + "/hide1 — в .ged, .html, .pdf, .epub и росписи-файле 🧬 оставлять только годы событий живых и убирать их свободные примечания; /hide0 — полные данные (hide=0). Сообщения и резерв -old.ged остаются полными. Защищённые файлы не подходят для точного восстановления.\n"
+    + `/hide1 — в .ged, .html, .pdf, .epub и росписи-файле 🧬 оставлять только годы событий живых и убирать их свободные примечания; /hide0 — полные данные (hide=0). Сообщения и резерв «${GEDCOM_BACKUP_NAME}» остаются полными. Защищённые файлы не подходят для точного восстановления.\n`
     + "/текст — поиск по началу строки (/Иван или /Иван Петров или /Иван Петров 1991).\n"
     + "/ текст — поиск по подстроке. Справочник поиска: https://github.com/abakum/LunarReturns/blob/main/SEARCH.md\n\n"
     + "Родословная роспись обычным сообщением добавляет данные; в ответ на событие ЗАМЕНЯЕТ ветвь героя.\n"
@@ -171,6 +172,6 @@ function jubileeText(rec, note, detail = false) {
     return head + '\n' + la(t, detail).join('\n');
 }
 
-module.exports = { REPLY_TARGET_ERROR, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
+module.exports = { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
     chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch };

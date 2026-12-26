@@ -463,4 +463,23 @@ function familyXref(rows, mx, fx, alias, date, used) {
 }
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations };
+function gedcomBacklinks(fams, adoptedOf) {
+    const personLinks = new Map(), stubLinks = new Map();
+    const addLink = (links, xref, ...lines) => {
+        if (!links.has(xref)) links.set(xref, []);
+        links.get(xref).push(...lines);
+    };
+    for (const f of fams) {
+        const ref = '@' + f.xref + '@';
+        for (const x of new Set(f.chd.map(c => c.x))) {
+            addLink(personLinks, x, '1 FAMC ' + ref);
+            if (adoptedOf.get(x) === f.xref) addLink(personLinks, x, '1 ADOP', '2 FAMC ' + ref);
+        }
+        for (const x of new Set(f.par.map(p => p.x))) addLink(personLinks, x, '1 FAMS ' + ref);
+        for (const x of new Set(f.stubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMS ' + ref);
+        for (const x of new Set(f.kstubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMC ' + ref);
+    }
+    return { personLinks, stubLinks };
+}
+
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations, gedcomBacklinks };

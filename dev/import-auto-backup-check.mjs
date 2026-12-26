@@ -41,19 +41,18 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
         return '/' + lines[0].match(/\[(\d+)\.1\]/)[1];
     };
     const scenarios = ['empty', 'reject', 'success', 'failure', 'dateless'];
-    if (platform === 'tg') scenarios.push('fallback');
     for (const scenario of scenarios) {
         const seed = scenario === 'empty' ? [] : [scenario === 'dateless'
             ? '-Old Parent\\n--Old Child' : '-Old Parent 1950-01-01\\n--Old Child 1980-01-01'];
         const commands = [...seed, drop];
         const discovery = run(commands, scenario + '-prompt');
         const tap = button(discovery.log);
-        const failure = scenario === 'failure' ? 'all' : scenario === 'fallback' ? 'document' : '';
+        const failure = scenario === 'failure' ? 'all' : '';
         const result = run([...commands, tap + (scenario === 'reject' ? ' 1' : ' 2')], scenario, failure);
         const { log, people } = result;
         if (scenario === 'reject' || scenario === 'failure') {
             assert.deepEqual(people.sort(), ['Old Child', 'Old Parent']);
-            assert.match(log, scenario === 'reject' ? /Файл не добавлен/ : /замена отменена, прежнее древо цело/);
+            assert.match(log, scenario === 'reject' ? /(?:Файл не добавлен|toast: не добавлено)/ : /прежнее древо цело/i);
         } else {
             assert.deepEqual(people.sort(), ['New Child', 'New Parent']);
         }
@@ -62,12 +61,12 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
         } else if (scenario === 'success' || scenario === 'dateless') {
             let backup;
             if (platform === 'tg') {
-                const file = log.match(/→ (.+-old\.ged)\n/);
+                const file = log.match(/→ (.*Прежнее древо чата\.ged)\n/);
                 assert.ok(file, log);
                 backup = fs.readFileSync(file[1], 'utf8');
             } else {
                 const upload = fs.readFileSync(result.env.LR_VK_TRACE, 'utf8').trim().split('\n')
-                    .map(s => JSON.parse(s)).find(e => e.method === 'upload' && e.body.includes('-old.ged"'));
+                    .map(s => JSON.parse(s)).find(e => e.method === 'upload' && e.body.includes('filename="Прежнее древо чата.ged"'));
                 assert.ok(upload, log);
                 backup = upload.body;
             }
@@ -75,12 +74,11 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
             assert.doesNotMatch(backup, /New/);
             assert.match(log, /Резерв прежнего древа/);
         } else if (platform === 'tg') {
-            assert.match(log, /backup upload:/);
-            if (scenario === 'fallback') assert.match(log, /Резерв прежнего древа \(текстом\)/);
-            else assert.match(log, /backup text:/);
+            assert.match(log, /injected backup failure: editMessageMedia/);
+            assert.doesNotMatch(log, /Резерв прежнего древа \(текстом\)/);
         } else {
             // Direct REPL (like catch-up) cannot receive cancellation while importing.
-            assert.match(log, /ged upload attempt 1.*-old\.ged/);
+            assert.match(log, /ged upload attempt 1.*Прежнее древо чата\.ged/);
             assert.doesNotMatch(log, /Резерв прежнего древа \(текстом\)/);
         }
         console.log(platform + ' ' + ext + ' ' + scenario + ': OK');

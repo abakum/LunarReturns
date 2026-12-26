@@ -125,7 +125,7 @@ for (const platform of Object.keys(platforms)) {
             Number(params.conversation_message_id ?? params.message_id) === id && pattern.test(params.message ?? params.text));
         const progress = edit(prompt.message_id, platform === 'wb' ? /^🧬 Идёт замена древа ⏳$/ : /^Идёт замена/);
         const published = call(['messages.edit', 'editMessageMedia'], ({ params, file }) =>
-            params.attachment && /^🧬 Резерв/.test(params.message) || /-old\.ged$/.test(file ?? ''));
+            params.attachment && /^🧬 Резерв/.test(params.message) || file === 'Прежнее древо чата.ged');
         const result = edit(prompt.message_id, /древо: персон 57, семей 13, детей 43/);
         assert.ok(toast >= 0 && toast < progress && progress < published && published < result);
         assert.ok(call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) =>
@@ -176,7 +176,7 @@ for (const platform of Object.keys(platforms)) {
             && Number(row.params.conversation_message_ids ?? row.params.message_id) === backup.message_id);
         assert.ok(toast >= 0 && deletion > toast);
         assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего древа'
-            || row.method === 'editMessageMedia' && row.file?.endsWith('-old.ged')).length, 1);
+            || row.method === 'editMessageMedia' && row.file === 'Прежнее древо чата.ged').length, 1);
         assert.ok(!trace.some(row => /^✅ древо:/.test(row.params?.text ?? row.params?.message ?? '')));
         assert.ok(trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
             && /^Анна 1970-01-07/.test(row.params.message ?? row.params.text)));
@@ -207,7 +207,7 @@ for (const platform of Object.keys(platforms)) {
         const backup = sent('🧬 Резерв прежнего древа ⏳');
         const publish = trace.map((row, i) => ({ ...row, i })).filter(row =>
             row.method === 'messages.edit' && row.params.attachment && row.params.message === '🧬 Резерв прежнего древа'
-            || row.method === 'editMessageMedia' && row.file?.endsWith('-old.ged'));
+            || row.method === 'editMessageMedia' && row.file === 'Прежнее древо чата.ged');
         assert.equal(publish.length, 2);
         assert.ok(publish.every(row => [backup.message_id, backup.global_id].includes(Number(row.params.conversation_message_id ?? row.params.message_id))));
         const resultIndex = trace.findIndex(row => /^✅ древо:/.test(row.params?.text ?? row.params?.message ?? ''));

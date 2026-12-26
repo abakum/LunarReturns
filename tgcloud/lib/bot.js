@@ -7,7 +7,7 @@ import { kinLabel, fynny } from './kinship.cjs';
 import { REL_DEFS, religiousDigest } from './religion.cjs';
 import { normalizeSettings, settingPatch } from './settings.cjs';
 import { jubileeText, approxOut } from './text.js';
-import { findShownRecord, REPLY_TARGET_ERROR } from './text.cjs';
+import { findShownRecord, GEDCOM_BACKUP_NAME, REPLY_TARGET_ERROR } from './text.cjs';
 import { graftError } from './flat.cjs';
 import { localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } from './event-time.cjs';
 import { viewerAnnotations } from './viewer.cjs';
@@ -15,7 +15,7 @@ import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
 import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, trimImport } from './parse.cjs';
-import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
+import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, gedcomBacklinks, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
 // импорта handlers не менялись
 // чистые функции родословной росписи -+= — общий канон tgcloud/lib/flat.cjs
@@ -1484,22 +1484,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
         for (const st of f.stubs) addStub(st);
         for (const st of f.kstubs) addStub(st);
     }
-    const fidOf = new Map(fams.map(f => [f, f.xref]));
-    const personLinks = new Map(), stubLinks = new Map();
-    const addLink = (links, xref, ...lines) => {
-        if (!links.has(xref)) links.set(xref, []);
-        links.get(xref).push(...lines);
-    };
-    for (const f of fams) {
-        const ref = '@' + fidOf.get(f) + '@';
-        for (const x of new Set(f.chd.map(c => c.x))) {
-            addLink(personLinks, x, '1 FAMC ' + ref);
-            if (adoptedOf.get(x) === f.xref) addLink(personLinks, x, '1 ADOP', '2 FAMC ' + ref);
-        }
-        for (const x of new Set(f.par.map(p => p.x))) addLink(personLinks, x, '1 FAMS ' + ref);
-        for (const x of new Set(f.stubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMS ' + ref);
-        for (const x of new Set(f.kstubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMC ' + ref);
-    }
+    const { personLinks, stubLinks } = gedcomBacklinks(fams, adoptedOf);
     const record = lines => {
         const text = lines.join('\n');
         return privacy ? redactGedcom(text, privacy) : text;
@@ -1544,7 +1529,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
         yield record(out);
     }
     for (const f of fams) {
-        const out = ["0 @" + fidOf.get(f) + "@ FAM"];
+        const out = ["0 @" + f.xref + "@ FAM"];
         // Family slots are independent of SEX.
         const all = [
             ...f.par.map(p => ({ ref: p.x, role: p.role })),
@@ -2406,15 +2391,14 @@ export async function importGedcom(chatId, g, journal, batched = false, writer) 
         chartWarnings: writer ? undefined : await importChartWarnings(chatId, journal) };
 }
 
-// резерв прежнего древа чата файлом <имя>-old.ged (фолбэк — текстом);
+// резерв прежнего древа чата файлом (фолбэк — текстом);
 // true — выложен (или чат пуст), false — не смогли (замена отменяется)
 export async function sendTreeBackup(chatId, documentOnly = false, measure = (_stage, run) => run(), publish, journal, deliver) {
     if (!(await measure('backup_check', () => db.select({ id: indi.id }).from(indi).where(eq(indi.chatId, chatId)).get()))) {
         await journal?.checkpoint?.('import.backup.empty');
         return true;
     }
-    const base = fileBaseOf("Гедком-древо чата");
-    const asFile = g => new InputFile(new TextEncoder().encode(g), base + '-old.ged', { type: 'text/plain' });
+    const asFile = g => new InputFile(new TextEncoder().encode(g), GEDCOM_BACKUP_NAME, { type: 'text/plain' });
     if (publish) return measure('backup_panel', () => publish(chatId, async build => asFile(await measure('backup_build', async () =>
         build(await getSettings(chatId)))), '🧬 Резерв прежнего древа', measure), result => result === true);
     const g = await measure('backup_build', () => gedcomText(chatId, undefined, null, undefined,

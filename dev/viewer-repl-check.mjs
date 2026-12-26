@@ -308,7 +308,7 @@ function checkHiddenExports() {
 
     const exact = /PRIVATE\w+|00:47|2000-01-01|1999-12-31|2003-04-08|2016-05-09|2018-08-18|2020-09-19|1 JAN 2000|8 APR 2003|9 MAY 2016|18 AUG 2018|19 SEP 2020|ABT DEC \d{4}/;
     const attachment = (result, suffix) => {
-        const files = result.files.filter(f => f.name.endsWith(suffix) && !f.name.endsWith('-old.ged'));
+        const files = result.files.filter(f => f.name.endsWith(suffix) && f.name !== 'Прежнее древо чата.ged');
         assert.equal(files.length, 1, result.log);
         return files[0];
     };
@@ -474,7 +474,7 @@ function checkHiddenExports() {
         assert.match(texts(other), /\(hide=0\)/);
         assert.equal(attachment(other, '.ged').bytes.toString(), full);
         const backup = run(platform, 'hide-backup', [`!ged ${source}`, '/2 2'], '', resume);
-        assert.equal(backup.files.find(f => f.name.endsWith('-old.ged'))?.bytes.toString(), full);
+        assert.equal(backup.files.find(f => f.name === 'Прежнее древо чата.ged')?.bytes.toString(), full);
         const fallback = run(platform, 'hide-backup-fallback', [`!ged ${source}`, '/2 2'], 'backup', { ...resume, backupFailure: 'document', vkWait: 6000 });
         if (platform === 'tg') {
             assert.match(texts(fallback), /Резерв прежнего древа \(текстом\)/);

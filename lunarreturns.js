@@ -71,7 +71,7 @@ const { TZ_MS, nowText } = reqLib("astro");
 // Канон примерных дат — tgcloud/lib/text.cjs (approxOut): его же импортирует
 // ТГ-копия через ESM-шим; юбилейные тексты (jubileeText) платформенные —
 // остаются в копиях (ТГ: tg-spoiler/htmlEsc, ВК: plain).
-const { REPLY_TARGET_ERROR, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, resolveReplyRecord } = reqLib("text");
+const { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, resolveReplyRecord } = reqLib("text");
 const { normalizeSettings, settingPatch } = reqLib("settings");
 const { graftError } = reqLib("flat");
 
@@ -2605,7 +2605,7 @@ async function sendTreeBackup(peerId, origin, measure = (_stage, run) => run()) 
     try {
         await withWorkerIndicator(peerId, async (signal, progress, finish) => {
             const g = await measure('backup_build', () => runExportStep(peerId, 'gedcom', { publicExport: false }, undefined, signal));
-            const attachment = await measure('backup_upload', () => vkUploadDoc(peerId, fileBaseOf("Гедком-древо чата") + "-old.ged", g, signal, progress, !!signal));
+            const attachment = await measure('backup_upload', () => vkUploadDoc(peerId, GEDCOM_BACKUP_NAME, g, signal, progress, !!signal));
             await measure('backup_publish', async () => {
             if (!signal) {
                 // При catchUp Long Poll ещё не принимает кнопки.

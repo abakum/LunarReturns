@@ -137,7 +137,7 @@ const srv = http.createServer((req, res) => {
                 res.writeHead(403);
                 return res.end('injected export rejection');
             }
-            if (process.env.LR_BACKUP_FAIL && body.includes('-old.ged"'))
+            if (process.env.LR_BACKUP_FAIL && body.includes('filename="Прежнее древо чата.ged"'))
                 return json({ error: 'injected backup upload failure' });
             if (process.env.LR_CSV_FAIL && body.includes('.ged.csv"'))
                 return json({ error: 'injected CSV upload failure' });

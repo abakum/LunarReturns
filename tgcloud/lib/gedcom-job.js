@@ -3,6 +3,7 @@ import { eq } from 'sdk/db';
 import { gedExportPart } from '../schema.js';
 import { snapshotGedcomRecords } from './bot.js';
 import { fileBaseOf } from './chart.cjs';
+import { GEDCOM_BACKUP_NAME } from './text.cjs';
 
 export const gedcomBudget = 9000;
 export const emptyButtons = { inline_keyboard: [] };
@@ -103,7 +104,7 @@ export async function sendGedcomBuffer({ key, cursor, chatId, panelId, reserve, 
     if (line !== cursor || !parts[0]?.startsWith('0 HEAD\n') || !/(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? '')) throw new Error('Incomplete GEDCOM file');
     const bytes = new TextEncoder().encode(parts.join('\n'));
     const caption = reserve ? '🧬 Резерв прежнего древа' : 'Древо чата';
-    const name = fileBaseOf(reserve ? 'Гедком-древо чата' : caption) + (reserve ? '-old.ged' : '.ged');
+    const name = reserve ? GEDCOM_BACKUP_NAME : fileBaseOf(caption) + '.ged';
     await journal.checkpoint(`gedcom.upload bytes=${bytes.length}`);
     guardGedcom(deadline);
     await beforeSend();

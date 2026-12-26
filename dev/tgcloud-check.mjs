@@ -164,7 +164,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(panel.params.message_thread_id, 42);
                 assert.deepEqual(params.reply_markup.inline_keyboard, []);
                 const file = params.media.media;
-                if (failure && file.filename.endsWith('-old.ged')) {
+                if (failure && file.filename === 'Прежнее древо чата.ged') {
                     if (failure === '429') throw new BotApiError('Too many requests', 429, { retry_after: 15 });
                     return { message_id: id + 1 };
                 }
@@ -614,7 +614,7 @@ if (process.argv[2] === '--run-bundle') {
                 if (mode === 'no-delete') throw new BotApiError('Cannot delete panel', 403);
                 return true;
             }
-            if (params.media?.media?.filename.endsWith('-old.ged')) {
+            if (params.media?.media?.filename === 'Прежнее древо чата.ged') {
                 const saved = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
                 assert.match(saved.content, /gedcom\.snapshot[\s\S]+gedcom\.build[\s\S]+gedcom\.built[\s\S]+gedcom\.upload/);
                 if (mode === 'no-backup') throw new BotApiError('Backup unavailable', 403);
@@ -641,7 +641,7 @@ if (process.argv[2] === '--run-bundle') {
                 await post({ document: doc });
                 assert.deepEqual(await people(), previous, 'The upload must not touch the tree');
                 const messages = trace.slice(start);
-                assert.ok(!messages.some(row => row.method === 'getFileContent' || row.filename?.endsWith('-old.ged')));
+                assert.ok(!messages.some(row => row.method === 'getFileContent' || row.filename === 'Прежнее древо чата.ged'));
                 const prompt = messages.find(row => row.markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:'));
                 assert.deepEqual(prompt.markup.inline_keyboard[0].map(button => button.text), ['Нет', 'Да']);
                 assert.match(prompt.text, /^📄 Файл probe\.ged\.txt\. Заменить/);
@@ -751,7 +751,7 @@ if (process.argv[2] === '--run-bundle') {
             mode = undefined;
             const stoppedWrite = trace.at(-1);
             await tap(stoppedWrite, 1, false);
-            const backupCount = () => trace.filter(row => row.filename?.endsWith('-old.ged')).length;
+            const backupCount = () => trace.filter(row => row.filename === 'Прежнее древо чата.ged').length;
             const reserves = backupCount();
             await stop(writeStop);
             assert.equal(trace.at(-1).text, 'Кнопка недоступна');
@@ -1014,7 +1014,7 @@ if (process.argv[2] === '--run-bundle') {
         for (const name of names) assert.ok(reports[2].params.text.includes(name));
         assert.equal(reports[3].params.text, reports[2].params.text);
         assert.ok(!trace.some(row => row.params?.text?.startsWith('Импорт +')));
-        assert.equal(trace.filter(row => row.params.media?.media?.filename.endsWith('-old.ged')).length, 2);
+        assert.equal(trace.filter(row => row.params.media?.media?.filename === 'Прежнее древо чата.ged').length, 2);
         assert.ok(!trace.some(row => row.params.text?.includes('Резерв прежнего древа (текстом)')));
     });
 
@@ -1045,8 +1045,8 @@ if (process.argv[2] === '--run-bundle') {
         assert.match(stored.content, /import\.backup\.sent[\s\S]+import\.clear\.start[\s\S]+import\.clear\.done[\s\S]+import\.write\.indi/);
         const report = trace.findIndex(row => row.text?.startsWith('✅ древо: персон 4'));
         assert.ok(report > 0);
-        assert.ok(trace.slice(0, report).some(row => row.filename?.endsWith('-old.ged')));
-        assert.ok(trace.some(row => row.filename?.endsWith('-old.ged') && trace.some(panel => panel.method === 'sendMessage'
+        assert.ok(trace.slice(0, report).some(row => row.filename === 'Прежнее древо чата.ged'));
+        assert.ok(trace.some(row => row.filename === 'Прежнее древо чата.ged' && trace.some(panel => panel.method === 'sendMessage'
             && panel.messageId === row.messageId && panel.text === '🧬 Резерв прежнего древа ⏳' && panel.thread === 42)));
         assert.ok(!trace.some(row => row.text === 'Импорт поставлен в очередь.'));
         assert.ok(trace.some(row => row.text === '💥 Не удалось выложить резерв. Прежнее древо цело.'));

@@ -1,5 +1,5 @@
 'use strict';
-const { famsByGenerations, focusKeys } = require('./tree.cjs');
+const { famsByGenerations, focusKeys, gedcomBacklinks } = require('./tree.cjs');
 const { gedNoteLines, NOT_FOR_GRAFT } = require('./parse.cjs');
 const { localRecord, DEAT_Y_ABT, familyEvent } = require('./event-time.cjs');
 const { flatTreeText, subsetBranch } = require('./flat.cjs');
@@ -164,7 +164,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
             const stub = stubOf(x);
             if (stub) addStub(stub);
         }
-        const fidOf = new Map(fams.map(f => [f, f.xref]));
+        const { personLinks, stubLinks } = gedcomBacklinks(fams, adoptedOf);
         const privacy = privacyOf();
         const redact = privacy && require('./export-privacy.cjs').redactGedcom;
         const record = lines => {
@@ -188,13 +188,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
                 if (r.dp) out.push("2 PLAC " + r.dp);
             }
             out.push(...gedNoteLines(r.note, true, out));
-            for (const f of fams) {
-                if (f.chd.some(c => c.x === r.xref)) {
-                    out.push("1 FAMC @" + fidOf.get(f) + "@");
-                    if (adoptedOf.get(r.xref) === f.xref) out.push("1 ADOP", "2 FAMC @" + fidOf.get(f) + "@");
-                }
-                if (f.par.some(p => p.x === r.xref)) out.push("1 FAMS @" + fidOf.get(f) + "@");
-            }
+            for (const line of personLinks.get(r.xref) ?? []) out.push(line);
             yield record(out);
         }
         // заглушки (бездатные супруги/дети): имя + пол + смерть/место, если известны
@@ -213,14 +207,11 @@ function createExportData({ people, families, children, pairs, settings }, publi
                 if (st.dp) out.push("2 PLAC " + st.dp);
             }
             out.push(...gedNoteLines(st.note, true, out));
-            for (const f of fams) {
-                if (f.stubs.some(s => s.xref === x)) out.push("1 FAMS @" + fidOf.get(f) + "@");
-                if (f.kstubs.some(s => s.xref === x)) out.push("1 FAMC @" + fidOf.get(f) + "@");
-            }
+            for (const line of stubLinks.get(x) ?? []) out.push(line);
             yield record(out);
         }
         for (const f of fams) {
-            const out = ["0 @" + fidOf.get(f) + "@ FAM"];
+            const out = ["0 @" + f.xref + "@ FAM"];
             // Family slots are independent of SEX.
             const all = [
                 ...f.par.map(p => ({ ref: p.x, role: p.role })),

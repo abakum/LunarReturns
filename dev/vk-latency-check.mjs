@@ -106,7 +106,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
             const file = String(++docId);
             res.on('close', () => { if (!res.writableEnded) add('upload_aborted', { file }); });
             add('upload', { bytes: bytes.length, filename, peer: Number(url.searchParams.get('peer')), file, at: Date.now(),
-                ged: filename?.endsWith('-old.ged') ? bytes.toString() : undefined });
+                ged: filename === 'Прежнее древо чата.ged' ? bytes.toString() : undefined });
             if (uploadReplies.length) {
                 const reply = uploadReplies.shift();
                 if (typeof reply === 'number') { res.statusCode = reply; return res.end('Gateway Timeout'); }
@@ -184,7 +184,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         case 'docs.getMessagesUploadServer': return result({ upload_url: origin + '/upload?peer=' + p.get('peer_id') });
         case 'docs.save': {
-            if (p.get('title')?.endsWith('-old.ged')) add('backup_save', { file: p.get('file') });
+            if (p.get('title') === 'Прежнее древо чата.ged') add('backup_save', { file: p.get('file') });
             if (saveReplies.length) return json({ error: { error_code: 100, error_msg: saveReplies.shift() } });
             return result({ doc: { owner_id: -99, id: Number(p.get('file')) } });
         }
@@ -292,7 +292,7 @@ if (!dualOnly && !uploadOnly) await bench('runtime orders the chat but accepts u
     s.holdUpload();
     await tap(prompt, confirmation, 'replace');
     const backup = await s.wait('send', e => e.text === '🧬 Резерв прежнего древа ⏳');
-    const upload = await s.wait('upload', e => e.filename.endsWith('-old.ged'));
+    const upload = await s.wait('upload', e => e.filename === 'Прежнее древо чата.ged');
     await s.push(message(A, 3, 'После 2000-01-01'), message(B, 1, '/'));
     const other = await s.wait('send', e => e.peer === B && e.text.startsWith('Отправьте событие'));
     assert.deepEqual(s.people(A), ['Анна']);
@@ -309,7 +309,7 @@ if (!dualOnly && !uploadOnly) await bench('runtime orders the chat but accepts u
 if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation and publication', async s => {
     const ged = name => `0 HEAD\n0 @I1@ INDI\n1 NAME ${name}\n1 BIRT\n2 DATE 1 JAN 1950\n0 TRLR`;
     const backupText = '🧬 Резерв прежнего древа';
-    const upload = e => e.filename?.endsWith('-old.ged');
+    const upload = e => e.filename === 'Прежнее древо чата.ged';
     const panel = since => s.wait('send', e => e.index >= since && e.text === backupText + ' ⏳');
     const tap = (m, event_id, user_id = 123) => {
         const buttons = m.keyboard.buttons.flat();
