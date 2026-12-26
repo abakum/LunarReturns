@@ -21,6 +21,7 @@ import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
+import { queueGedcomExport } from '../tasks/exportGedcom.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -509,6 +510,10 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
     }
 
     const exportCommand = TREE_EXPORT_COMMAND.exec(text);
+    if (!local && exportCommand?.[1].toLowerCase() === 'gedcom' && !message.reply_to_message) {
+        await queueGedcomExport(message, journal);
+        return;
+    }
     const gedcomStage = journal && exportCommand?.[1].toLowerCase() === 'gedcom' ? async stage => {
         journal.step('export.gedcom.' + stage);
         await journal.flush();

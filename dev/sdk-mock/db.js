@@ -188,24 +188,37 @@ const del = t => ({
 });
 
 const eq = (col, val) => ({ __cond: true, prop: col.__prop, val });
+function withSqlMirror(run, only) {
+    const mirror = new DatabaseSync(':memory:');
+    try {
+        for (const [table, cols] of definitions) {
+            if (only && !only.includes(table)) continue;
+            const properties = Object.keys(cols), names = Object.values(cols).map(col => col.__col);
+            mirror.exec(`CREATE TABLE ${table} (${names.join(',')})`);
+            if (table === 'ged_export_part') mirror.exec('CREATE UNIQUE INDEX ged_export_identity ON ged_export_part (job_key,kind,seq)');
+            const insert = mirror.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(',')})`);
+            for (const row of state.tables[table] ?? []) insert.run(...properties.map(key => typeof row[key] === 'boolean' ? Number(row[key]) : row[key] ?? null));
+        }
+        return run(mirror);
+    } finally { mirror.close(); }
+}
 const db = {
     select, insert, update,
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
     async all(query, params) {
-        if (!query.includes(' AS text_bytes')) throw new Error('Unsupported SQL in SDK mock');
-        const mirror = new DatabaseSync(':memory:');
-        try {
-            for (const [table, cols] of definitions) {
-                const properties = Object.keys(cols), names = Object.values(cols).map(col => col.__col);
-                mirror.exec(`CREATE TABLE ${table} (${names.join(',')})`);
-                const insert = mirror.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(',')})`);
-                for (const row of state.tables[table] ?? []) insert.run(...properties.map(key => typeof row[key] === 'boolean' ? Number(row[key]) : row[key] ?? null));
-            }
-            return mirror.prepare(query).all(params);
-        } finally { mirror.close(); }
+        if (!query.includes(' AS text_bytes') && !query.includes('FROM ged_export_part')) throw new Error('Unsupported SQL in SDK mock');
+        return withSqlMirror(mirror => mirror.prepare(query).all(params), query.includes('FROM ged_export_part') ? ['ged_export_part'] : undefined);
     },
     async run(query, params) {
+        const exportTable = /(?:INSERT INTO|DELETE FROM) (ged_export_(?:part|job))\b/.exec(query)?.[1];
+        if (exportTable) return withSqlMirror(mirror => {
+            const result = mirror.prepare(query).run(params);
+            const projection = Object.entries(definitions.get(exportTable)).map(([key, col]) => `${col.__col} AS "${key}"`).join(',');
+            state.tables[exportTable] = mirror.prepare(`SELECT ${projection} FROM ${exportTable}`).all();
+            save();
+            return { rowsAffected: result.changes };
+        }, query.startsWith('WITH owner AS') ? ['ged_export_part', 'ged_export_job', 'import_task_state', 'indi', 'chil', 'fam'] : [exportTable]);
         if (query.startsWith('INSERT INTO runtime_journal (chat_id, content)')) {
             patchDb ??= new DatabaseSync(':memory:');
             patchDb.exec(`CREATE TABLE IF NOT EXISTS runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT); DELETE FROM runtime_journal`);

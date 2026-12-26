@@ -1352,7 +1352,7 @@ export function splitText(text, MAX = 4000) {
 // у бездатных половин ключа нет, и семьи разных жён одного мужа сливаться
 // не должны). keys — необязательный набор персон: фрагмент только по ним (для
 // сообщений-связей)
-export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace) {
+export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace, rows) {
     const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     const gdate = d => { const [y, mo, dd] = d.split("-").map(Number); return dd + " " + MON[mo - 1] + " " + y; };
     // хвост-метка заглушки «Имя ~xref» живёт в БД для уникальности ключей
@@ -1373,7 +1373,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
     };
     const xrefs = Array.isArray(keys?.xrefs) ? new Set(keys.xrefs) : null;
     const hasKeys = Array.isArray(keys) && keys.length > 0;
-    const source = privacy && exportRows.get(snapshot);
+    const source = rows ?? (privacy && exportRows.get(snapshot));
     if (privacy && !source) throw new Error('Export snapshot is missing.');
     await trace?.(source ? 'snapshot.ready' : 'read.indi');
     const people = source?.people ?? (await indiRows(chatId)).sort((a, b) => a.id - b.id);
@@ -1577,6 +1577,16 @@ const exportRows = new WeakMap();
 export async function flatRows(chatId, trace) {
     await trace?.('snapshot.read.indi');
     const rows = (await indiRows(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`snapshot.read.chil persons=${rows.length}`);
+    const childRows = (await chilRows(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`snapshot.read.fam children=${childRows.length}`);
+    const familyRows = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
+    await trace?.(`snapshot.build families=${familyRows.length}`);
+    return flatRowsFrom({ people: rows, children: childRows, families: familyRows });
+}
+
+function flatRowsFrom(source) {
+    const { people: rows, children: childRows, families: familyRows } = source;
     const persons = rows.map(r => ({
         key: r.xref, id: r.id, name: r.name, sex: r.sex || null,
         d: r.birtD ?? undefined, dd: r.deatD ?? undefined,
@@ -1589,11 +1599,6 @@ export async function flatRows(chatId, trace) {
         abt: r.birtAbt ?? undefined, dabt: r.deatAbt || undefined,
     }));
     const known = new Set(persons.map(p => p.key));
-    await trace?.(`snapshot.read.chil persons=${rows.length}`);
-    const childRows = (await chilRows(chatId)).sort((a, b) => a.id - b.id);
-    await trace?.(`snapshot.read.fam children=${childRows.length}`);
-    const familyRows = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
-    await trace?.(`snapshot.build families=${familyRows.length}`);
     const children = new Map();
     for (const r of childRows) {
         if (!known.has(r.indi)) continue;
@@ -1618,8 +1623,13 @@ export async function flatRows(chatId, trace) {
         f => [f.hKey, f.wKey].filter(k => k != null), f => f.children);
     for (let i = 0; i < fams.length; i++) fams[i] = famsOrd[i];
     const snapshot = [persons, fams];
-    exportRows.set(snapshot, { people: rows, children: childRows, families: familyRows });
+    exportRows.set(snapshot, source);
     return snapshot;
+}
+
+export function snapshotGedcom(chatId, rows, hide) {
+    const snapshot = hide ? flatRowsFrom(rows) : undefined;
+    return gedcomText(chatId, undefined, snapshot ? exportPrivacy(snapshot) : null, snapshot, undefined, rows);
 }
 
 // метка росписи РАДИУСА (chatFlatText по keys — .ged.txt третьего прицепа 🧬):

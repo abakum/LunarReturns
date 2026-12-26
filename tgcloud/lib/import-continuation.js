@@ -2,7 +2,9 @@ import { api, db, tasks } from 'sdk';
 import { eq } from 'sdk/db';
 import { indi, fam, chil, edges } from '../schema.js';
 import { parseTree, parseGedcom, trimImport } from './parse.cjs';
-import { applyTree, clearChatTree, importGedcom, sendTreeBackup, splitText, treeReport } from './bot.js';
+import { applyTree, clearChatTree, importGedcom, splitText, treeReport } from './bot.js';
+import { buildGedcom, captureGedcom, emptyButtons, forgetGedcom, gedcomBudget, gedcomRetryAt,
+    guardGedcom, publishGedcom, reapGedcom, reserveKey } from './gedcom-job.js';
 import { cloudImportPanels } from './import-panel.js';
 import { advanceImportTask, clearImportParts, importActionMarkup, importFormats, importProgressText, importRecoveryMarkup, readImportTask } from './import-task-state.js';
 import { downloadDoc } from '../handlers/message.js';
@@ -15,7 +17,7 @@ const now = () => Date.now();
 
 export default async function runImportContinuation(input, journal) {
     const { chatId, panelId, sourceId, threadId, noticeId, attempt, step } = input;
-    const deadline = now() + 9000;
+    const deadline = now() + gedcomBudget;
     const job = await readImportTask(chatId, panelId);
     if (!job || job.status !== 'queued') return;
     const state = JSON.parse(job.progress);
@@ -41,6 +43,8 @@ export default async function runImportContinuation(input, journal) {
 
     const target = { chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}) };
     const empty = { inline_keyboard: [] };
+    const reserve = reserveKey(chatId, panelId, attempt);
+    const guardReserve = () => guardGedcom(deadline);
     const show = async text => {
         try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text, reply_markup: empty }); }
         catch (error) {
@@ -75,6 +79,11 @@ export default async function runImportContinuation(input, journal) {
         job.progress = row.progress;
         await settlePoint();
         await stopOrFail('cancelled', (params.cleared ?? progress.cleared) ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.', params);
+        if (phase === 'backup') {
+            await forgetGedcom(reserve);
+            if (progress.backupPanel && !progress.backup && !params.backup)
+                await api.deleteMessage({ chat_id: chatId, message_id: progress.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+        }
         throw stopped;
     }
     async function stopOrFail(status, text, params = {}) {
@@ -165,43 +174,84 @@ export default async function runImportContinuation(input, journal) {
         } else if (phase === 'backup') {
             const row = await cloudImportPanels.match(chatId, panelId, sourceId);
             if (!row && !state.cleared || row && row.fileId !== state.source.fileId) return;
-            await journal.checkpoint('import.legacy.clear');
-            await cloudImportPanels.clearLegacy(chatId);
-            const measure = async (name, run) => { await journal.checkpoint('import.' + name); return run(); };
-            let backupId, posted;
-            try {
-                const backup = state.backup ?? await measure('backup_total', () => sendTreeBackup(chatId, true, measure, undefined, journal, async document => {
-                    await checkStop();
-                    const reserve = await api.sendMessage({ ...target, text: '🧬 Резерв прежнего древа ⏳', reply_markup: importActionMarkup(panelId, attempt, true) });
-                    backupId = reserve?.message_id;
-                    if (backupId) {
-                        if (!await patch({ backupPanel: backupId })) { await checkStop(); throw stopped; }
-                        try {
-                            const sent = await api.editMessageMedia({ chat_id: chatId, message_id: backupId,
-                                media: { type: 'document', media: document, caption: '🧬 Резерв прежнего древа' }, reply_markup: empty });
-                            if (sent?.message_id > 0) { posted = sent.message_id; backupId = undefined; return sent; }
-                        } catch (error) { journal.error('import.backup.edit', error); }
-                    }
-                    await checkStop();
-                    const sent = await api.sendDocument({ ...target, document, caption: '🧬 Резерв прежнего древа' });
-                    posted = sent?.message_id;
-                    return sent;
-                }));
-                const saved = backup && (state.backup ?? { messageId: posted ?? null });
-                await checkStop(saved ? { backup: saved } : {});
-            if (!backup) { await stopOrFail('failed', '💥 Не удалось выложить резерв — замена отменена, прежнее древо цело'); return; }
+            const ready = async backup => {
+                if (!await patch({ backup })) { await checkStop({ backup }); return; }
+                if (backup.messageId) await journal.checkpoint('import.backup.sent');
                 await journal.checkpoint('import.backup.ready');
+                await forgetGedcom(reserve);
                 point();
-                if (backupId) {
-                    await api.deleteMessage({ chat_id: chatId, message_id: backupId }).catch(error => journal.error('import.backup.panel', error));
-                    backupId = undefined;
+                await next({ phase: 'clear', backupPanel: null, reserveRetryAt: null });
+            };
+            if (state.backup?.empty || state.backup?.messageId > 0) return await ready(state.backup);
+            if (!state.reservePhase || state.reservePhase === 'snapshot') {
+                await journal.checkpoint('import.legacy.clear');
+                await cloudImportPanels.clearLegacy(chatId);
+                await reapGedcom();
+                guardReserve();
+                if (!state.reservePhase && !await patch({ reservePhase: 'snapshot' })) { await checkStop(); return; }
+                const summary = await captureGedcom({ key: reserve, chatId, reserve: true, owner: job, journal });
+                await checkStop();
+                if (!summary || summary.oversize) {
+                    await forgetGedcom(reserve);
+                    throw new Error('GEDCOM reserve snapshot unavailable or exceeds size limit');
                 }
-                await next({ phase: 'clear', backup: saved, backupPanel: null });
-            } finally {
-                if (backupId) try { await api.deleteMessage({ chat_id: chatId, message_id: backupId }); }
-                catch (error) { journal.error('import.backup.panel', error); }
+                if (summary.empty) {
+                    await journal.checkpoint('import.backup.empty');
+                    return await ready({ empty: true });
+                }
+                guardReserve();
+                const sent = await api.sendMessage({ ...target, text: '🧬 Резерв прежнего древа ⏳',
+                    reply_parameters: { message_id: panelId, allow_sending_without_reply: false },
+                    reply_markup: importActionMarkup(panelId, attempt, true) });
+                const backupPanel = sent?.message_id;
+                if (!(backupPanel > 0)) throw new Error('GEDCOM reserve panel not confirmed');
+                if (!await patch({ backupPanel, reservePhase: 'build' })) {
+                    await api.deleteMessage({ chat_id: chatId, message_id: backupPanel }).catch(error => journal.error('import.backup.panel', error));
+                    await checkStop();
+                    return;
+                }
+                point();
+                return await next({});
             }
+            if (state.reservePhase === 'build') {
+                const reserveBlocks = await buildGedcom({ key: reserve, chatId, guard: guardReserve, journal });
+                await checkStop();
+                const fields = { reservePhase: 'publish', reserveBlocks };
+                if (!state.reserveNoDots && now() - (state.reserveDotAt ?? -Infinity) >= 5000 && now() < deadline) {
+                    try {
+                        fields.reserveDots = (state.reserveDots ?? 0) + 1;
+                        fields.reserveDotAt = now();
+                        await api.editMessageText({ chat_id: chatId, message_id: state.backupPanel,
+                            text: '🧬 Резерв прежнего древа ⏳' + '.'.repeat(fields.reserveDots),
+                            reply_markup: importActionMarkup(panelId, attempt, true) });
+                    } catch (error) { journal.error('import.backup.progress', error); fields.reserveNoDots = true; }
+                }
+                point();
+                return await next(fields);
+            }
+            if (state.reservePhase !== 'publish') throw new Error('Unknown GEDCOM reserve phase');
+            let sending = false, messageId;
+            try {
+                messageId = await publishGedcom({ key: reserve, chatId, panelId: state.backupPanel, reserve: true,
+                    blocks: state.reserveBlocks, guard: guardReserve, journal, beforeSend: async () => { await checkStop(); sending = true; } });
+            } catch (error) {
+                if (error === stopped) throw error;
+                await checkStop();
+                const reserveRetryAt = sending ? gedcomRetryAt(error) : 0;
+                journal.error('import.backup.upload', error);
+                if (!reserveRetryAt) {
+                    await forgetGedcom(reserve);
+                    await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+                }
+                return await stopOrFail('failed', '💥 Не удалось выложить резерв. Прежнее древо цело.', reserveRetryAt
+                    ? { reserveRetryAt } : { backupPanel: null, reservePhase: null, reserveRetryAt: null });
+            }
+            return await ready({ messageId });
         } else if (phase === 'clear') {
+            if (!(state.backup?.messageId > 0 || state.backup?.empty === true)) {
+                await stopOrFail('failed', '💥 Резерв не подтверждён. Прежнее древо цело.', { phase: 'backup' });
+                return;
+            }
             const row = await cloudImportPanels.match(chatId, panelId, sourceId);
             if (!row && !state.cleared) throw new Error('Missing import panel');
             journal.step('import.panel.consumed');

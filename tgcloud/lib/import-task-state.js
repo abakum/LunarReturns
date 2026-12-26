@@ -38,6 +38,8 @@ export async function importBlocksEdit(chatId) {
     const job = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
     if (!job || ['closed', 'done'].includes(job.status)) return false;
     const progress = JSON.parse(job.progress);
+    if (progress.phase === 'backup' && (progress.reservePhase || progress.backup) && job.status !== 'cancelled'
+        && Date.now() - progress.started < 3600000) return true;
     // A timed-out writer can still resume from its cursor. No edits until it is resumed or replaced.
     if (['failed', 'cancelled'].includes(job.status)) return destructive(progress);
     return active(progress) || importFormats.includes(progress.v) && destructive(progress);
@@ -89,7 +91,8 @@ export const importProgressText = '🧬 Идёт замена древа ⏳';
 export const importActionMarkup = (panelId, attempt, running = false) => running ? { inline_keyboard: [[{ text: '❌', callback_data: `job:stop:${panelId}:${attempt}` }]] }
     : { inline_keyboard: [[{ text: 'Нет', callback_data: `job:no:${panelId}:${attempt}` }, { text: 'Да', callback_data: `job:yes:${panelId}:${attempt}` }]] };
 
-export const canResumePanelImport = state => !state.clearing && (state.phase === 'write' || Boolean(state.input && state.step > 0));
+export const canResumePanelImport = state => !state.clearing && (state.phase === 'write' || Boolean(state.input && state.step > 0
+    && !(state.stop && !state.cleared)));
 export function importRecoveryMarkup(panelId, state) {
     if (state.clearing) return { inline_keyboard: [] };
     const buttons = state.pending ? [] : importActionMarkup(panelId, state.attempt).inline_keyboard[0];

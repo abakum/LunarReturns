@@ -125,6 +125,20 @@ export const importTaskPart = table('import_task_part', {
   content: text('content').notNull(),
 });
 
+export const gedExportJob = table('ged_export_job', {
+  key: text('job_key').primaryKey(),
+  progress: text('progress').notNull(),
+  expires: integer('expires').notNull(),
+});
+
+export const gedExportPart = table('ged_export_part', {
+  key: text('job_key').notNull(),
+  kind: text('kind').notNull(),
+  seq: integer('seq').notNull(),
+  content: text('content').notNull(),
+  expires: integer('expires').notNull(),
+}, t => ({ uq: uniqueIndex('uq_ged_export_part').on(t.key, t.kind, t.seq) }));
+
 // фокус-сообщение («/» ответом на триггер): персона и текущий радиус родни;
 // callback_data короткий, ключ персоны живёт здесь (по сообщению с кнопками)
 export const focusView = table('focus_view', {

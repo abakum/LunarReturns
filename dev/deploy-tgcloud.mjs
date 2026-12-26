@@ -15,6 +15,9 @@ const approvedAdditions = [
     'import_task_state:new table',
     'import_task_part:new table',
     'import_task_state.progress:new column',
+    'ged_export_job:new table',
+    'ged_export_part:new table',
+    '*.uq_ged_export_part:new index',
 ];
 
 export function checkTarget(token, app) {

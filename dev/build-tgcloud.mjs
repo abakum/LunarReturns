@@ -13,7 +13,7 @@ const externalSchema = '__tgcloud_schema__';
 const sdk = ['sdk', 'sdk/db'];
 const posix = name => name.split(sep).join('/');
 const modulePath = /^(?:schema\.js|(?:handlers|tasks|lib)\/(?:[\w-]+\/)*[\w-]+\.js)$/;
-const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js'];
+const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js', 'tasks/exportGedcom.js'];
 
 const result = await build({
     absWorkingDir: root, outbase: source, outdir: output, format: 'esm', platform: 'neutral', target: 'es2025',
