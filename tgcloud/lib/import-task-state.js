@@ -6,7 +6,12 @@ const key = (chatId, panelId) => [eq(importTaskState.chatId, chatId), eq(importT
 export const importFormats = [2, 3];
 const active = progress => (progress.v === 1 || importFormats.includes(progress.v))
     && Date.now() - Math.max(progress.started ?? 0, progress.reserveRetryAt ?? 0) < 60000;
-const destructive = progress => ['clear', 'write'].includes(progress.phase);
+export const importNeedsRecovery = progress => ['clear', 'write'].includes(progress.phase);
+
+export function logImportWriteEnd(journal, status, progress) {
+    const event = status !== 'done' && importNeedsRecovery(progress) ? 'retained' : 'clear';
+    journal.step(`tree.WO.${event} operation=import attempt=${progress.attempt ?? 0} status=${status}`);
+}
 
 export const importTaskStatus = (chatId, panelId) => db.select({ status: importTaskState.status, fromId: importTaskState.fromId, progress: importTaskState.progress }).from(importTaskState)
     .where(...key(chatId, panelId)).get();
@@ -34,11 +39,9 @@ export async function importBlocksEdit(chatId) {
     const job = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chatId)).get();
     if (!job || ['closed', 'done'].includes(job.status)) return false;
     const progress = JSON.parse(job.progress);
-    if (progress.phase === 'backup' && (progress.reservePhase || progress.backup) && !['failed', 'cancelled'].includes(job.status)
-        && Date.now() - progress.started < 3600000) return true;
     // A timed-out writer can still resume from its cursor. No edits until it is resumed or replaced.
-    if (['failed', 'cancelled'].includes(job.status)) return destructive(progress);
-    return active(progress) || importFormats.includes(progress.v) && destructive(progress);
+    if (['failed', 'cancelled'].includes(job.status)) return importNeedsRecovery(progress);
+    return active(progress) || importFormats.includes(progress.v) && importNeedsRecovery(progress);
 }
 
 export async function stopPanelImport(job, state) {

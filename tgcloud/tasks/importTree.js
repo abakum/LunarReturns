@@ -14,7 +14,7 @@ export default withUpdateLog('task', async (input, _ctx, journal) => {
         || !Number.isSafeInteger(sourceId) || sourceId <= 0) return;
     if (input.step !== undefined) return runImportContinuation(input, journal);
     return withChatGate(chatId, `legacy-import:${panelId}`, () => journal.step('import.chat.busy'),
-        () => runLegacyImport(input, journal));
+        () => runLegacyImport(input, journal), journal, 'legacy-import');
 });
 
 async function runLegacyImport({ chatId, panelId, sourceId, threadId, noticeId }, journal) {

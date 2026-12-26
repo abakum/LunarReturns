@@ -1,7 +1,7 @@
 import { api, db, InputFile, tasks } from 'sdk';
 import { eq } from 'sdk/db';
 import { gedExportPart } from '../schema.js';
-import { acquireGate, readGate, releaseGate, updateGate } from './chat-gate.js';
+import { acquireExportGate, hasOtherReaders, readExportGate, releaseGate, sourceExportGates, updateGate } from './chat-gate.js';
 import { branchFlatText, edgeKids, editWorkText, flatRowsFrom, missingWorkMessage } from './bot.js';
 import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
@@ -36,32 +36,34 @@ export async function queueFileExport(kind, source, format, journal, answer) {
     const onBusy = () => answer ? answer(busy) : api.sendMessage({ ...target, text: busy });
     const state = { status: 'files', id: Date.now().toString(36) + 'x' + message.message_id.toString(36), user: source.from?.id,
         source: message.message_id, kind, format, payload: payloadOf(kind, source), step: 0, queued: true, files: {} };
-    const previous = await readGate(chatId);
-    const row = await acquireGate(chatId, state);
-    if (!row) return onBusy();
+    const row = await acquireExportGate(chatId, state.id, state);
+    if (!row) { journal.step('export.files.busy gate'); return onBusy(); }
+    journal.step(`tree.RO.set operation=export-files id=${state.id}`);
     let queued = false;
     try {
-        if (await importBlocksEdit(chatId)) return await onBusy();
+        if (await importBlocksEdit(chatId)) { journal.step('export.files.busy import'); return await onBusy(); }
         if (answer) await answer('Готовлю выгрузку…');
-        const stale = JSON.parse(previous?.progress ?? '{}');
-        if (stale.status === 'files' && previous.expires <= Date.now()) {
-            for (const i of Object.keys(stale.files)) await deleteGedcomBuffer(key(chatId, stale, i));
-        }
         journal.step(`export.files.accept id=${state.id}`);
-        await journal.flush(true);
+        await journal.flush(!await hasOtherReaders(chatId, row));
         await tasks.enqueue(task, { chatId, id: state.id, step: 0 });
         queued = true;
     } catch (error) {
         journal.error('export.files.enqueue', error);
         await api.sendMessage({ ...target, text: 'Не удалось поставить выгрузку в очередь.' });
-    } finally { if (!queued) await releaseGate(row); }
+    } finally {
+        if (!queued && (await releaseGate(row)).rowsAffected === 1) journal.step(`tree.RO.clear operation=export-files id=${state.id}`);
+    }
 }
 
 export async function cancelFileExport(cq, answer, journal, closing = false) {
     const { chat, message_id: panel } = cq.message;
-    const [, id, index] = (cq.data ?? '').split(':');
+    const [, token, index] = (cq.data ?? '').split(':');
+    // Closing a source panel must not cancel a different user's export of it.
+    const id = closing ? (await sourceExportGates(chat.id, panel)).map(row => JSON.parse(row.progress))
+        .find(state => state.user === cq.from?.id && !state.stopping)?.id : token;
+    if (closing && !id) return false;
     for (;;) {
-        const row = await readGate(chat.id);
+        const row = await readExportGate(chat.id, id);
         const state = JSON.parse(row?.progress ?? '{}');
         const all = closing || index === 'all';
         const file = state.files?.[index];
@@ -87,21 +89,30 @@ export async function cancelFileExport(cq, answer, journal, closing = false) {
         const next = { ...state, files, ...(all ? { stopping: true } : {}) };
         const saved = await updateGate(row, next, row.expires - 60000);
         if (!saved) continue;
-        await answer(all ? 'Выгрузка остановлена' : 'Выгрузка отменена');
-        if (all && !closing) remove.push(['all', panel]);
-        if (closing) remove.push(['all', panel]);
-        for (const [, message_id] of remove) if (message_id)
-            await api.deleteMessage({ chat_id: chat.id, message_id }).catch(error => { if (!missingWorkMessage(error)) journal.error('export.files.cancel', error); });
-        // A running worker owns final cleanup. Wake a delayed worker immediately after whole-set cancellation.
-        if (state.queued && (all || index === String(state.retryIndex)))
-            await tasks.enqueue(task, { chatId: chat.id, id: state.id, step: state.step }).catch(error => journal.error('export.files.cancel.wake', error));
+        const terminal = state.queued && (all || state.phase === 'publish' && !Object.values(files).some(item => item.phase === 'ready'));
+        const released = terminal && (await releaseGate(saved)).rowsAffected === 1;
+        if (released) journal.step(`tree.RO.clear operation=export-files id=${id}`);
+        try {
+            await answer(all ? 'Выгрузка остановлена' : 'Выгрузка отменена');
+            if (all) remove.push(['all', panel]);
+            for (const [, message_id] of remove) if (message_id)
+                await api.deleteMessage({ chat_id: chat.id, message_id }).catch(error => { if (!missingWorkMessage(error)) journal.error('export.files.cancel', error); });
+        } finally {
+            if (released) {
+                for (const i of Object.keys(files)) await deleteGedcomBuffer(key(chat.id, state, i));
+                if (state.parent && !all) await api.editMessageReplyMarkup({ chat_id: chat.id, message_id: state.parent,
+                    reply_markup: emptyButtons }).catch(() => {});
+            } else if (!terminal && state.queued && index === String(state.retryIndex)) {
+                await tasks.enqueue(task, { chatId: chat.id, id: state.id, step: state.step }).catch(error => journal.error('export.files.cancel.wake', error));
+            }
+        }
         return true;
     }
 }
 
 export async function runFileExport({ chatId, id, step }, journal, handlers) {
     const deadline = Date.now() + gedcomBudget;
-    let row = await readGate(chatId);
+    let row = await readExportGate(chatId, id);
     let state = JSON.parse(row?.progress ?? '{}');
     if (state.status !== 'files' || row.expires <= Date.now() || state.id !== id || state.step !== step || !state.queued) return;
     let saved = await updateGate(row, { ...state, queued: false });
@@ -109,7 +120,7 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
     row = saved;
     state = JSON.parse(row.progress);
     const refresh = async () => {
-        row = await readGate(chatId);
+        row = await readExportGate(chatId, id);
         state = JSON.parse(row?.progress ?? '{}');
         if (state.status !== 'files' || state.id !== id || state.step !== step || state.queued || row.expires <= Date.now())
             throw new Error('Export superseded');
@@ -165,9 +176,22 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
         await enqueue('publish', Math.ceil((file.retryAt - now) / 1000), index);
     };
     let handedOff = false, deferred = false, index = 0;
-    journal.checkpoints(true);
-    await journal.checkpoint(`export.files id=${id} step=${step} phase=${state.phase ?? 'build'}`);
+    const release = async () => {
+        for (;;) {
+            const current = await readExportGate(chatId, id);
+            const last = JSON.parse(current?.progress ?? '{}');
+            // An enqueue may succeed remotely even if its response is lost.
+            if (last.id !== id || !(last.step === step && !last.queued || last.step === step + 1 && last.queued)) return;
+            if ((await releaseGate(current)).rowsAffected === 1) {
+                journal.step(`tree.RO.clear operation=export-files id=${id}`);
+                return last;
+            }
+        }
+    };
+    let terminal, failed = false;
     try {
+        journal.checkpoints(true);
+        await journal.checkpoint(`export.files id=${id} step=${step} phase=${state.phase ?? 'build'}`);
         if (state.stopping) return;
         if (state.phase === 'publish') {
             const index = state.retryIndex ?? Object.keys(state.files).find(i => state.files[i].phase === 'ready');
@@ -358,24 +382,20 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
         else if (!state.stopping) await schedulePublish();
     } catch (error) {
         journal.error('export.files', error);
-        if (!state.stopping) {
-            for (const file of Object.values(state.files)) if (['panel', 'ready', 'publishing'].includes(file.phase))
-                await showError(file.panel, 'Не удалось завершить выгрузку.');
-            if (state.parent) await showError(state.parent, 'Не удалось завершить выгрузку.');
-            else if (!Object.values(state.files).some(f => f.panel)) await api.sendMessage({ chat_id: chatId, ...topic(message),
-                reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
-                text: 'Не удалось завершить выгрузку.' }).catch(() => {});
-        }
+        failed = true;
     } finally {
-        if (!handedOff) {
-            const current = await readGate(chatId);
-            const last = JSON.parse(current?.progress ?? '{}');
-            if (last.id === id) {
-                try {
-                    if (last.parent && !last.stopping) await api.editMessageReplyMarkup({ ...target(last.parent), reply_markup: emptyButtons }).catch(() => {});
-                    for (const i of Object.keys(last.files)) await deleteGedcomBuffer(key(chatId, last, i));
-                }
-                finally { await releaseGate(current); }
+        if (!handedOff) terminal = await release();
+        if (terminal) {
+            for (const i of Object.keys(terminal.files)) await deleteGedcomBuffer(key(chatId, terminal, i));
+            if (failed && !terminal.stopping) {
+                for (const file of Object.values(terminal.files)) if (['panel', 'ready', 'publishing'].includes(file.phase))
+                    await showError(file.panel, 'Не удалось завершить выгрузку.');
+                if (terminal.parent) await showError(terminal.parent, 'Не удалось завершить выгрузку.');
+                else if (!Object.values(terminal.files).some(f => f.panel)) await api.sendMessage({ chat_id: chatId, ...topic(message),
+                    reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
+                    text: 'Не удалось завершить выгрузку.' }).catch(() => {});
+            } else if (terminal.parent && !terminal.stopping) {
+                await api.editMessageReplyMarkup({ ...target(terminal.parent), reply_markup: emptyButtons }).catch(() => {});
             }
         }
     }

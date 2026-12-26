@@ -23,7 +23,7 @@ import { importBlocksEdit } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
-import { withChatGate } from '../lib/chat-gate.js';
+import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -300,9 +300,14 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
     if (ctx?.local || /^\/log(?:@\w+)?$/i.test(text)
         || !message.reply_to_message && TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase() === 'gedcom')
         return handleMessage(message, ctx, journal);
-    return withChatGate(message.chat.id, message.message_id, () => api.sendMessage({ chat_id: message.chat.id,
+    const first = text.split(/\r?\n/).find(line => line.trim() && !line.trimStart().startsWith('#'));
+    const busy = () => api.sendMessage({ chat_id: message.chat.id,
         ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
-        text: 'Древо чата занято. Повторите после завершения операции.' }), () => handleMessage(message, ctx, journal));
+        text: 'Древо чата занято. Повторите после завершения операции.' });
+    if (!message.document && /^\//.test(first ?? '') && !toggle && !/^\/(?:rm|hide|trim|fynny)/i.test(text))
+        return withChatReader(message.chat.id, `message:${message.message_id}`, busy,
+            async () => !await importBlocksEdit(message.chat.id) ? handleMessage(message, ctx, journal) : busy(), journal);
+    return withChatGate(message.chat.id, message.message_id, busy, () => handleMessage(message, ctx, journal), journal);
 });
 
 export async function handleMessage(message, ctx, journal) {

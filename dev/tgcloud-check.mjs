@@ -75,7 +75,7 @@ if (process.argv[2] === '--run-bundle') {
             return;
         }
         if (name === 'exportGedcom') {
-            assert.deepEqual(Object.keys(input).sort(), ['chatId', 'panelId', 'step']);
+            assert.deepEqual(Object.keys(input).sort(), ['chatId', 'exportId', 'panelId', 'step']);
             pendingTasks.push(input);
             return;
         }
@@ -99,10 +99,12 @@ if (process.argv[2] === '--run-bundle') {
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     if (filePanels) {
-        const { gedExportJob, gedExportPart } = await import(new URL('schema.js', bundle));
+        const { gedExportJob, gedExportPart, indi, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { eq } = await import('./sdk-mock/db.js');
+        const readLog = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
         const media = [], panelsByLabel = new Map(), edits = [], toasts = [], deletes = [];
-        let id = 100, rejectCsv = true;
-        const submit = text => deliver(message, 'message', { chat, from, text, message_id: ++id, message_thread_id: 42 }, false);
+        let id = 100, rejectCsv = true, verifyRelease = false;
+        const submit = (text, fields) => deliver(message, 'message', { chat, from, text, message_id: ++id, message_thread_id: 42, ...fields }, false);
         const click = (panel, data, user = from) => deliver(callback, 'callback_query', { id: String(++id), from: user, data,
             message: { chat, message_id: panel, message_thread_id: 42 } }, false);
         const runNext = async () => {
@@ -126,7 +128,13 @@ if (process.argv[2] === '--run-bundle') {
             }
             if (method === 'editMessageText') { edits.push(params); return { message_id: params.message_id }; }
             if (method === 'getChatMember') return { status: 'administrator' };
-            if (method === 'deleteMessage') { deletes.push(params.message_id); return true; }
+            if (method === 'getFileContent') return new TextEncoder().encode(gedTree);
+            if (method === 'deleteMessage') {
+                if (verifyRelease) assert.equal(await db.$count(gedExportJob), 0);
+                deletes.push(params.message_id);
+                return true;
+            }
+            if (method === 'editMessageReplyMarkup' && verifyRelease) assert.equal(await db.$count(gedExportJob), 0);
             assert.notEqual(method, 'sendDocument');
             if (method === 'editMessageMedia') {
                 const doc = params.media.media;
@@ -139,6 +147,7 @@ if (process.argv[2] === '--run-bundle') {
             return true;
         }, async () => {
             await submit('-Анна 1970-01-07\n--Борис 2000-01-07');
+            assert.match(await readLog(), /tree\.WO\.set operation=mutation[\s\S]+tree\.WO\.clear operation=mutation/);
             await submit('/csv1');
             await submit('/links');
             assert.equal(panelsByLabel.size, 0, 'The update handler only queues the export');
@@ -150,8 +159,11 @@ if (process.argv[2] === '--run-bundle') {
             const button = csv.params.reply_markup.inline_keyboard[0][0].callback_data;
             await click(csv.message_id, button, { id: 42 });
             assert.equal(toasts.at(-1), 'Только инициатор операции');
-            await click(csv.message_id, button);
+            failEnqueue = verifyRelease = true;
+            try { await click(csv.message_id, button); }
+            finally { failEnqueue = verifyRelease = false; }
             assert.equal(toasts.at(-1), 'Выгрузка отменена');
+            assert.equal(await db.$count(gedExportJob), 0, 'Cancellation releases before the delayed task runs');
             await drain();
             assert.deepEqual(deletes, [csv.message_id]);
             assert.equal(media.length, 2);
@@ -167,6 +179,11 @@ if (process.argv[2] === '--run-bundle') {
             await submit('/html');
             await drain();
             assert.match(media.at(-1).name, /\.html$/);
+            await submit('/links');
+            failEnqueue = true;
+            try { await drain(); } finally { failEnqueue = false; }
+            assert.equal(await db.$count(gedExportJob), 0, 'A failed build-to-publish handoff releases the gate');
+            assert.equal(await db.$count(gedExportPart), 0);
             await submit('/pdf');
             await drain();
             assert.match(media.at(-1).name, /\.pdf$/);
@@ -185,6 +202,50 @@ if (process.argv[2] === '--run-bundle') {
             await click(88, 'tree');
             await drain();
             assert.deepEqual(media.slice(count).map(file => file.name), ['Древо чата.ged', 'Древо чата.html']);
+
+            await submit('', { document: documents[0] });
+            const importSource = id - 1, importPanel = id;
+            const baseline = await db.$count(indi);
+            const uploads = media.length;
+            await Promise.all([submit('/links'), submit('/gedcom')]);
+            assert.equal(pendingTasks.length, 2, 'Readers in the same chat are admitted together');
+            assert.equal(await db.$count(gedExportJob), 2);
+            await submit('Пока занято 1990-01-01');
+            assert.equal(await db.$count(indi), baseline);
+            await click(importPanel, `doc:yes:${importSource}`);
+            assert.match(toasts.at(-1), /занято/);
+            assert.equal(pendingTasks.length, 2);
+            await submit('/');
+            assert.equal(await db.$count(gedExportJob), 2, 'Read-only commands do not consume the writer gate');
+            await submit('В другом чате 1990-01-01', { chat: { ...chat, id: 77 } });
+            assert.equal(await db.$count(indi), baseline + 1);
+            await drain();
+            assert.deepEqual(media.slice(uploads).map(file => file.name).sort(), ['Древо чата.ged', 'Древо чата.ged.txt']);
+            assert.equal(await db.$count(gedExportJob), 0);
+            const log = await readLog();
+            for (const kind of ['gedcom', 'export-files']) {
+                const matches = [...log.matchAll(new RegExp(`tree\\.RO\\.(set|clear) operation=${kind} id=(\\w+)`, 'g'))];
+                assert.ok(matches.some(([, action, id]) => action === 'set' && matches.some(([, end, other]) => end === 'clear' && other === id)));
+            }
+            await click(importPanel, `doc:yes:${importSource}`);
+            assert.match(toasts.at(-1), /идёт замена/);
+            assert.equal(pendingTasks.length, 1);
+            await Promise.all([submit('/links'), submit('/gedcom'), submit('Импорт ещё идёт 1990-01-01')]);
+            assert.equal(pendingTasks.length, 1, 'Queued import excludes exports and edits');
+            assert.equal(await db.$count(indi), baseline + 1);
+            await drain();
+            assert.equal(await db.$count(gedExportJob), 0);
+            assert.match(await readLog(), /tree\.WO\.set operation=import attempt=(\d+)[\s\S]+tree\.WO\.clear operation=import attempt=\1 status=done/);
+            await submit('/links');
+            assert.equal(pendingTasks.length, 1, 'Completed import releases admission');
+            await drain();
+
+            await Promise.all([submit('/gedcom'), submit('/links')]);
+            const ged = panelsByLabel.get('ged⏳');
+            await click(ged.message_id, ged.params.reply_markup.inline_keyboard[0][0].callback_data);
+            assert.equal(await db.$count(gedExportJob), 1, 'Cancel touches only its own export');
+            await drain();
+            assert.equal(await db.$count(gedExportJob), 0);
         });
     } else if (errors) {
         const schema = await import(new URL('schema.js', bundle));
@@ -291,7 +352,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(pendingTasks.length, 1);
             await drain();
             assert.ok(trace.some(row => row.id === firstPanel && row.params.text === 'ged⏳.'
-                && row.params.reply_markup.inline_keyboard[0][0].callback_data === 'gedexport:stop'));
+                && row.params.reply_markup.inline_keyboard[0][0].callback_data.startsWith('gedexport:stop:')));
             const full = files.at(-1).ged;
             const parsed = parseGedcom(full);
             assert.equal(parsed.indis.length, 5000);
@@ -310,14 +371,15 @@ if (process.argv[2] === '--run-bundle') {
 
             const cancelled = await exportStart();
             await runTask(pendingTasks.shift());
-            await tap(firstPanel, 'gedexport:stop');
+            const stopButton = panel => trace.find(row => row.id === panel && row.method === 'sendMessage').params.reply_markup.inline_keyboard[0][0].callback_data;
+            await tap(firstPanel, stopButton(firstPanel));
             assert.deepEqual(trace.slice(-2).map(row => row.method), ['answerCallbackQuery', 'editMessageReplyMarkup']);
             assert.equal(trace.at(-1).id, firstPanel);
             assert.deepEqual(trace.at(-1).params.reply_markup.inline_keyboard, []);
             assert.equal(await db.$count(gedExportJob), 1);
-            await tap(cancelled, 'gedexport:stop', { id: 42 });
+            await tap(cancelled, stopButton(cancelled), { id: 42 });
             assert.equal(trace.at(-1).params.text, 'Только инициатор операции');
-            await tap(cancelled, 'gedexport:stop');
+            await tap(cancelled, stopButton(cancelled));
             await drain();
             assert.equal(files.length, 2);
             assert.equal(await db.$count(gedExportPart), 0);

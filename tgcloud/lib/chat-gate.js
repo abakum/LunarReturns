@@ -6,6 +6,20 @@ const keyOf = chatId => `chat:${chatId}`;
 // A lease outlives an invocation and the queued handoff. Compare the owner on every transition.
 const expires = () => Date.now() + 60000;
 export const readGate = chatId => db.select().from(gedExportJob).where(eq(gedExportJob.key, keyOf(chatId))).get();
+const readerPrefix = chatId => `read:${chatId}:`;
+export async function hasOtherReaders(chatId, row) {
+    const [result] = await db.all(`SELECT job_key AS key, progress, expires FROM ged_export_job
+        WHERE substr(job_key,1,length(:prefix))=:prefix AND expires>:now AND job_key<>:key LIMIT 1`,
+    { ':prefix': readerPrefix(chatId), ':now': Date.now(), ':key': row.key });
+    return Boolean(result);
+}
+export const readExportGate = (chatId, id) => db.select().from(gedExportJob)
+    .where(eq(gedExportJob.key, readerPrefix(chatId) + id)).get();
+
+export const sourceExportGates = (chatId, panel) => db.all(`SELECT job_key AS key, progress, expires FROM ged_export_job
+    WHERE substr(job_key,1,length(:prefix))=:prefix AND expires>:now
+    AND json_extract(progress,'$.kind')='callback' AND json_extract(progress,'$.source')=:panel`,
+{ ':prefix': readerPrefix(chatId), ':now': Date.now(), ':panel': panel });
 const match = row => [eq(gedExportJob.key, row.key), eq(gedExportJob.progress, row.progress)];
 export const releaseGate = row => db.delete(gedExportJob).where(...match(row)).run();
 
@@ -21,9 +35,40 @@ export async function acquireGate(chatId, state) {
     return (await db.insert(gedExportJob).values(row).onConflictDoNothing({ target: gedExportJob.key }).run()).rowsAffected === 1 ? row : null;
 }
 
-export async function withChatGate(chatId, identity, busy, run) {
-    const row = await acquireGate(chatId, { status: 'update', identity, started: Date.now() });
+export async function withChatGate(chatId, identity, busy, run, journal, operation = 'mutation') {
+    const row = await admit(chatId, { status: 'update', identity, started: Date.now() });
     if (!row) return busy();
+    journal?.step(`tree.WO.set operation=${operation}`);
     try { return await run(); }
-    finally { await releaseGate(row); }
+    finally {
+        if ((await releaseGate(row)).rowsAffected === 1) journal?.event(`tree.WO.clear operation=${operation}`);
+    }
+}
+
+export async function withChatReader(chatId, identity, busy, run, journal) {
+    const row = await acquireExportGate(chatId, `view:${identity}`, { status: 'view', started: Date.now() });
+    if (!row) return busy();
+    journal?.step('tree.RO.set operation=view');
+    try { return await run(); }
+    finally {
+        if ((await releaseGate(row)).rowsAffected === 1) journal?.event('tree.RO.clear operation=view');
+    }
+}
+
+export const acquireExportGate = (chatId, id, state) => admit(chatId, state, id);
+
+async function admit(chatId, state, id) {
+    const writer = keyOf(chatId);
+    const row = { key: id == null ? writer : readerPrefix(chatId) + id, progress: JSON.stringify(state), expires: expires() };
+    // Checking and claiming in separate SDK calls permits a reader and writer to race.
+    const result = await db.run(`INSERT INTO ged_export_job (job_key,progress,expires)
+        SELECT :key,:progress,:expires WHERE NOT EXISTS (
+            SELECT 1 FROM ged_export_job WHERE expires>:now AND (
+                job_key=:writer OR (:write=1 AND substr(job_key,1,length(:prefix))=:prefix)
+            )
+        ) ON CONFLICT(job_key) DO UPDATE SET progress=excluded.progress, expires=excluded.expires
+        WHERE ged_export_job.expires<=:now`,
+    { ':key': row.key, ':progress': row.progress, ':expires': row.expires, ':now': Date.now(), ':writer': writer,
+        ':write': id == null ? 1 : 0, ':prefix': readerPrefix(chatId) });
+    return result.rowsAffected === 1 ? row : null;
 }

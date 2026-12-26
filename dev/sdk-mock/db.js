@@ -195,6 +195,7 @@ function withSqlMirror(run, only) {
             if (only && !only.includes(table)) continue;
             const properties = Object.keys(cols), names = Object.values(cols).map(col => col.__col);
             mirror.exec(`CREATE TABLE ${table} (${names.join(',')})`);
+            if (table === 'ged_export_job') mirror.exec('CREATE UNIQUE INDEX gate_key ON ged_export_job(job_key)');
             const insert = mirror.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(',')})`);
             for (const row of state.tables[table] ?? []) insert.run(...properties.map(key => typeof row[key] === 'boolean' ? Number(row[key]) : row[key] ?? null));
         }
@@ -206,12 +207,20 @@ const db = {
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
     async all(query, params) {
+        if (query.startsWith('SELECT job_key AS key, progress, expires FROM ged_export_job'))
+            return withSqlMirror(mirror => mirror.prepare(query).all(params), ['ged_export_job']);
         const tree = / FROM (indi|chil|fam|edges) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(query)?.[1];
         if (!query.includes(' AS text_bytes') && !tree) throw new Error('Unsupported SQL in SDK mock');
         if (tree) return withSqlMirror(mirror => mirror.prepare(query).all(params), [tree]);
         return withSqlMirror(mirror => mirror.prepare(query).all(params));
     },
     async run(query, params) {
+        if (query.startsWith('INSERT INTO ged_export_job (job_key,progress,expires)')) return withSqlMirror(mirror => {
+            const result = mirror.prepare(query).run(params);
+            state.tables.ged_export_job = mirror.prepare('SELECT job_key AS key, progress, expires FROM ged_export_job').all();
+            if (result.changes) save();
+            return { rowsAffected: result.changes };
+        }, ['ged_export_job']);
         if (query.startsWith('INSERT INTO runtime_journal (chat_id, content)')) {
             patchDb ??= new DatabaseSync(':memory:');
             patchDb.exec(`CREATE TABLE IF NOT EXISTS runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT); DELETE FROM runtime_journal`);

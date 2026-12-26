@@ -34,6 +34,7 @@ export function withUpdateLog(kind, handle) {
         };
         const journal = {
             answered() { answered = true; },
+            event(name) { console.log(`tgcloud ${kind} ${record(name)}`); },
             step(name, size) {
                 stage = name;
                 console.log(`tgcloud ${kind} ${record(name + (Number.isSafeInteger(size) && size >= 0 ? ` bytes=${size}` : ''))}`);

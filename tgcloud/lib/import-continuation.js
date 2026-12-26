@@ -6,7 +6,7 @@ import { applyTree, clearChatTree, importGedcom, splitText, treeReport } from '.
 import { appendGedcom, deleteGedcomBuffer, GedcomDeadline, gedcomBudget, gedcomRetryAt, guardGedcom,
     readGedcom, reserveBufferKey, sendGedcomBuffer } from './gedcom-job.js';
 import { cloudImportPanels } from './import-panel.js';
-import { advanceImportTask, importActionMarkup, importFormats, importProgressText, importRecoveryMarkup, readImportTask } from './import-task-state.js';
+import { advanceImportTask, importActionMarkup, importFormats, importProgressText, importRecoveryMarkup, logImportWriteEnd, readImportTask } from './import-task-state.js';
 import { downloadDoc } from '../handlers/message.js';
 
 const names = new Map([[indi, 'indi'], [fam, 'fam'], [chil, 'chil'], [edges, 'edges']]);
@@ -25,6 +25,7 @@ export default async function runImportContinuation(input, journal) {
     if (state.attempt !== attempt) return;
     if (!attempt) {
         if (!await advanceImportTask(job, 'cancelled', state)) return;
+        logImportWriteEnd(journal, 'cancelled', state);
         const reply_markup = { inline_keyboard: [] };
         if (noticeId) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: noticeId, reply_markup });
         await api.editMessageText({ chat_id: chatId, message_id: panelId, text: 'Предыдущий импорт не завершён. Перешлите файл.', reply_markup });
@@ -88,6 +89,7 @@ export default async function runImportContinuation(input, journal) {
         if (!await patch({ ...indicatorState(), input, ...params }, status)) return;
         finished = true;
         const progress = JSON.parse(job.progress);
+        logImportWriteEnd(journal, status, progress);
         try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text,
             reply_markup: progress.invalid ? empty : importRecoveryMarkup(panelId, progress) }); }
         catch (error) { journal.error('import.panel.edit', error); }
@@ -407,7 +409,7 @@ export default async function runImportContinuation(input, journal) {
                 await show(first);
                 for (const text of rest) await api.sendMessage({ ...target, text });
                 journal.step('import.done');
-            } finally { await patch({}, 'done'); }
+            } finally { if (await patch({}, 'done')) logImportWriteEnd(journal, 'done', claimed); }
         }
     } catch (error) {
         if (error === stopped) return;

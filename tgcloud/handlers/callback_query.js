@@ -24,10 +24,10 @@ import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { stopGedcomExport } from '../tasks/exportGedcom.js';
 import { cancelFileExport, queueFileExport } from '../lib/file-export-job.js';
-import { withChatGate } from '../lib/chat-gate.js';
+import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { deleteGedcomBuffer, reserveBufferKey } from '../lib/gedcom-job.js';
 import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importRecoveryMarkup,
-    importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
+    importNeedsRecovery, importTaskStatus, logImportWriteEnd, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 
 export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     if (!ctx?.local && cq.message?.chat?.id != null) {
@@ -40,12 +40,18 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
             return queueFileExport('callback', cq, null, journal, answer);
         if (cq.data === 'close' && await cancelFileExport(cq, answer, journal, true)) return;
     }
-    if (ctx?.local || cq.message?.chat?.id == null || cq.data === 'gedexport:stop' || /^job:stop:/.test(cq.data ?? ''))
+    if (ctx?.local || cq.message?.chat?.id == null || /^gedexport:stop(?::[a-z0-9]+)?$|^job:stop:/.test(cq.data ?? ''))
         return handleCallback(cq, ctx, journal);
-    return withChatGate(cq.message.chat.id, cq.id, async () => {
+    if (cq.data === 'close') return handleCallback(cq, ctx, journal);
+    const busy = async () => {
         await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Древо чата занято. Повторите позже.' });
         journal.answered();
-    }, () => handleCallback(cq, ctx, journal));
+    };
+    if (!/^(?:doc:yes:|job:(?:yes|resume|no):|ged:|del:yes$|del1:|dateless:delete$|rel:)/.test(cq.data ?? ''))
+        return withChatReader(cq.message.chat.id, `callback:${cq.id}`, busy,
+            async () => !await importBlocksEdit(cq.message.chat.id) ? handleCallback(cq, ctx, journal) : busy(), journal);
+    return withChatGate(cq.message.chat.id, cq.id, busy, () => handleCallback(cq, ctx, journal), journal,
+        /^(?:doc:yes:|job:(?:yes|resume|no):)/.test(cq.data ?? '') ? 'import-admission' : 'mutation');
 });
 
 export async function handleCallback(cq, ctx, journal) {
@@ -64,7 +70,8 @@ export async function handleCallback(cq, ctx, journal) {
         api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert })
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
-    if (!ctx?.local && data === 'gedexport:stop') return stopGedcomExport(chatId, cq.message.message_id, cq.from?.id, answer, journal);
+    const exportStop = !ctx?.local && /^gedexport:stop(?::([a-z0-9]+))?$/.exec(data);
+    if (exportStop) return stopGedcomExport(chatId, cq.message.message_id, cq.from?.id, answer, journal, exportStop[1]);
     const panelAction = !ctx?.local && /^job:(stop|no|yes|resume):([1-9]\d*):([1-9]\d*)$/.exec(data);
     const updateImportPanel = (panelId, text, reply_markup) => api.editMessageText({ chat_id: chatId, message_id: panelId, text, reply_markup });
     async function queueImport(input, state, reset = false) {
@@ -83,6 +90,7 @@ export async function handleCallback(cq, ctx, journal) {
             const saved = JSON.parse(job.progress);
             if (saved.attempt !== attempt || saved.step !== input.step) return;
             if (!await advanceImportTask(job, 'failed', { ...saved, input })) return;
+            logImportWriteEnd(journal, 'failed', saved);
             await updateImportPanel(panelId, '💥 Не удалось поставить импорт в очередь.', importRecoveryMarkup(panelId, { ...saved, input }));
         }
     }
@@ -100,6 +108,7 @@ export async function handleCallback(cq, ctx, journal) {
             const status = await stopPanelImport(job, state);
             await answer(status === 'cancelled' ? 'импорт остановлен' : status === 'requested' ? 'остановка запрошена' : 'запрос устарел или недоступен');
             if (status === 'cancelled') {
+                logImportWriteEnd(journal, 'cancelled', state);
                 if (state.reservePhase && !state.backup) {
                     await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
                     if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
@@ -116,6 +125,7 @@ export async function handleCallback(cq, ctx, journal) {
         }
         if (action === 'no') {
             if (!await advanceImportTask(job, 'closed', { ...state, pending: null })) { await answer('запрос устарел или недоступен'); return; }
+            if (importNeedsRecovery(state)) journal.step(`tree.WO.clear operation=import attempt=${attempt} status=closed`);
             await cloudImportPanels.remove(chatId, panelId, state.input.sourceId);
             await answer('не добавлено');
             if (state.reservePhase && !state.backup) {
@@ -139,6 +149,7 @@ export async function handleCallback(cq, ctx, journal) {
                 backup: state.cleared ? state.backup : undefined, backupPanel: undefined, reservePhase: undefined,
                  reserveRetryAt: undefined, reserveCursor: undefined, input } : {}) };
         if (!await advanceImportTask(job, 'queued', progress)) { await answer('запрос устарел или недоступен'); return; }
+        journal.step(`tree.WO.set operation=import attempt=${input.attempt}`);
         await answer(action === 'yes' ? 'идёт замена древа…' : 'продолжаю импорт…');
         if (action === 'yes' && state.reservePhase && !state.backup) {
             await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
@@ -795,6 +806,7 @@ export async function handleCallback(cq, ctx, journal) {
             const input = { chatId, panelId: message.message_id, sourceId: Number(id), threadId: message.message_thread_id ?? 0, step: 0 };
             const attempt = await startImportTask(chatId, message.message_id, cq.from?.id ?? 0, source, input);
             if (!attempt) { await answer('импорт уже запущен или недоступен'); return; }
+            journal.step(`tree.WO.set operation=import attempt=${attempt}`);
             journal.step('import.confirmed');
             await answer('идёт замена древа…');
             await queueImport({ ...input, attempt }, {}, true);
