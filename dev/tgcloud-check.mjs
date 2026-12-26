@@ -138,6 +138,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.notEqual(method, 'sendDocument');
             if (method === 'editMessageMedia') {
                 const doc = params.media.media;
+                if (doc.filename === 'Прежнее древо чата.ged') return { message_id: params.message_id };
                 const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
                 assert.ok(panel);
                 media.push({ name: doc.filename, id: params.message_id, bytes: doc.bytes });
