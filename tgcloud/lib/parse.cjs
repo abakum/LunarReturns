@@ -1088,23 +1088,28 @@ function parseTree(text) {
 //     дата развода в колонке ДС, место развода в колонке места смерти;
 //   - первый «^» строки — таб примечания (внутренние «^» — как есть).
 function packToCsv(pack) {
+    const lines = String(pack).replace(/^\uFEFF/, '').split(/\r?\n/);
+    return Array.from(packCsvRecords(() => lines)).join('\n');
+}
+
+function* packCsvRecords(lines, check = () => {}) {
     const DATE = /(?:\d{4}(?:-\d{2}(?:-\d{2})?)?[?=<~>]?|\*(?=\s|$))/;
     const PAREN = /^\([^)]*\)/;
-    // проход 1: срез «#» и максимальная глубина префиксов
+    // CSV needs the same column width for every row; keep only the depth on the first pass.
     let maxDepth = 0;
-    const rows = [];
-    for (const raw of String(pack).replace(/^\uFEFF/, "").split(/\r?\n/)) {
-        if (!raw.trim() || /^#/.test(raw.trim())) continue; // метки/комментарии
-        const hi = raw.indexOf("#");
-        const line = hi >= 0 ? raw.slice(0, hi).trimEnd() : raw;
-        if (!line.trim()) continue;
-        const mm = line.match(/^([-+=]+)(.*)$/);
-        if (mm && mm[1].length > maxDepth) maxDepth = mm[1].length;
-        rows.push([mm, mm ? mm[2] : line]);
+    function* rows(checkDepth) {
+        for (const raw of lines()) {
+            if (checkDepth) check();
+            if (!raw.trim() || /^#/.test(raw.trim())) continue;
+            const hi = raw.indexOf('#');
+            const line = hi >= 0 ? raw.slice(0, hi).trimEnd() : raw;
+            if (!line.trim()) continue;
+            const mm = line.match(/^([-+=]+)(.*)$/);
+            yield [mm, mm ? mm[2] : line];
+        }
     }
-    // проход 2: ячейки
-    const out = [];
-    for (const [mm, rest] of rows) {
+    for (const [mm] of rows(true)) if (mm && mm[1].length > maxDepth) maxDepth = mm[1].length;
+    for (const [mm, rest] of rows()) {
         // пустые ячейки до глубины, затем символы префикса по одному
         // («--» → «-\t-») и таб имени — имена в колонке maxDepth+1;
         // строка-половина без маркера — только pad, без таба имени
@@ -1140,18 +1145,17 @@ function packToCsv(pack) {
                 const pm2 = PAREN.exec(body.slice(i));
                 if (pm2) dp = pm2[0].slice(1, -1);
             }
-            out.push(pad + lead + sep + name + "\t" + bd + "\t" + bp + "\t" + dd + "\t" + dp + "\t" + note);
+            yield pad + lead + sep + name + "\t" + bd + "\t" + bp + "\t" + dd + "\t" + dp + "\t" + note;
         } else {
             const parsed = body.trim() ? weddingRecOf(body) : { rec: {} };
             const r = parsed.rec || {};
             const { approxOut } = require('./text.cjs');
             const wd = r.d ? approxOut(r.d, r.abt) : "", dv = r.dd ? approxOut(r.dd, r.dabt) : r.dabt === DIV_Y_ABT ? '/' : '';
             const wp = r.plac || "", dp = r.plac2 || "";
-            out.push(pad + lead + sep + "\t" + wd + "\t" + wp + "\t" + dv + "\t" + dp + "\t" + note
-                + (parsed.xref ? "\t~" + parsed.xref : ""));
+            yield pad + lead + sep + "\t" + wd + "\t" + wp + "\t" + dv + "\t" + dp + "\t" + note
+                + (parsed.xref ? "\t~" + parsed.xref : "");
         }
     }
-    return out.join("\n");
 }
 
 
@@ -1214,4 +1218,4 @@ function trimImport(data) {
 // NOT_FOR_GRAFT экспортируется: роспись метит платформенный chatFlatText
 // (bot.js для ТГ, инлайн ВК), sendGedArtifacts ВК режет перелив по метке;
 // у bot.js своя идентичная копия как точка реэкспорта для ТГ-хендлеров
-module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };
+module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, packCsvRecords, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };

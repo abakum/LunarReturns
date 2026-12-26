@@ -206,7 +206,7 @@ const db = {
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
     async all(query, params) {
-        const tree = / FROM (indi|chil|fam) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(query)?.[1];
+        const tree = / FROM (indi|chil|fam|edges) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(query)?.[1];
         if (!query.includes(' AS text_bytes') && !tree) throw new Error('Unsupported SQL in SDK mock');
         if (tree) return withSqlMirror(mirror => mirror.prepare(query).all(params), [tree]);
         return withSqlMirror(mirror => mirror.prepare(query).all(params));

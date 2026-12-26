@@ -217,7 +217,7 @@ if (process.argv[2] === '--run-bundle') {
             return select(...fields).from(table);
         } });
         const files = [];
-        let failure, requestId = 100, splitBuild = false, rejectDots = false;
+        let failure, requestId = 100, splitBuild = false, rejectDots = false, splitLinks = false;
         const clock = Date.now;
         const insert = db.insert.bind(db);
         db.insert = table => {
@@ -225,11 +225,11 @@ if (process.argv[2] === '--run-bundle') {
             if (table !== gedExportPart) return query;
             return { values(row) {
                 const stmt = query.values(row);
-                return { onConflictDoUpdate(options) {
+                return { onConflictDoNothing: options => stmt.onConflictDoNothing(options), onConflictDoUpdate(options) {
                     const write = stmt.onConflictDoUpdate(options);
                     return { async run() {
                         const result = await write.run();
-                        if (splitBuild) Date.now = () => clock() + 8600;
+                        if (splitBuild || splitLinks && row.key.startsWith('file:')) Date.now = () => clock() + 8600;
                         return result;
                     } };
                 } };
@@ -322,6 +322,22 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(files.length, 2);
             assert.equal(await db.$count(gedExportPart), 0);
             assert.equal(await db.$count(gedExportJob), 0);
+
+            const count = files.length;
+            await deliver(message, 'message', { ...topic, from, message_id: ++updateId, text: '/links' }, false);
+            splitLinks = true;
+            try { await runTask(pendingTasks.shift()); }
+            finally { Date.now = clock; splitLinks = false; }
+            assert.equal(files.length, count);
+            assert.ok(await db.$count(gedExportPart) > 0);
+            assert.equal(pendingTasks.length, 1);
+            await drain();
+            assert.equal(files.length, count + 1);
+            assert.equal(files.at(-1).name, 'Древо чата.ged.txt');
+            assert.ok(files.at(-1).ged.includes('Персона 4999'));
+            assert.doesNotMatch(files.at(-1).ged, /Другой чат/);
+            assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.text === 'ged.txt⏳'));
+            assert.equal(await db.$count(gedExportPart), 0);
 
             const cancelledImport = await offer(documents[0]);
             await runTask(pendingTasks.shift());

@@ -1583,7 +1583,7 @@ export async function flatRows(chatId, trace) {
     return flatRowsFrom({ people: rows, children: childRows, families: familyRows });
 }
 
-function flatRowsFrom(source) {
+export function flatRowsFrom(source) {
     const { people: rows, children: childRows, families: familyRows } = source;
     const persons = rows.map(r => ({
         key: r.xref, id: r.id, name: r.name, sex: r.sex || null,
@@ -1677,11 +1677,11 @@ export async function chatFlatText(chatId, keys = null, snapshot = null, privacy
 //
 
 // карта интерактивных связей «родитель(xref) → [дети xref]» по edges
-export async function edgeKids(chatId) {
-    const rows = (await indiRows(chatId));
+export async function edgeKids(chatId, rows = null, links = null) {
+    rows ??= await indiRows(chatId);
     const xOf = new Map(rows.map(r => [r.name + " " + r.birtD, r.xref]));
     const kids = new Map();
-    for (const l of await edgeRows(chatId)) {
+    for (const l of links ?? await edgeRows(chatId)) {
         const c = xOf.get(l.child);
         if (!c) continue;
         const p = xOf.get(l.parent);
@@ -1699,7 +1699,7 @@ export async function branchFlatText(chatId, key) {
     const [allPersons, allFams] = key?.snapshot ?? await flatRows(chatId);
     const x = allPersons.find(p => key?.xref != null ? p.key === key.xref : p.name + " " + (p.d ?? "") === key)?.key;
     if (x == null) return "";
-    let kids = key?.pairs ? new Map() : await edgeKids(chatId);
+    const kids = key?.kids ?? (key?.pairs ? new Map() : await edgeKids(chatId));
     if (key?.pairs) for (const [p, c] of key.pairs) {
         if (!kids.has(p)) kids.set(p, []);
         kids.get(p).push(c);
@@ -2519,7 +2519,14 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
             : api.sendDocument({ chat_id: chatId, reply_parameters, document: document() });
     };
     try {
-    const pack = local?.buildFlat ? await local.buildFlat(chatId, key, key !== null)
+    if (key === null && fileExport?.flatFiles) {
+        const { csv } = await getSettings(chatId);
+        const hasPeople = await fileExport.flatFiles(chatId, reply_parameters, csv);
+        await edit(hasPeople ? '-+=' : 'связей пока нет');
+        return;
+    }
+    const pack = fileExport?.buildFlat ? await fileExport.buildFlat(chatId, key)
+        : local?.buildFlat ? await local.buildFlat(chatId, key, key !== null)
         : key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
     if (!pack) { await edit(prefix + (key === null ? "связей пока нет" : "ветвь пуста")); return; }
     if (key === null) {
@@ -2540,7 +2547,7 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
                 for (const [format, make] of files) {
                     try { await sendFile(format, make); }
                     catch (err) {
-                        if (local.exportSignal?.aborted) return;
+                        if (local?.exportSignal?.aborted) return;
                         journal?.error('export.' + format, err);
                         failed.push(format);
                     }

@@ -17,10 +17,10 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false) {
     const rows = {};
-    for (const [kind, [table, fields]] of Object.entries(sources)) {
-        await journal.checkpoint(`gedcom.read.${table}`);
+    for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
+        await journal.checkpoint(`${stage}.read.${table}`);
         const columns = fields.split(' ').map(name => `${name.replace(/[A-Z]/g, c => '_' + c.toLowerCase())} AS ${name}`).join(',');
         const list = rows[kind] = [];
         // Use bounded reads; the chat gate excludes writes until this operation ends.
@@ -41,13 +41,17 @@ export async function readGedcom(chatId, deadline, journal) {
             after = page.at(-1).id;
         }
     }
-    journal.step(`gedcom.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children.length}`);
+    journal.step(`${stage}.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children.length}`);
     return rows;
 }
 
-export async function appendGedcom({ key, cursor = 0, rows, chatId, hide, deadline, beforeWrite, journal }) {
+export function appendGedcom({ rows, chatId, hide, ...options }) {
+    return appendExportRecords({ ...options, records: snapshotGedcomRecords(chatId, rows, hide) });
+}
+
+export async function appendExportRecords({ key, cursor = 0, records, deadline, beforeWrite, journal, stage = 'gedcom' }) {
     guardGedcom(deadline);
-    await journal.checkpoint('gedcom.build');
+    await journal.checkpoint(`${stage}.build`);
     const encoder = new TextEncoder();
     const cutoff = deadline - 500;
     let seen = 0, end = cursor, block = [], bytes = 0, done = true;
@@ -63,8 +67,8 @@ export async function appendGedcom({ key, cursor = 0, rows, chatId, hide, deadli
         bytes = 0;
     };
     let first = true;
-    outer: for await (const text of snapshotGedcomRecords(chatId, rows, hide)) {
-        if (first) { first = false; await journal.checkpoint('gedcom.serialize'); }
+    outer: for await (const text of records) {
+        if (first) { first = false; await journal.checkpoint(`${stage}.serialize`); }
         for (const line of text.split('\n')) {
             if (seen < cursor) {
                 if (Date.now() >= cutoff) { done = false; break outer; }
@@ -83,14 +87,13 @@ export async function appendGedcom({ key, cursor = 0, rows, chatId, hide, deadli
         }
     }
     await flush();
-    journal.step(`gedcom.replay cursor=${cursor} skipped=${seen}`);
+    journal.step(`${stage}.replay cursor=${cursor} skipped=${seen}`);
     if (seen !== cursor || !done && end === cursor) throw new GedcomDeadline();
-    journal.step(`gedcom.${done ? 'built' : 'yield'} from=${cursor} cursor=${end}`);
+    journal.step(`${stage}.${done ? 'built' : 'yield'} from=${cursor} cursor=${end}`);
     return { done, cursor: end };
 }
 
-export async function sendGedcomBuffer({ key, cursor, chatId, panelId, reserve, deadline, beforeSend, journal }) {
-    await journal.checkpoint('gedcom.read.buffer');
+export async function readExportRecords(key, cursor, deadline, validate) {
     let line = 0;
     const parts = [];
     while (line < cursor) {
@@ -101,8 +104,14 @@ export async function sendGedcomBuffer({ key, cursor, chatId, panelId, reserve, 
         parts.push(part.content);
         line += part.content.split('\n').length;
     }
-    if (line !== cursor || !parts[0]?.startsWith('0 HEAD\n') || !/(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? '')) throw new Error('Incomplete GEDCOM file');
-    const bytes = new TextEncoder().encode(parts.join('\n'));
+    if (line !== cursor || validate && !validate(parts)) throw new Error('Incomplete export file');
+    return new TextEncoder().encode(parts.join('\n'));
+}
+
+export async function sendGedcomBuffer({ key, cursor, chatId, panelId, reserve, deadline, beforeSend, journal }) {
+    await journal.checkpoint('gedcom.read.buffer');
+    const bytes = await readExportRecords(key, cursor, deadline,
+        parts => parts[0]?.startsWith('0 HEAD\n') && /(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? ''));
     const caption = reserve ? '🧬 Резерв прежнего древа' : 'Древо чата';
     const name = reserve ? GEDCOM_BACKUP_NAME : fileBaseOf(caption) + '.ged';
     await journal.checkpoint(`gedcom.upload bytes=${bytes.length}`);

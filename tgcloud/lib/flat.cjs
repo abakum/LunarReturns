@@ -137,13 +137,26 @@ function subsetBranch(persons, fams, x, extraKids = null) {
 // их семей; плавающие и остаток — по возрасту. Росписи радиуса и ветви героя
 // (герой первой строкой) — как прежде
 function flatTreeText(persons, fams, canonical = false, structured = false, heroKey = null) {
+    const rows = Array.from(flatTreeRecords(persons, fams, canonical, structured, heroKey));
+    return structured ? rows : rows.join('\n');
+}
+
+function* flatTreeRecords(persons, fams, canonical = false, structured = false, heroKey = null) {
     persons = persons.map(localRecord);
     const byKey = new Map(persons.map(p => [p.key, p]));
     const pairOf = f => f.hKey != null && f.wKey != null ? JSON.stringify([f.hKey, f.wKey].sort()) : null;
     const counts = new Map();
     for (const f of fams) if (pairOf(f)) counts.set(pairOf(f), (counts.get(pairOf(f)) || 0) + 1);
     const familyOf = new Map(); // ребёнок (xref) → его семья (первая по порядку)
-    for (const f of fams) for (const c of f.children) if (!familyOf.has(c)) familyOf.set(c, f);
+    const familiesByHalf = new Map();
+    for (const f of fams) {
+        for (const c of f.children) if (!familyOf.has(c)) familyOf.set(c, f);
+        for (const key of new Set([f.hKey, f.wKey])) {
+            if (!familiesByHalf.has(key)) familiesByHalf.set(key, []);
+            familiesByHalf.get(key).push(f);
+        }
+    }
+    const marriages = r => familiesByHalf.get(r.key) ?? [];
     const depth = new Map();
     const depthOf = k => {
         if (depth.has(k)) return depth.get(k);
@@ -174,37 +187,33 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
         r.dp ? "(" + r.dp + ")" : null,
         r.note ? "^" + r.note : null,
     ].filter(Boolean).join(" ");
-    const out = [], printed = new Set(), famsDone = new Set();
-    const emit = (prefix, text, person, family, nameLength) => out.push(structured
-        ? { prefix, text, person, family, nameLength } : prefix + text);
+    const printed = new Set(), famsDone = new Set();
+    const emit = (prefix, text, person, family, nameLength) => structured
+        ? { prefix, text, person, family, nameLength } : prefix + text;
     // канонические ключи (canonical — рецепт): семья — дата свадьбы, без
     // неё — дата рождения старшего супруга (раньше старше); без дат — в
     // конец, стабильно. Порядок перестаёт зависеть от порядка вставки:
     // экспорт сходится с импортом и дифы пустеют
     const birthOf = k => { const r = byKey.get(k); return r && r.d ? r.d : null; };
-    const famKey = f => {
-        if (f.marr?.d) return f.marr.d;
+    const famDates = new Map(fams.map(f => {
+        if (f.marr?.d) return [f, f.marr.d];
         const ds = [f.hKey, f.wKey].filter(k => k != null).map(birthOf).filter(Boolean).sort();
-        return ds.length ? ds[0] : null;
-    };
+        return [f, ds[0] ?? null];
+    }));
+    const famKey = f => famDates.get(f);
     const byDate = (a, b) => a === null && b === null ? 0
         : a === null ? 1 : b === null ? -1 : a < b ? -1 : a > b ? 1 : 0;
     const famCmp = (a, b) => byDate(famKey(a), famKey(b));
     const personCmp = (a, b) => byDate(a.d ?? null, b.d ?? null);
-    const minFamKey = r => {
-        const ks = fams.filter(f => f.hKey === r.key || f.wKey === r.key)
-            .map(famKey).filter(k => k !== null).sort();
-        return ks.length ? ks[0] : (r.d ?? null);
-    };
-    const halfOf = r => fams.some(f => f.hKey === r.key || f.wKey === r.key);
+    const halfOf = r => marriages(r).length > 0;
     const heroOwns = f => heroKey != null && (f.hKey === heroKey || f.wKey === heroKey);
     // строка персоны: bare — вторая половина «+»-свадьбы (без маркера), иначе
     // маркеры '-'×(d+1)/'='×(d+1); заглушки — только имя
     const lineOf = (r, male, d, bare, person = r) => {
         const m = bare ? "" : (male ? "-" : "=").repeat(d + 1);
-        emit(m, r.name
-             + (r.d != null || r.plac || r.dd != null || r.dabt === DEAT_Y_ABT || r.note ? " " + tail(r) : ""), person, undefined, r.name.length);
         if (typeof r.key === "string") printed.add(r.key);
+        return emit(m, r.name
+             + (r.d != null || r.plac || r.dd != null || r.dabt === DEAT_Y_ABT || r.note ? " " + tail(r) : ""), person, undefined, r.name.length);
     };
     // Места сразу за своими датами; начальный пробел оставляет свадьбу неизвестной.
     // (примечание — с маркером «^», как у персон)
@@ -221,7 +230,7 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
     // тело семьи на глубине d: свадьба «+»×(d+1) и вторая половина (строка
     // ниже, без маркера пола; уже напечатанная — именной заглушкой); дети
     // на глубине d+1
-    const famBody = (f, ownerKey, d) => {
+    function* famBody(f, ownerKey, d) {
         if (famsDone.has(f)) return;
         famsDone.add(f);
         const maleOwner = f.hKey === ownerKey;
@@ -229,7 +238,7 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
             ? (f.wKey != null ? byKey.get(f.wKey) : f.wName != null ? { name: f.wName, nameOnly: true } : null)
             : (f.hKey != null ? byKey.get(f.hKey) : f.hName != null ? { name: f.hName, nameOnly: true } : null);
         // Keep the boundary even when an opening family has no dated events.
-        emit("+".repeat(d + 1), other || f.marr || f.div || f.note ? wedPlus(f) : "", undefined, f);
+        yield emit("+".repeat(d + 1), other || f.marr || f.div || f.note ? wedPlus(f) : "", undefined, f);
         if (other) {
             // «другая половина» — ребёнок включённого семейства? Печатаем её
             // полную строку (с событием) под свадьбой, но НЕ закрываем её
@@ -243,23 +252,23 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
             const kfam = other.key != null ? familyOf.get(other.key) : null;
             const kid = other.key != null && !printed.has(other.key) && kfam
                 && [kfam.hKey, kfam.wKey].some(k => k != null && byKey.has(k));
-            const opensFamily = heroOwns(f) && !printed.has(other.key) && fams.some(g =>
-                !heroOwns(g) && !famsDone.has(g) && (g.hKey === other.key || g.wKey === other.key));
-            if (kid || opensFamily) lineOf(other, other.sex !== "F", d, true);
+            const opensFamily = heroOwns(f) && !printed.has(other.key) && marriages(other).some(g =>
+                !heroOwns(g) && !famsDone.has(g));
+            if (kid || opensFamily) yield lineOf(other, other.sex !== "F", d, true);
             else if (other.key != null && printed.has(other.key))
-                lineOf({ name: other.name, nameOnly: true }, other.sex !== "F", d, true, other);
-            else lineOf(other, other.sex !== "F", d, true);
+                yield lineOf({ name: other.name, nameOnly: true }, other.sex !== "F", d, true, other);
+            else yield lineOf(other, other.sex !== "F", d, true);
             if (kid || opensFamily) printed.delete(other.key); // маркерная строка — от родителей/для другой семьи
         }
         // дети по возрасту (canonical): старшие раньше, без даты — в конце
         const kids = f.children.map(ck => byKey.get(ck)).filter(Boolean);
         if (canonical) kids.sort(personCmp);
-        for (const rk of kids) visit(rk, d + 1);
-    };
-    const visit = (r, d) => {
+        for (const rk of kids) yield* visit(rk, d + 1);
+    }
+    function* visit(r, d) {
         if (printed.has(r.key)) return;
         printed.add(r.key);
-        lineOf(r, r.sex !== "F", d, false);
+        yield lineOf(r, r.sex !== "F", d, false);
         // бездатные односторонние семьи (дети от неизвестного супруга) —
         // первыми, сразу после строки персоны: при пересборке росписи их дети
         // привязываются к собственной семье персоны, а не к паре ниже
@@ -267,13 +276,13 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
             const k = f.hKey === r.key, x = k ? f.wKey : f.hKey;
             return x != null ? byKey.has(x) : (k ? f.wName : f.hName) != null;
         };
-        const mine = fams.filter(f => (f.hKey === r.key || f.wKey === r.key) && (r.key === heroKey || !heroOwns(f)));
+        const mine = marriages(r).filter(f => r.key === heroKey || !heroOwns(f));
         const solo = mine.filter(f => !hasOther(f) && !f.marr);
         const wed = mine.filter(f => hasOther(f) || f.marr);
         if (canonical) wed.sort(famCmp); // браки — по дате свадьбы/старшему супругу
         for (const f of [...solo, ...wed])
-            famBody(f, r.key, d);
-    };
+            yield* famBody(f, r.key, d);
+    }
     // дети не выпадают из семьи: сначала визит корней — персон, чья
     // родительская семья не в росписи или вошла без половин (familyOf,
     // касанием ребёнка, половины за радиусом/ветвью); в canonical —
@@ -295,22 +304,21 @@ function flatTreeText(persons, fams, canonical = false, structured = false, hero
         // узлы) — тоже по возрасту
         const roots = persons.filter(r => isRoot(r));
         // A spouse with no separate family is printed under the hero's marriage.
-        const deferred = r => heroKey != null && r.key !== heroKey && !fams.some(f =>
-            !heroOwns(f) && (f.hKey === r.key || f.wKey === r.key));
+        const deferred = r => heroKey != null && r.key !== heroKey && !marriages(r).some(f => !heroOwns(f));
+        const minFamKey = r => marriages(r).reduce((key, f) => byDate(famKey(f), key) < 0 ? famKey(f) : key, null) ?? r.d ?? null;
         for (const r of roots.filter(halfOf).sort((a, b) => Number(deferred(a)) - Number(deferred(b))
             || byDate(minFamKey(a), minFamKey(b))
             || byDate(a.d ?? null, b.d ?? null) // ничья — старший супруг первым (как в PDF)
             || (a.name < b.name ? -1 : 1)))
-            visit(r, 0);
-        for (const r of roots.filter(r => !halfOf(r)).sort(personCmp)) visit(r, 0);
+            yield* visit(r, 0);
+        for (const r of roots.filter(r => !halfOf(r)).sort(personCmp)) yield* visit(r, 0);
         const rest = persons.filter(r => !printed.has(r.key));
         rest.sort(personCmp);
-        for (const r of rest) visit(r, 0);
+        for (const r of rest) yield* visit(r, 0);
     } else {
-        for (const r of persons) if (isRoot(r)) visit(r, 0);
-        for (const r of persons) visit(r, 0);
+        for (const r of persons) if (isRoot(r)) yield* visit(r, 0);
+        for (const r of persons) yield* visit(r, 0);
     }
-    return structured ? out : out.join("\n");
 }
 
 // поиск по родословной росписи -+= (chatFlatText): "/Иван" — префикс от начала
@@ -580,5 +588,5 @@ function flatImportCounters() {
     };
 }
 
-module.exports = { flatTreeText, subsetBranch, parseSearchQuery, flatSearch, flatHitPerson, flatHitKey, searchHead, cutLines, datePlusYears, treeReport, birthOrderReport, rootOf, graftError,
+module.exports = { flatTreeText, flatTreeRecords, subsetBranch, parseSearchQuery, flatSearch, flatHitPerson, flatHitKey, searchHead, cutLines, datePlusYears, treeReport, birthOrderReport, rootOf, graftError,
     createFlatAnnotationScope, datelessFocusList, datelessSearchLine, personSearchLines, flatImportCounters };
