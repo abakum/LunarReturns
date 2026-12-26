@@ -40,6 +40,31 @@ parentPort.on('message', async ({ op, input }) => {
             break;
         }
         case 'gedcom': result = getGed(); break;
+        case 'gedcom_slice': {
+            const { cursor, deadline, maxLines = Infinity } = input;
+            let seen = 0, count = 0, bytes = 0, done = true, block = [];
+            const blocks = [];
+            const flush = () => {
+                if (!block.length) return;
+                blocks.push({ end: cursor + count, text: block.join('\n') });
+                block = [];
+                bytes = 0;
+            };
+            outer: for (const record of data.gedcomRecords(job.keys)) {
+                for (const line of record.split('\n')) {
+                    if (Date.now() >= deadline || count >= maxLines) { done = false; break outer; }
+                    if (seen++ < cursor) continue;
+                    const size = Buffer.byteLength(line) + 1;
+                    if (bytes + size > 65536) flush();
+                    block.push(line);
+                    bytes += size;
+                    count++;
+                }
+            }
+            flush();
+            result = { blocks, skipped: Math.min(seen, cursor), done };
+            break;
+        }
         case 'public_head': result = data.publicHead(head, heroKey, heroXref); break;
         case 'pdf': {
             const chart = await getChart();

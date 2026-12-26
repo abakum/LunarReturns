@@ -22,6 +22,10 @@ function importPanel(message_id, _params, source = upload().message) {
 }
 const allowedUpdates = ['message', 'my_chat_member', 'callback_query'];
 import cards from '../tgcloud/lib/card-buttons.cjs';
+import parse from '../tgcloud/lib/parse.cjs';
+import localSqlite from '../tgcloud/lib/local-sqlite.cjs';
+import localState from '../tgcloud/lib/local-state.cjs';
+import exportPool from '../tgcloud/lib/export-pool.cjs';
 
 async function setup(t) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-wb-'));
@@ -76,6 +80,227 @@ async function setup(t) {
         } });
     } };
 }
+
+test('WB /cgedcom replays the stored line prefix and resumes across task calls', async t => {
+    const s = await setup(t);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    localSqlite.ensureSchema(db, 'polling');
+    localState.initState(db, 22);
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<4999)
+        INSERT INTO indi (chat,xref,name,birt_d,note) SELECT 55,'I'||i,'Person '||i,'1990-02-07','private note' FROM n;
+        INSERT INTO indi (chat,xref,name,birt_d) VALUES (56,'I0','Other chat','1990-02-07');
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1699)
+        INSERT INTO fam (chat,xref,husb) SELECT 55,'F'||i,'I'||i FROM n;
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<3599)
+        INSERT INTO chil (chat,fam,indi) SELECT 55,'F'||(i%1700),'I'||(i+1000) FROM n;`);
+    const schema = () => db.prepare("SELECT name,sql FROM sqlite_schema WHERE name IN ('indi','fam','chil','links','settings') ORDER BY name").all();
+    const original = schema();
+    const uploads = [];
+    const panels = [];
+    const workers = exportPool.createExportPool();
+    const pool = { async open(...args) {
+        const lease = await workers.open(...args);
+        return { ...lease, step(op, input) {
+            return lease.step(op, op === 'gedcom_slice' ? { ...input, maxLines: 12000 } : input);
+        } };
+    } };
+    const pauses = [];
+    const run = async (hide, failures = [], command = '/cgedcom@test_bot') => {
+        db.prepare('INSERT INTO settings (chat,config) VALUES (55,?) ON CONFLICT(chat) DO UPDATE SET config=excluded.config').run(JSON.stringify({ hide }));
+        let delivered = false;
+        let attempts = 0;
+        await s.run(async (method, params, stop) => {
+            if (method === 'getUpdates') {
+                if (delivered) { stop.abort(); return ok([]); }
+                delivered = true;
+                const update = message(params.offset || 1, command);
+                update.message.message_thread_id = 42;
+                return ok([update]);
+            }
+            if (method === 'sendMessage' && params.text === '⏳') {
+                panels.push(params);
+                return ok({ message_id: 88 });
+            }
+            if (method === 'editMessageMedia') {
+                if (command.startsWith('/cgedcom')) {
+                    const gate = db.prepare('SELECT progress,expires FROM ged_export_job WHERE job_key=?').get('chat:55');
+                    assert.equal(JSON.parse(gate.progress).phase, 'publish');
+                    assert.ok(gate.expires > Date.now());
+                }
+                assert.equal(params.get('message_id'), '88');
+                assert.equal(params.get('chat_id'), '55');
+                const file = params.get('file');
+                assert.match(file.name, /\.ged$/);
+                uploads.push(await file.text());
+                const code = failures[attempts++];
+                return code ? error(code) : ok({ message_id: 88 });
+            }
+            if (method === 'editMessageText' && params.text.startsWith('Не удалось выгрузить GEDCOM.')) {
+                assert.equal(params.message_id, 88);
+                assert.equal(params.text, 'Не удалось выгрузить GEDCOM.');
+                assert.deepEqual(params.reply_markup, { inline_keyboard: [] });
+            }
+            assert.notEqual(method, 'sendDocument');
+            return ok({ message_id: 88 });
+        }, { pool, wait: async ms => { pauses.push(ms); } });
+    };
+    await run(false, [502, 502, 403]);
+    await run(false);
+    await run(true, [], '/cgedcom@test_bot 9');
+    await run(false, [], '/gedcom');
+    await run(true, [], '/gedcom');
+    assert.equal(uploads.length, 7, 'Temporary errors are retried; a permanent refusal is not');
+    assert.ok(uploads.slice(0, 4).every(file => file === uploads[5]));
+    assert.equal(uploads[4], uploads[6]);
+    assert.ok(panels.every(p => p.message_thread_id === 42 && p.reply_parameters.message_id === 33));
+    const full = parse.parseGedcom(uploads[3]);
+    assert.equal(full.indis.length, 5000);
+    assert.equal(full.fams.length, 1700);
+    assert.equal(full.fams.reduce((n, f) => n + f.chil.length, 0), 3600);
+    assert.match(uploads[3], /private note|7 FEB 1990/);
+    assert.doesNotMatch(uploads[3], /Other chat/);
+    assert.doesNotMatch(uploads[4], /private note|7 FEB 1990/);
+    assert.equal(parse.parseGedcom(uploads[4]).indis.length, 5000);
+    assert.deepEqual(schema(), original);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM lr_cgedcom_output').get().n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 5001);
+    const logs = s.logs.filter(line => line.startsWith('WB Chat: cgedcom ')).map(line => JSON.parse(line.slice('WB Chat: cgedcom '.length)));
+    assert.ok(logs.every(row => row.budgetMs === 9000));
+    const first = logs.filter(row => row.operation === logs[0]?.operation);
+    assert.equal(first.filter(row => row.stage === 'gedcom.start' && row.phase === 'prepare').length, 1);
+    assert.equal(first.filter(row => row.stage === 'gedcom.start' && row.phase === 'publish').length, 3);
+    assert.equal(first.filter(row => row.stage === 'gedcom.retry').length, 2);
+    assert.equal(pauses.filter(ms => ms > 9000).length, 2);
+    const yields = first.filter(row => row.stage === 'gedcom.yield');
+    const replays = first.filter(row => row.stage === 'gedcom.replay');
+    assert.ok(yields.length >= 2);
+    assert.deepEqual(replays.map(row => row.skipped), [0, ...yields.map(row => row.cursor)]);
+    assert.deepEqual(replays.map(row => row.cursor), replays.map(row => row.skipped));
+    for (const row of first.filter(row => row.stage === 'gedcom.start' && row.step > 0)) {
+        assert.ok(first.findIndex(event => event.stage === 'gedcom.end' && event.step === row.step - 1) < first.indexOf(row));
+    }
+    assert.equal(first.find(row => row.stage === 'gedcom.failed').code, 403);
+    assert.equal(first[0].stage, 'gedcom.gate.acquired');
+    assert.equal(first.at(-1).stage, 'gedcom.gate.released');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM ged_export_job').get().n, 0);
+    assert.equal(logs.filter(row => row.stage === 'gedcom.sent').length, 2);
+    assert.doesNotMatch(JSON.stringify(logs), /private note|Person 0|test:secret/);
+});
+
+test('WB /cgedcom holds its chat but permits urgent cancellation and other chats', async t => {
+    const s = await setup(t);
+    const started = Promise.withResolvers(), otherChat = Promise.withResolvers(), cancelled = Promise.withResolvers();
+    const toasts = [];
+    let button, interrupted = false;
+    const pool = { async open(_input, _context, signal) {
+        started.resolve();
+        await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
+        interrupted = true;
+        signal.throwIfAborted();
+    } };
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/cgedcom 3')]);
+            if (params.offset === 3) {
+                await started.promise;
+                const other = message(4, '/');
+                other.message.chat.id = 56;
+                return ok([message(3, 'После 2000-01-07'), other]);
+            }
+            if (params.offset === 5) {
+                await otherChat.promise;
+                const tap = (update_id, user) => ({ update_id, callback_query: { id: String(update_id), from: { id: user }, data: button,
+                    message: { message_id: 88, chat: { id: 55, type: 'private' } } } });
+                return ok([tap(5, 99), tap(6, 11)]);
+            }
+            await cancelled.promise;
+            stop.abort();
+            return ok([]);
+        }
+        if (method === 'sendMessage' && params.text === '⏳') button = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'sendMessage' && params.chat_id === 56) {
+            const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+            try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 2); }
+            finally { db.close(); }
+            otherChat.resolve();
+        }
+        if (method === 'answerCallbackQuery') toasts.push(params.text);
+        if (method === 'deleteMessage') { cancelled.resolve(); return ok(true); }
+        assert.notEqual(method, 'editMessageMedia');
+        return ok({ message_id: 88 });
+    }, { pool });
+    assert.ok(interrupted);
+    assert.deepEqual(toasts, ['Запрос устарел или недоступен', 'Выгрузка отменена']);
+    assert.equal((await s.cursor()).offset, 7);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+    try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 3); }
+    finally { db.close(); }
+    assert.ok(s.logs.some(line => line.includes('"stage":"gedcom.cancelled"')));
+    assert.ok(s.logs.some(line => line.includes('"budgetMs":3000')));
+});
+
+test('WB /cgedcom stop removes the output and releases its chat during a publication retry', async t => {
+    const s = await setup(t);
+    const retry = Promise.withResolvers(), cancelled = Promise.withResolvers();
+    let button, attempts = 0;
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/cgedcom')]);
+            if (params.offset === 3) {
+                await retry.promise;
+                return ok([message(3, 'После 2000-01-07'), { update_id: 4, callback_query: { id: 'stop', from: { id: 11 }, data: button,
+                    message: { message_id: 88, chat: { id: 55, type: 'private' } } } }]);
+            }
+            await cancelled.promise;
+            stop.abort();
+            return ok([]);
+        }
+        if (method === 'sendMessage' && params.text === '⏳') button = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'editMessageMedia') { attempts++; return error(502); }
+        if (method === 'deleteMessage') { cancelled.resolve(); return ok(true); }
+        return ok({ message_id: 88 });
+    }, { wait(ms, value, options) { if (ms > 9000) retry.resolve(); return delay(ms, value, options); } });
+    assert.equal(attempts, 1);
+    assert.ok(s.logs.some(line => line.includes('"stage":"gedcom.cancelled"')));
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+    try {
+        assert.equal(db.prepare('SELECT count(*) AS n FROM lr_cgedcom_output').get().n, 0);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM ged_export_job').get().n, 0);
+        assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55 AND name=?').get('После').n, 1);
+    }
+    finally { db.close(); }
+});
+
+test('WB /cgedcom refuses an occupied SQLite semaphore but can reclaim an expired one', async t => {
+    const s = await setup(t);
+    let delivered = false, busy = false, panel = false;
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (delivered) { stop.abort(); return ok([]); }
+            delivered = true;
+            const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+            try {
+                db.exec('CREATE TABLE ged_export_job (job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL)');
+                db.prepare('INSERT INTO ged_export_job VALUES (?,?,?)').run('chat:55', '{}', Date.now() + 60000);
+            } finally { db.close(); }
+            return ok([message(1, '/cgedcom'), message(2, '/cgedcom')]);
+        }
+        if (method === 'sendMessage' && params.text.includes('Древо чата занято')) {
+            busy = true;
+            const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+            try {
+                const row = db.prepare('SELECT progress FROM ged_export_job WHERE job_key=?').get('chat:55');
+                assert.equal(row.progress, '{}');
+                db.prepare('UPDATE ged_export_job SET expires=0 WHERE job_key=?').run('chat:55');
+            } finally { db.close(); }
+        }
+        if (method === 'sendMessage' && params.text === '⏳') panel = true;
+        return ok({ message_id: 88 });
+    });
+    assert.ok(busy && panel);
+    assert.ok(s.logs.some(line => line.includes('"stage":"gedcom.gate.released"')));
+});
 
 test('WB rejects every stale card action and supports exact reply deletion without buttons', async t => {
     const s = await setup(t);

@@ -1,7 +1,9 @@
-import { withBotApi, BotApiError, InputFile } from 'sdk';
+import { withBotApi, withTaskQueue, tasks, BotApiError, InputFile } from 'sdk';
 import message from '../tgcloud/handlers/message.js';
 import callback from '../tgcloud/handlers/callback_query.js';
-import { missingWorkMessage } from '../tgcloud/lib/bot.js';
+import { getSettings, missingWorkMessage } from '../tgcloud/lib/bot.js';
+import { acquireGate, readGate, releaseGate, updateGate } from '../tgcloud/lib/chat-gate.js';
+import { fileBaseOf } from '../tgcloud/lib/chart.cjs';
 import { createImportTiming, createExportTiming, workDots } from '../tgcloud/lib/import-timing.cjs';
 import { setTimeout as delay, setImmediate as yieldIO } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
@@ -24,6 +26,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
     const backups = new Map();
     const exports = new Map();
     const standalone = new Map();
+    const activeGedcom = new Set();
     const panelKey = query => `${query.message?.chat?.id}:${query.message?.message_id}`;
     const exportToClose = query => {
         const card = cards.decodeCard(query?.data);
@@ -48,7 +51,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         const exporting = exportToClose(query) || work;
         if (exporting) {
             const valid = Number.isSafeInteger(query.from?.id) && query.from.id > 0 && !exporting.controller.signal.aborted
-                && (!work || work.user === query.from.id && query.data === `work:cancel:${work.user}`);
+                && (!work || work.user === query.from.id && query.data === (work.button ?? `work:cancel:${work.user}`));
             if (valid) exporting.controller.abort();
             await call('answerCallbackQuery', { callback_query_id: query.id,
                 text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
@@ -79,7 +82,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         importLog: (stage, fields) => log.log('WB Chat: import ' + JSON.stringify({ stage, ...fields })),
         importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
-    async function openExport(chat, settings, input, signal, onProgress) {
+    async function openExport(chat, settings, input, signal, onProgress, onSnapshot) {
         signal.throwIfAborted();
         const snapshot = await state.isolated(() => {
             signal.throwIfAborted();
@@ -87,8 +90,202 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             return { people: query('indi'), families: query('fam'), children: query('chil'),
                 pairs: state.connection.prepare('SELECT p,c FROM links WHERE chat=? ORDER BY id').all(chat).map(({ p, c }) => [p, c]), settings };
         });
+        onSnapshot?.(snapshot);
         return pool.open({ snapshot, ...input, rawHtml: true, publicExport: true, manualCancel: true },
             { platform, chat }, signal, Buffer.byteLength(JSON.stringify(snapshot)), onProgress);
+    }
+    async function cloudExportStand(incoming, budgetMs) {
+        const chatId = incoming.chat.id, user = incoming.from?.id;
+        const operation = randomBytes(12).toString('hex');
+        const record = (stage, fields = {}) => log.log('WB Chat: cgedcom ' + JSON.stringify({
+            time: new Date().toISOString(), operation, chatId, budgetMs, stage: `gedcom.${stage}`, ...fields,
+        }));
+        const button = `work:cancel:${user}:${operation}`;
+        const markup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
+        const empty = { inline_keyboard: [] };
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, ...(state.pollSignal ? [state.pollSignal] : [])]);
+        const queue = [];
+        const task = 'cgedcom';
+        const failCode = err => Number.isInteger(err?.code) ? err.code : 'Error';
+        let target, key, dots, stop, expected = 0, lastStep, settings, staging, gate;
+        const reply = { chat_id: chatId, ...(incoming.message_thread_id > 0 ? { message_thread_id: incoming.message_thread_id } : {}),
+            reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } };
+        const finish = text => call('editMessageText', { ...target, text, reply_markup: empty }, signal, true);
+        try {
+            await state.isolated(() => state.connection.exec(`CREATE TABLE IF NOT EXISTS ged_export_job (
+                job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL)`));
+            signal.throwIfAborted();
+            gate = await acquireGate(chatId, { status: 'export', operation, user, step: 0, phase: 'prepare' });
+            if (!gate) {
+                record('gate.busy');
+                await call('sendMessage', { ...reply, text: 'Древо чата занято. Повторите после завершения операции.' }, signal, true);
+                return;
+            }
+            record('gate.acquired');
+            const panel = await call('sendMessage', { ...reply, text: '⏳', reply_markup: markup }, signal, true);
+            const panelId = panel?.message_id;
+            if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('Export panel not confirmed');
+            target = { chat_id: chatId, message_id: panelId };
+            key = `${chatId}:${panelId}`;
+            standalone.set(key, { controller, user, button });
+            stop = state.watchWork?.();
+            dots = indicator(target, '⏳', markup, signal, error => record('progress.failed', { panelId, code: failCode(error) }));
+
+            const saveGate = async (step, phase, retryAt) => {
+                signal.throwIfAborted();
+                if (gate.expires <= Date.now()) throw new Error('GEDCOM stand gate expired');
+                const saved = await updateGate(gate, { status: 'export', operation, user, panelId, step, phase },
+                    Math.max(retryAt ?? 0, Date.now()) + budgetMs);
+                if (!saved) throw new Error('GEDCOM stand gate lost');
+                gate = saved;
+            };
+
+            const enqueue = (name, input) => {
+                signal.throwIfAborted();
+                if (name !== task || input.operation !== operation || input.chatId !== chatId || input.panelId !== panelId
+                    || input.step !== expected || queue.length) throw new Error('Unexpected GEDCOM stand task');
+                queue.push(input);
+                record('enqueue', { panelId, step: input.step, phase: input.phase });
+            };
+            await withTaskQueue(enqueue, async () => {
+                const input = { operation, chatId, panelId, step: 0, phase: 'prepare' };
+                await saveGate(0, 'prepare');
+                await tasks.enqueue(task, input);
+                while (queue.length) {
+                    await yieldIO(undefined, { signal });
+                    const { step, phase, retryAt } = queue.shift();
+                    signal.throwIfAborted();
+                    if (step !== expected++) throw new Error('Unexpected GEDCOM stand step');
+                    if (retryAt) await wait(Math.max(0, retryAt - Date.now()), undefined, { signal });
+                    signal.throwIfAborted();
+                    const owner = await readGate(chatId);
+                    if (owner?.progress !== gate.progress || owner.expires <= Date.now()) throw new Error('GEDCOM stand gate lost');
+                    lastStep = step;
+                    const started = performance.now();
+                    const deadline = Date.now() + budgetMs;
+                    const mark = (stage, fields) => record(stage, { panelId, step, phase, ms: Math.round(performance.now() - started), ...fields });
+                    const next = async (phase, retryAt) => {
+                        await saveGate(step + 1, phase, retryAt);
+                        await tasks.enqueue(task, { ...input, step: step + 1, phase, retryAt });
+                    };
+                    let status = 'error';
+                    mark('start');
+                    try {
+                        if (phase === 'prepare') {
+                            settings = await getSettings(chatId);
+                            await state.isolated(() => {
+                                state.connection.exec(`CREATE TABLE IF NOT EXISTS lr_cgedcom_output (
+                                    operation TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+                                    text TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(operation,start_line))`);
+                                staging = true;
+                                activeGedcom.add(operation);
+                                const remove = state.connection.prepare('DELETE FROM lr_cgedcom_output WHERE operation=?');
+                                for (const row of state.connection.prepare('SELECT DISTINCT operation FROM lr_cgedcom_output WHERE expires<=?').all(Date.now())) {
+                                    if (!activeGedcom.has(row.operation)) remove.run(row.operation);
+                                }
+                            });
+                            await next('build');
+                        } else if (phase === 'build') {
+                            const cursor = await state.isolated(() => state.connection.prepare(
+                                'SELECT coalesce(max(end_line),0) AS cursor FROM lr_cgedcom_output WHERE operation=?').get(operation).cursor);
+                            let linked = false;
+                            const lease = await openExport(chatId, settings, { head: 'Древо чата' }, signal, () => dots.show(), snapshot => {
+                                linked = snapshot.children.length > 0 || snapshot.families.some(f => f.husb != null || f.wife != null);
+                                mark('snapshot', { persons: snapshot.people.length, families: snapshot.families.length, children: snapshot.children.length });
+                            });
+                            try {
+                                if (!linked) {
+                                    await dots.flush();
+                                    await finish('связей пока нет');
+                                    status = 'empty';
+                                    continue;
+                                }
+                                const slice = await lease.step('gedcom_slice', { cursor, deadline: deadline - 350 });
+                                signal.throwIfAborted();
+                                mark('replay', { cursor, skipped: slice.skipped });
+                                if (slice.skipped !== cursor || !slice.done && !slice.blocks.length) {
+                                    const error = new Error('GEDCOM replay did not advance within the budget');
+                                    error.code = 'NO_PROGRESS';
+                                    throw error;
+                                }
+                                let end = cursor;
+                                await state.isolated(() => {
+                                    signal.throwIfAborted();
+                                    const db = state.connection;
+                                    const write = db.prepare('INSERT INTO lr_cgedcom_output VALUES (?,?,?,?,?)');
+                                    db.exec('BEGIN IMMEDIATE');
+                                    try {
+                                        for (const block of slice.blocks) {
+                                            write.run(operation, end, block.end, block.text, Date.now() + 3600000);
+                                            end = block.end;
+                                        }
+                                        db.exec('COMMIT');
+                                    } catch (error) { db.exec('ROLLBACK'); throw error; }
+                                });
+                                mark(slice.done ? 'built' : 'yield', { from: cursor, cursor: end, lines: end - cursor, blocks: slice.blocks.length });
+                                await next(slice.done ? 'publish' : 'build');
+                            } finally { lease.release(); }
+                        } else if (phase === 'publish') {
+                            const stored = await state.isolated(() => state.connection.prepare(
+                                'SELECT start_line,end_line,text FROM lr_cgedcom_output WHERE operation=? ORDER BY start_line').all(operation));
+                            let cursor = 0;
+                            for (const row of stored) {
+                                if (row.start_line !== cursor) throw new Error('Missing GEDCOM block');
+                                cursor = row.end_line;
+                            }
+                            if (!stored[0]?.text.startsWith('0 HEAD\n') || !/(?:^|\n)0 TRLR$/.test(stored.at(-1)?.text ?? ''))
+                                throw new Error('Incomplete GEDCOM output');
+                            const caption = 'Древо чата';
+                            const bytes = new TextEncoder().encode(stored.map(row => row.text).join('\n'));
+                            const file = new InputFile(bytes, fileBaseOf(caption) + '.ged', { type: mime.gedcom });
+                            await dots.flush();
+                            signal.throwIfAborted();
+                            mark('upload', { bytes: bytes.length, lines: cursor });
+                            try {
+                                const result = await call('editMessageMedia', multipart({ ...target, reply_markup: empty,
+                                    media: { type: 'document', media: file, caption } }, file), signal, true);
+                                signal.throwIfAborted();
+                                if (result?.message_id !== panelId) throw new Error('Document edit not confirmed');
+                            } catch (error) {
+                                signal.throwIfAborted();
+                                if (error.code >= 400 && error.code < 500 && ![408, 429].includes(error.code)) throw error;
+                                const retryMs = Math.max(10000, error.retryMs || 0);
+                                mark('retry', { code: failCode(error), retryMs });
+                                await next('publish', Date.now() + retryMs);
+                                status = 'retry';
+                                continue;
+                            }
+                            standalone.delete(key);
+                            mark('sent');
+                        } else {
+                            throw new Error('Unexpected GEDCOM stand phase');
+                        }
+                        status = 'ok';
+                    } finally {
+                        mark('end', { status: signal.aborted ? 'cancelled' : status, overBudget: performance.now() - started >= budgetMs });
+                    }
+                }
+            });
+        } catch (err) {
+            record(signal.aborted ? 'cancelled' : 'failed', { panelId: target?.message_id, step: lastStep, code: failCode(err) });
+            if (target && !signal.aborted) {
+                await dots?.flush();
+                await finish('Не удалось выгрузить GEDCOM.')
+                    .catch(error => record('status.failed', { code: failCode(error) }));
+            }
+        } finally {
+            if (key) standalone.delete(key);
+            stop?.();
+            if (staging) await state.isolated(() => state.connection.prepare('DELETE FROM lr_cgedcom_output WHERE operation=?').run(operation))
+                .catch(error => record('cleanup.failed', { code: failCode(error) }));
+            activeGedcom.delete(operation);
+            if (gate) {
+                try {
+                    if ((await releaseGate(gate)).rowsAffected === 1) record('gate.released', { panelId: target?.message_id, step: lastStep });
+                } catch (error) { record('gate.release.failed', { code: failCode(error) }); }
+            }
+        }
     }
     function multipart(args, file) {
         const body = new FormData();
@@ -107,7 +304,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         if (count <= 0) return;
         await call('editMessageText', { ...target, text: label + '.'.repeat(count), reply_markup: markup }, signal, true);
     }
-    function indicator(target, label, markup, signal) {
+    function indicator(target, label, markup, signal, onError = err => console.warn('worker progress: dots disabled for this operation:', err.message)) {
         const next = workDots(() => 4096 - label.length);
         let tail = Promise.resolve(), disabled = false;
         return {
@@ -119,7 +316,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                     try { await progress(target, label, markup, signal, count); }
                     catch (err) {
                         disabled = true;
-                        if (!signal.aborted) console.warn('worker progress: dots disabled for this operation:', err.message);
+                        if (!signal.aborted) onError(err);
                     }
                 });
                 return tail;
@@ -155,6 +352,17 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         const cq = update.callback_query;
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
+        if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
+            const command = /^\/cgedcom(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');
+            if (command && (!command[1] || command[1].toLowerCase() === bot.username?.toLowerCase())) {
+                const budget = command[2] ?? '9';
+                if (!/^\d+$/.test(budget) || !Number.isSafeInteger(+budget * 1000) || +budget < 1)
+                    return call('sendMessage', { chat_id: incoming.chat.id, text: 'Укажите положительное целое число секунд: /cgedcom 3',
+                        ...(thread > 0 ? { message_thread_id: thread } : {}),
+                        reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } });
+                return cloudExportStand(incoming, +budget * 1000);
+            }
+        }
         const card = cards.decodeCard(cq?.data);
         const dna = state && ['tree', 'foctree', 'dateless:tree', 'flat', 'focflat', 'dateless:flat'].includes(card ? cards.pollingAction(card) : cq?.data) && cq.message?.message_id > 0
             ? { controller: new AbortController() } : null;
