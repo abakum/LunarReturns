@@ -1263,6 +1263,7 @@ test('WB cancels one DNA attachment during retry without losing the other files'
         if (method === 'editMessageMedia') {
             const target = Number(params.get('message_id'));
             const name = params.get('file').name;
+            if (name.endsWith('.ged')) assert.equal(JSON.parse(params.get('media')).caption, undefined);
             uploads.push([target, name]);
             if (name.endsWith('.ged') && !applied) { applied = true; throw new Error('lost response after applying edit'); }
             if (name.endsWith('.ged') && uploads.length === 2) return Response.json({ ok: false, error_code: 400,

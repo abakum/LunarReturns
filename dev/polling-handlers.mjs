@@ -242,15 +242,14 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
                             }
                             if (!stored[0]?.text.startsWith('0 HEAD\n') || !/(?:^|\n)0 TRLR$/.test(stored.at(-1)?.text ?? ''))
                                 throw new Error('Incomplete GEDCOM output');
-                            const caption = 'Древо чата';
                             const bytes = new TextEncoder().encode(stored.map(row => row.text).join('\n'));
-                            const file = new InputFile(bytes, fileBaseOf(caption) + '.ged', { type: mime.gedcom });
+                            const file = new InputFile(bytes, fileBaseOf('Древо чата') + '.ged', { type: mime.gedcom });
                             await dots.flush();
                             signal.throwIfAborted();
                             mark('upload', { bytes: bytes.length, lines: cursor });
                             try {
                                 const result = await call('editMessageMedia', multipart({ ...target, reply_markup: empty,
-                                    media: { type: 'document', media: file, caption } }, file), signal, true);
+                                    media: { type: 'document', media: file } }, file), signal, true);
                                 signal.throwIfAborted();
                                 if (result?.message_id !== panelId) throw new Error('Document edit not confirmed');
                             } catch (error) {
