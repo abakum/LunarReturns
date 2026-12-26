@@ -153,8 +153,8 @@ const recOfIndi = r => {
 };
 
 // персоны чата (только с датой рождения), порядок вставки
-export async function personRows(chatId) {
-    const rows = (await indiRows(chatId)).filter(r => r.birtD != null)
+export async function personRows(chatId, source) {
+    const rows = (source?.people ?? await indiRows(chatId)).filter(r => r.birtD != null)
         .sort((a, b) => a.id - b.id);
     return rows.map(recOfIndi);
 }
@@ -162,9 +162,9 @@ export async function personRows(chatId) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в БД нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
-export async function weddingRows(chatId, includeDuplicates = false) {
-    const fs = (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
-    const nameOf = new Map((await indiRows(chatId)).map(r => [r.xref, r.name]));
+export async function weddingRows(chatId, includeDuplicates = false, source) {
+    const fs = [...(source?.families ?? await famRowsOf(chatId))].sort((a, b) => a.id - b.id);
+    const nameOf = new Map((source?.people ?? await indiRows(chatId)).map(r => [r.xref, r.name]));
     const out = [], seen = new Set();
     for (const f of fs) {
         if (f.marrD === null || f.marrD === undefined) continue;
@@ -1212,8 +1212,8 @@ export async function todayMessages(chatId) {
 // формат, фильтр примерных и порядок (круговой «от сегодня» / по полной
 // дате) — канон eventListText из './tree.cjs' (с A3, общий с ВК);
 // здесь только выборка БД
-export async function upcomingText(chatId, byFullDate = false, mmddNow = "") {
-    return eventListText([...await personRows(chatId), ...await weddingRows(chatId)], byFullDate, mmddNow);
+export async function upcomingText(chatId, byFullDate = false, mmddNow = "", source) {
+    return eventListText([...await personRows(chatId, source), ...await weddingRows(chatId, false, source)], byFullDate, mmddNow);
 }
 
 // сегодняшний MM-DD по МСК — отсечка «от сегодня» для списков колокольчика
@@ -1935,7 +1935,7 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
     if (fileExport) return fileExport.publishAttachment(chatId, { message_id: message.message_id,
         allow_sending_without_reply: true }, format, async () => {
         const [caption, file] = await make();
-        return [file, caption.slice(0, 1024)];
+        return [file, format === 'gedcom' && caption === 'Древо чата' ? undefined : caption.slice(0, 1024)];
     });
     const label = format.toUpperCase();
     await trace?.('panel');
@@ -1944,7 +1944,7 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
         const [caption, media] = await make();
         await trace?.('upload');
         await api.editMessageMedia({ chat_id: chatId, message_id: work.message_id,
-            media: { type: 'document', media, caption: caption.slice(0, 1024) }, reply_markup: noWorkButtons });
+            media: { type: 'document', media, ...(format === 'gedcom' && caption === 'Древо чата' ? {} : { caption: caption.slice(0, 1024) }) }, reply_markup: noWorkButtons });
         await trace?.('sent');
     } catch (e) {
         if (missingWorkMessage(e)) return;
@@ -2065,6 +2065,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
     const send = async (label, make) => {
         signal?.throwIfAborted();
         const format = label === 'роспись' ? 'ged.txt' : label.toLowerCase();
+        const caption = () => format === 'gedcom' && title === 'Древо чата' ? undefined : title.slice(0, 1024);
         try {
             const publish = fileExport?.publishAttachment ?? local?.publishAttachment;
             if (publish) {
@@ -2074,7 +2075,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
                         : null;
                     try {
                         const document = await measure('prepare', () => make(perFile, fileSignal, progress), Boolean, { format });
-                        return [document, title.slice(0, 1024)];
+                        return [document, caption()];
                     } finally { perFile?.release(); }
                 }, measure);
                 return;
@@ -2083,7 +2084,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             signal?.throwIfAborted();
             if (document) {
                 const result = await measure('upload_publish', () => api.sendDocument({
-                chat_id: chatId, reply_parameters, caption: title.slice(0, 1024), document,
+                    chat_id: chatId, reply_parameters, caption: caption(), document,
                 }), result => Number.isSafeInteger(result?.message_id) && result.message_id > 0, { format, bytes: document.bytes?.length });
                 if (timing && !(Number.isSafeInteger(result?.message_id) && result.message_id > 0)) errors.push(label);
             }

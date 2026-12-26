@@ -16,7 +16,7 @@ import {
     NOT_FOR_GRAFT, cutLines,
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
-    applyTree, cutAndGraft, treeReport, chatFlatText, flatRows,
+    applyTree, cutAndGraft, treeReport, chatFlatText, flatRows, flatRowsFrom,
     isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage,
 } from '../lib/bot.js';
 import { downloadDoc, sendFocus, sendJubilee } from './message.js';
@@ -303,7 +303,10 @@ export async function handleCallback(cq, ctx, journal) {
         // переключения тапом; список начинается с сегодня — что не влезает
         // в сообщение, просто отрезаем
         // список событий: круговой порядок «от сегодня» (как religiousYear)
-        const list = await upcomingText(chatId, false, mmddToday());
+        const source = await fileExport?.bellRows();
+        if (source) await journal.checkpoint('export.bell.render');
+        const list = await upcomingText(chatId, false, mmddToday(), source);
+        fileExport?.bellCheck();
         if (!list) {
             if (!isHelp) await editText("Событий нет", cq.message.reply_markup);
             await answer("Событий нет");
@@ -354,8 +357,7 @@ export async function handleCallback(cq, ctx, journal) {
 
     // строка focus_view по сообщению с кнопками
     const fvOf = async () =>
-        (await db.select().from(focusView).where(eq(focusView.chatId, chatId)).all())
-            .find(r => r.messageId === cq.message?.message_id);
+        db.select().from(focusView).where(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id)).get();
 
     // события чата записями {n,d,h,m,dd} (персоны + свадьбы);
     // Фильтрация неточных дат — в общих форматтерах tree.cjs.
@@ -364,9 +366,9 @@ export async function handleCallback(cq, ctx, journal) {
     const sexOf = async () => (rows => k => (rows.find(r => r.n + " " + r.d === k) || {}).sex ?? null)
         (await personRows(chatId));
     // Метаданные радиуса без построения списка: часы показываем до обхода родни.
-    const radiusOf = async (key, fvRadius) => {
-        const pairs = await linkPairs(chatId);
-        const spPairs = await focusSpousePairs(chatId);
+    const radiusOf = async (key, fvRadius, source) => {
+        const pairs = source ? source.edges.map(l => [l.parent, l.child]) : await linkPairs(chatId);
+        const spPairs = await focusSpousePairs(chatId, source && flatRowsFrom(source));
         const depth = Math.max(1, focusDepth(pairs, spPairs, key));
         const r = normalizeFocusRadius(fvRadius, depth);
         return [r, pairs, spPairs, depth];
@@ -637,11 +639,13 @@ export async function handleCallback(cq, ctx, journal) {
     if (/^foc[1-5]$/.test(data) || data === "focbell" || data === "foctree" || data === "focflat") {
         const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : await fvOf();
         if (!row || isDatelessView(row)) { await answer("сообщение устарело — ответьте «/» на триггер заново"); return; }
-        const rec = selected ?? await recordOf(chatId, row.pkey);
+        const source = data === 'focbell' ? await fileExport?.bellRows(true) : undefined;
+        const people = source && await personRows(chatId, source);
+        const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey) : await recordOf(chatId, row.pkey));
         if (!rec) { await answer("персона не найдена"); return; }
         const selectRadius = /^foc[1-5]$/.test(data);
         const wantR = selectRadius ? Number(data.slice(3)) : row.radius;
-        const [radius, pairs, spPairs, depth] = await radiusOf(row.pkey, wantR);
+        const [radius, pairs, spPairs, depth] = await radiusOf(row.pkey, wantR, source);
         // xref для единых кнопок 👎/👀 (персона — xref, свадьба — fx fam-пары)
         const fxref = rec.xref ?? rec.fx ?? null;
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
@@ -662,11 +666,14 @@ export async function handleCallback(cq, ctx, journal) {
             if (!(await editWorkText(chatId, cq.message.message_id, head + "\n" + loading, kb))) return;
             let text;
             try {
-                const sex = await sexOf();
+                const sexMap = people && new Map(people.map(r => [r.n + ' ' + r.d, r.sex]));
+                const sex = sexMap ? key => sexMap.get(key) ?? null : await sexOf();
                 const s = await getSettings(chatId);
                 const keys = focusListKeys(pairs, spPairs, row.pkey, radius, sex, true);
-                const body = focusListText(await items(), keys, row.pkey, pairs, spPairs, sex, byFull, mmddToday(), radius, s.fynny)
+                const body = focusListText(people ? [...people, ...await weddingRows(chatId, false, source)] : await items(),
+                    keys, row.pkey, pairs, spPairs, sex, byFull, mmddToday(), radius, s.fynny)
                     || "(в радиусе нет событий)";
+                fileExport?.bellCheck();
                 kb = cardMarkup(focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref), radius);
                 text = focusListMessage(head, body);
             } catch (e) {

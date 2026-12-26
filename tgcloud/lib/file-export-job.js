@@ -19,8 +19,8 @@ const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'
 
 function payloadOf(kind, source) {
     const message = kind === 'message' ? source : source.message;
-    const take = ({ chat, from, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup }) =>
-        ({ chat, from, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup });
+    const take = ({ chat, from, sender_chat, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup }) =>
+        ({ chat, from, sender_chat, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup });
     const payload = take(message);
     if (kind === 'message') {
         if (message.reply_to_message) payload.reply_to_message = take(message.reply_to_message);
@@ -223,7 +223,8 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
                 await journal.checkpoint(`export.files id=${id} file=${index} upload bytes=${bytes.length}`);
                 guardGedcom(deadline);
                 const sent = await api.editMessageMedia({ ...target(file.panel), reply_markup: emptyButtons,
-                    media: { type: 'document', media: new InputFile(bytes, file.name, { type: file.type }), caption: file.caption } });
+                    media: { type: 'document', media: new InputFile(bytes, file.name, { type: file.type }),
+                        ...(file.caption === undefined ? {} : { caption: file.caption }) } });
                 if (sent?.message_id !== file.panel) throw new Error('Unconfirmed document edit');
                 await save(s => ({ ...s, files: { ...s.files, [index]: { ...s.files[index], phase: 'done' } } }));
                 mark(index, 'sent');
@@ -374,7 +375,10 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
             }
             return hasPeople;
         };
-        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, buildFlat, flatFiles,
+        let bellSource;
+        const bellRows = (focused = false) => bellSource ??= readGedcom(chatId, deadline, journal, 'export.bell', focused, !focused);
+        const bellCheck = () => guardGedcom(deadline);
+        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, buildFlat, flatFiles, bellRows, bellCheck,
             file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
         await refresh();
         if (!state.stopping && deferred && built) await enqueue('build');

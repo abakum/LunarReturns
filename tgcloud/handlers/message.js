@@ -15,7 +15,7 @@ import {
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
     editTrigger, hasTree, NOT_FOR_GRAFT,
     chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
-    flatRows, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
+    flatRows, flatRowsFrom, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
@@ -25,7 +25,7 @@ import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 
-async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
+async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal, source) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
         || reply.from.id <= 0 || reply.sender_chat) return null;
     const bot = !!reply.from?.is_bot;
@@ -61,7 +61,7 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
             row.some(b => b.callback_data?.startsWith('dateless:')))) return null;
     }
     if (exact && !bot) return null;
-    const rows = [...await personRows(chatId), ...await weddingRows(chatId, Boolean(cards))];
+    const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, Boolean(cards), source)];
     const hits = conflicts?.replyCandidates(rows, reply.text, bot);
     if (hits?.length > 1) return { conflicts: hits };
     const rec = hits?.[0] ?? (conflicts && / ~(?:p|f):/.test(reply.text ?? '') ? null
@@ -542,6 +542,7 @@ export async function handleMessage(message, ctx, journal) {
         await journal.flush();
     } : undefined;
     const bm = BELL_COMMAND.exec(text);
+    const bellRows = focused => fileExport?.bellRows(focused);
     const scopedCommand = start || text === "/" || exportCommand || bm
         || /^\/links(?:@\S+)?$/i.test(text)
         || text.toLowerCase() === "связи";
@@ -551,7 +552,8 @@ export async function handleMessage(message, ctx, journal) {
     let resolved = null;
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
         await gedcomStage?.('resolve');
-        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal);
+        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
+            bm ? await bellRows(true) : undefined);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
         if (resolved?.d == null) resolved = null;
         if (!resolved) {
@@ -593,27 +595,31 @@ export async function handleMessage(message, ctx, journal) {
     // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
     // отрезаем (целые строки)
     if (bm) {
-        const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, "🔔⏳");
+        const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
         try {
+        const source = await bellRows(Boolean(resolved));
+        if (source) await journal.checkpoint('export.bell.render');
         const radius = Number(bm[1]) || 1;
         if (resolved) {
             const rec = resolved;
             if (rec) {
                 const skey = rec.n + " " + rec.d; // показанный ключ → хранимый
                 // как тап: радиус не глубже имеющихся связей
-                const pairs = await linkPairs(chatId);
-                const spPairs = await focusSpousePairs(chatId);
+                const pairs = source ? source.edges.map(l => [l.parent, l.child]) : await linkPairs(chatId);
+                const spPairs = await focusSpousePairs(chatId, source && flatRowsFrom(source));
                 const r = normalizeFocusRadius(radius, focusDepth(pairs, spPairs, skey, radius), COMMAND_MAX_RADIUS);
-                const sexMap = new Map((await personRows(chatId))
+                const people = await personRows(chatId, source);
+                const sexMap = new Map(people
                     .map(rw => [rw.n + " " + rw.d, rw.sex ?? null]));
                 // уровневый радиус («жизненный»: кровь 1, брак 1, полнокровный
                 // сиблинг 1); супруги — по лимиту слов ярлыка (fynny)
                 const keys = focusListKeys(pairs, spPairs, skey, r,
                     k => sexMap.get(k) ?? null, true);
-                const items = [...await personRows(chatId), ...await weddingRows(chatId)];
+                const items = [...people, ...await weddingRows(chatId, false, source)];
                 const body = focusListText(items, keys, skey, pairs,
                     spPairs, k => sexMap.get(k) ?? null, false, mmddToday(), r, (await getSettings(chatId)).fynny)
                     || "(в радиусе нет событий)";
+                fileExport?.bellCheck();
                 await finish(focusListMessage(focusHead(skey, r, rec.dd, rec.dabt), body));
                 console.log("bell text:", skey, "радиус", r, "chat", chatId);
                 return;
@@ -621,7 +627,8 @@ export async function handleMessage(message, ctx, journal) {
         }
         // как у 🔔 чата: список «от сегодня» одним сообщением — что не
         // влезает, отрезаем (целые строки)
-        const list = await upcomingText(chatId, false, mmddToday());
+        const list = await upcomingText(chatId, false, mmddToday(), source);
+        fileExport?.bellCheck();
         const shownList = cutLines(list || "", 4000);
         await finish(shownList || "Событий нет");
         console.log("bell chat:", (list ? list.split("\n").length : 0) + "->" + shownList.split("\n").length, "строк, chat", chatId);

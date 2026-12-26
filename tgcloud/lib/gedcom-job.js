@@ -17,9 +17,10 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false) {
     const rows = {};
     for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
+        if (eventOnly && kind === 'children') continue;
         await journal.checkpoint(`${stage}.read.${table}`);
         const columns = fields.split(' ').map(name => `${name.replace(/[A-Z]/g, c => '_' + c.toLowerCase())} AS ${name}`).join(',');
         const list = rows[kind] = [];
@@ -41,7 +42,7 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
             after = page.at(-1).id;
         }
     }
-    journal.step(`${stage}.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children.length}`);
+    journal.step(`${stage}.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children?.length ?? 0}`);
     return rows;
 }
 
@@ -112,14 +113,14 @@ export async function sendGedcomBuffer({ key, cursor, chatId, panelId, reserve, 
     await journal.checkpoint('gedcom.read.buffer');
     const bytes = await readExportRecords(key, cursor, deadline,
         parts => parts[0]?.startsWith('0 HEAD\n') && /(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? ''));
-    const caption = reserve ? '🧬 Резерв прежнего древа' : 'Древо чата';
-    const name = reserve ? GEDCOM_BACKUP_NAME : fileBaseOf(caption) + '.ged';
+    const name = reserve ? GEDCOM_BACKUP_NAME : fileBaseOf('Древо чата') + '.ged';
     await journal.checkpoint(`gedcom.upload bytes=${bytes.length}`);
     guardGedcom(deadline);
     await beforeSend();
     guardGedcom(deadline);
     const sent = await api.editMessageMedia({ chat_id: chatId, message_id: panelId, reply_markup: emptyButtons,
-        media: { type: 'document', media: new InputFile(bytes, name, { type: 'text/plain' }), caption } });
+        media: { type: 'document', media: new InputFile(bytes, name, { type: 'text/plain' }),
+            ...(reserve ? { caption: '🧬 Резерв прежнего древа' } : {}) } });
     if (sent?.message_id !== panelId) throw new Error('GEDCOM publication not confirmed');
     journal.step('gedcom.sent');
     return sent.message_id;

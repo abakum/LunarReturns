@@ -138,7 +138,11 @@ if (process.argv[2] === '--run-bundle') {
             assert.notEqual(method, 'sendDocument');
             if (method === 'editMessageMedia') {
                 const doc = params.media.media;
-                if (doc.filename === 'Прежнее древо чата.ged') return { message_id: params.message_id };
+                if (doc.filename === 'Прежнее древо чата.ged') {
+                    assert.equal(params.media.caption, '🧬 Резерв прежнего древа');
+                    return { message_id: params.message_id };
+                }
+                if (doc.filename.endsWith('.ged')) assert.equal(params.media.caption, undefined);
                 const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
                 assert.ok(panel);
                 media.push({ name: doc.filename, id: params.message_id, bytes: doc.bytes });
@@ -401,6 +405,21 @@ if (process.argv[2] === '--run-bundle') {
             assert.doesNotMatch(files.at(-1).ged, /Другой чат/);
             assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.text === 'ged.txt⏳'));
             assert.equal(await db.$count(gedExportPart), 0);
+
+            const bellStart = trace.length;
+            await post({ ...topic, text: '/bell' });
+            await drain();
+            const bell = trace.slice(bellStart).find(row => row.method === 'editMessageText' && /Персона /.test(row.params.text));
+            assert.ok(bell, 'A large /bell publishes its list without reading whole tables');
+            assert.ok(bell.params.text.length <= 4000);
+            assert.doesNotMatch(bell.params.text, /Другой чат/);
+            await tap(777, 'bell');
+            await drain();
+            assert.equal(trace.findLast(row => row.method === 'editMessageText' && /Персона /.test(row.params.text)).params.text, bell.params.text);
+            await post({ ...topic, text: '/bell2', reply_to_message: { chat: topic.chat, from, message_id: 888, text: 'Персона 0 1990-02-07' } });
+            await drain();
+            assert.ok(trace.some(row => row.method === 'editMessageText' && /^\d+ Персона 0 1990-02-07\n/.test(row.params.text)));
+            assert.equal(files.length, count + 1, 'Bell results remain text, not attachments');
 
             const cancelledImport = await offer(documents[0]);
             await runTask(pendingTasks.shift());
@@ -1113,7 +1132,7 @@ if (process.argv[2] === '--run-bundle') {
         const out = run(['dev/tgcloud-check.mjs', '--run-bundle'], { env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') } });
         const cloud = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
 
-        function report(trace) {
+        function report(trace, loading = '🔔⏳') {
             const changes = trace.filter(row => row.method === 'editMessageText').map(row => row.params.text);
             assert.equal(changes[0], 'Событий нет');
             const summary = trace.find(row => row.method === 'sendMessage' && /^✅ древо: персон 3\b/.test(row.params.text))?.params.text;
@@ -1121,10 +1140,10 @@ if (process.argv[2] === '--run-bundle') {
             const list = changes.at(-1);
             assert.doesNotMatch(list, /🔔⏳/u);
             for (const person of names) assert.equal(list.split(person).length - 1, 1, person);
-            assert.equal(trace.filter(row => row.method === 'sendMessage' && row.params.text === '🔔⏳').length, 2);
+            assert.equal(trace.filter(row => row.method === 'sendMessage' && row.params.text === loading).length, 2);
             return { summary, list };
         }
-        const expected = report(cloud);
+        const expected = report(cloud, '🔔');
         for (const platform of ['local', 'wb']) {
             const trace = join(dir, `${platform}.jsonl`);
             const output = run(['dev/repl.mjs', `--${platform}`, '--private', '--fresh'], {
