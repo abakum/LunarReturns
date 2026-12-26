@@ -13,11 +13,14 @@ const approvedAdditions = [
     'ged_import_panel:new table',
     'runtime_journal:new table',
     'import_task_state:new table',
-    'import_task_part:new table',
     'import_task_state.progress:new column',
     'ged_export_job:new table',
     'ged_export_part:new table',
     '*.uq_ged_export_part:new index',
+];
+const approvedDrops = [
+    'import_task_part:drop table', 'ged_drops:drop table',
+    ...['orth', 'islam', 'bud', 'cath', 'jud', 'fynny', 'trim', 'bell'].map(name => `settings.${name}:drop column`),
 ];
 
 export function checkTarget(token, app) {
@@ -33,24 +36,38 @@ export function checkSnapshot(remote, local, count, exact = false) {
 
 export function checkMigration(output, schema, local = false, preview = local, initial = false) {
     const target = local ? 'your local tgcloud/schema.js' : 'the deployed tgcloud/schema.js';
-    if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return;
+    if (output.split('\n').includes(`No schema changes. Database is in sync with ${target}.`)) return 'none';
     assert.ok(preview, 'Cloud database is not in sync after migration');
     const allowed = new Set(approvedAdditions);
     if (initial) {
-        for (const match of schema.matchAll(/\btable\('([\w]+)'/g)) allowed.add(`${match[1]}:new table`);
-        for (const match of schema.matchAll(/\b(?:uniqueIndex|index)\('([\w]+)'/g)) allowed.add(`*.${match[1]}:new index`);
+        for (const match of schema.matchAll(/\btable\('([\w]+)'/g)) {
+            if (!approvedDrops.includes(`${match[1]}:drop table`)) allowed.add(`${match[1]}:new table`);
+        }
+        for (const match of schema.matchAll(/\b(?:uniqueIndex|index)\('([\w]+)'/g)) {
+            if (!approvedDrops.some(drop => drop.endsWith(`.${match[1]}:drop index`))) allowed.add(`*.${match[1]}:new index`);
+        }
     }
     const lines = output.split('\n');
     const brief = lines.findIndex(line => /^Schema out of sync .+ \d+ changes?:$/.test(line));
     const count = Number(lines[brief]?.match(/(\d+) changes?:$/)?.[1]);
     const rows = lines.slice(brief + 1, brief + 1 + count);
     const cards = lines.filter(line => line.startsWith('@@ '));
+    const dropping = rows.some(row => row.startsWith('  ✗  '));
+    const drops = new Set(approvedDrops);
+    if (dropping) {
+        assert.ok(!initial && count > 0 && cards.length === count && rows.length === count && rows.every((row, i) => {
+            const m = /^  ✗  (\w+(?:\.\w+)?)\s+drop (table|column|index)$/.exec(row);
+            return m && cards[i] === `@@ ${m[1]}: drop ${m[2]} @@` && drops.delete(`${m[1]}:drop ${m[2]}`);
+        }) && !lines.some(line => /^\s*action:/i.test(line)), 'Unexpected migration changes; refusing to deploy');
+        return 'drop';
+    }
     assert.ok(count > 0 && cards.length === count && rows.length === count && rows.every((row, i) => {
         const match = /^  \+  (\w+(?:\.\w+)?)\s+new (table|index|column)$/.exec(row);
         if (!match || cards[i] !== `@@ ${match[1]}: new ${match[2]} @@`) return false;
         return allowed.delete(`${match[1]}:new ${match[2]}`)
             || initial && match[2] === 'index' && match[1].includes('.') && allowed.delete(`*.${match[1].split('.')[1]}:new index`);
     }) && !lines.some(line => /^\s*(?:warning:|action:)/i.test(line)), 'Unexpected migration changes; refusing to deploy');
+    return 'add';
 }
 
 export function checkWebhook(output) {
@@ -98,12 +115,24 @@ export function deploy(root = project) {
     };
     const { remote } = fetchSnapshot(false);
     const initial = remote.size === 0 || remote.size === 1 && [starterSchema, schema].includes(remote.get('schema.js'));
-    checkMigration(run('migrate', '--local', '--dry-run'), schema, true, true, initial);
-    run('push', 'schema');
-    checkMigration(run('migrate', '--dry-run'), schema, false, true, initial);
-    run('migrate', '--local', '--safe');
-    checkMigration(run('migrate', '--dry-run'));
-    run('push');
+    const migration = checkMigration(run('migrate', '--local', '--dry-run'), schema, true, true, initial);
+    if (migration === 'drop') {
+        run('push');
+        fetchSnapshot(true);
+        const published = checkMigration(run('migrate', '--dry-run'), schema, false, true);
+        assert.notEqual(published, 'add', 'Unexpected additions after publishing cleanup schema');
+        if (published === 'drop') {
+            assert.equal(checkMigration(run('migrate', '--local', '--dry-run'), schema, true), 'drop');
+            run('migrate', '--local', '--yes');
+        }
+        checkMigration(run('migrate', '--dry-run'));
+    } else {
+        run('push', 'schema');
+        assert.notEqual(checkMigration(run('migrate', '--dry-run'), schema, false, true, initial), 'drop', 'Unexpected destructive migration');
+        run('migrate', '--local', '--safe');
+        checkMigration(run('migrate', '--dry-run'));
+        run('push');
+    }
     const { revision } = fetchSnapshot(true);
     checkWebhook(run('webhook'));
     console.log(`tgcloud deployed: checkout ${sha ?? 'unknown'}, cloud revision ${revision}; schema and webhook in sync`);

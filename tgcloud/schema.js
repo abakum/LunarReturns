@@ -74,15 +74,14 @@ export const edges = table('edges', {
 export const settings = table('settings', {
   chatId: integer('chat_id').primaryKey(),
   config: text('config').notNull().default('{}'),
-  // Keep legacy columns for rollback until the additive migration is verified.
-  orth: integer('orth', { mode: 'boolean' }).default(false),
-  islam: integer('islam', { mode: 'boolean' }).default(false),
-  bud: integer('bud', { mode: 'boolean' }).default(false),
-  cath: integer('cath', { mode: 'boolean' }).default(false),
-  jud: integer('jud', { mode: 'boolean' }).default(false),
-  fynny: integer('fynny', { mode: 'boolean' }).default(false),
-  trim: integer('trim', { mode: 'boolean' }).default(false),
-  bell: integer('bell', { mode: 'boolean' }).default(true), // подписка 🔔 (история; подписки больше нет, дамп всегда)
+  orth: integer('orth', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  islam: integer('islam', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  bud: integer('bud', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  cath: integer('cath', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  jud: integer('jud', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  fynny: integer('fynny', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  trim: integer('trim', { mode: 'boolean' }).default(false).deprecated('Replaced by settings.config'),
+  bell: integer('bell', { mode: 'boolean' }).default(true).deprecated('Replaced by settings.config'),
 });
 
 // дропнутый в чат .ged-файл: ждёт «Да/Нет» на вопрос об импорте
@@ -93,7 +92,7 @@ export const gedDrops = table('ged_drops', {
   fileName: text('file_name').notNull(),
   content: text('content').notNull(),    // сырой текст .ged (UTF-8)
   ts: integer('ts').notNull(),           // epoch ms; старше часа — «файл не найден»
-});
+}).deprecated('Replaced by ged_import_panel and runtime_journal');
 
 export const gedImportPanel = table('ged_import_panel', {
   chatId: integer('chat_id').primaryKey(),
@@ -123,7 +122,7 @@ export const importTaskPart = table('import_task_part', {
   panelId: integer('panel_id').notNull(),
   kind: text('kind').notNull(),
   content: text('content').notNull(),
-});
+}).deprecated('Import writes directly to the tree');
 
 export const gedExportJob = table('ged_export_job', {
   key: text('job_key').primaryKey(),

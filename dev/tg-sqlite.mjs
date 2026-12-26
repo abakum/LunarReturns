@@ -22,7 +22,8 @@ sql.raw = text => fragment(text);
 function column(name, type, boolean = false) {
     return { name, type, boolean, primaryKey({ autoIncrement = false } = {}) {
         this.primary = true; this.autoIncrement = autoIncrement; return this;
-    }, notNull() { this.required = true; return this; }, default(value) { this.initial = value; return this; } };
+    }, notNull() { this.required = true; return this; }, default(value) { this.initial = value; return this; },
+    deprecated() { return this; } };
 }
 export const integer = (name, options) => column(name, 'INTEGER', options?.mode === 'boolean');
 export const text = name => column(name, 'TEXT');
@@ -43,7 +44,7 @@ function columnSql(col) {
 }
 
 export function table(name, cols, extras) {
-    const t = { ...cols, [columns]: cols, [tableName]: quote(name) };
+    const t = { ...cols, [columns]: cols, [tableName]: quote(name), deprecated() { return this; } };
     definitions.set(name, `CREATE TABLE ${t[tableName]} (${Object.values(cols).map(columnSql).join(', ')})`);
     for (const idx of Object.values(extras?.(t) ?? {})) {
         definitions.set(idx.name, `CREATE UNIQUE INDEX ${quote(idx.name)} ON ${t[tableName]} (${columnNames(idx.cols)})`);

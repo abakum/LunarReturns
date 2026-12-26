@@ -62,10 +62,11 @@ if (process.argv[2] === '--run-bundle') {
     const callback = await load('handlers/callback_query.js');
     const importTask = await load('tasks/importTree.js');
     const exportTask = await load('tasks/exportGedcom.js');
-    const pendingTasks = [];
+    const pendingTasks = [], delayed = [];
     let failEnqueue = false;
-    globalThis.__tgdev = { enqueueTask(name, input) {
+    globalThis.__tgdev = { enqueueTask(name, input, options) {
         if (failEnqueue) throw new Error('Queue unavailable');
+        if (options?.delay) delayed.push(options.delay);
         if (name === 'exportGedcom') {
             assert.deepEqual(Object.keys(input).sort(), ['chatId', 'panelId', 'step']);
             pendingTasks.push(input);
@@ -89,10 +90,6 @@ if (process.argv[2] === '--run-bundle') {
         : importTask(input, { task: { name: 'importTree' } });
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
-    if (legacy) {
-        const { gedDrops } = await import(new URL('schema.js', bundle));
-        await db.insert(gedDrops).values({ chatId: chat.id, fromId: from.id, fileName: 'old.ged', content: gedTree, ts: Date.now() }).run();
-    }
     if (errors) {
         const schema = await import(new URL('schema.js', bundle));
         const insert = db.insert.bind(db);
@@ -102,10 +99,6 @@ if (process.argv[2] === '--run-bundle') {
                 ? { onConflictDoNothing() { return this; }, run: async () => { throw new Error('SQLITE_TOOBIG: private SQL and names'); } }
                 : query.values(row) } : query;
         };
-        const select = db.select.bind(db);
-        db.select = (...fields) => !fields.length ? { from: table => table === schema.gedDrops ? {
-            where: () => ({ get: async () => { throw new Error('SQLITE_BUSY: private SQL'); } }),
-        } : select().from(table) } : select(...fields);
     }
     if (largeGedcom) {
         const { eq } = await import('./sdk-mock/db.js');
@@ -119,10 +112,7 @@ if (process.argv[2] === '--run-bundle') {
         const reads = db.all.bind(db);
         db.all = async (sql, params) => {
             const rows = await reads(sql, params);
-            if (sql.includes('FROM ged_export_part')) {
-                assert.ok(rows.length <= 1);
-                assert.ok(new TextEncoder().encode(rows[0]?.content ?? '').length < 384 * 1024);
-            }
+            if (sql.includes('ORDER BY id LIMIT :size')) assert.ok(rows.length <= params[':size'] && params[':size'] <= 256);
             return rows;
         };
         const select = db.select.bind(db);
@@ -131,7 +121,24 @@ if (process.argv[2] === '--run-bundle') {
             return select(...fields).from(table);
         } });
         const files = [];
-        let failure, requestId = 100;
+        let failure, requestId = 100, splitBuild = false;
+        const clock = Date.now;
+        const insert = db.insert.bind(db);
+        db.insert = table => {
+            const query = insert(table);
+            if (table !== gedExportPart) return query;
+            return { values(row) {
+                const stmt = query.values(row);
+                return { onConflictDoUpdate(options) {
+                    const write = stmt.onConflictDoUpdate(options);
+                    return { async run() {
+                        const result = await write.run();
+                        if (splitBuild) Date.now = () => clock() + 8600;
+                        return result;
+                    } };
+                } };
+            } };
+        };
         const topic = { chat: { ...chat, type: 'supergroup' }, message_thread_id: 42 };
         const snapshotSize = () => db.$count(indi, eq(indi.chatId, 1));
         const drain = async () => { while (pendingTasks.length) await runTask(pendingTasks.shift()); };
@@ -174,7 +181,16 @@ if (process.argv[2] === '--run-bundle') {
             await runTask(first);
             await runTask(first);
             assert.equal(pendingTasks.length, 1);
-            await db.update(indi).set({ name: 'Изменено после снимка' }).where(eq(indi.chatId, 1), eq(indi.xref, 'I0')).run();
+            await post({ ...topic, text: 'Изменено во время экспорта 2000-01-01' });
+            assert.match(trace.at(-1).params.text, /Древо чата занято/);
+            await post({ chat: { ...chat, id: 2 }, text: '/hide1' });
+            assert.doesNotMatch(trace.at(-1).params.text, /Древо чата занято/);
+            splitBuild = true;
+            try { await runTask(pendingTasks.shift()); }
+            finally { Date.now = clock; splitBuild = false; }
+            assert.ok(await db.$count(gedExportPart) > 0);
+            assert.equal(files.length, 0);
+            assert.equal(pendingTasks.length, 1);
             await drain();
             const full = files.at(-1).ged;
             const parsed = parseGedcom(full);
@@ -183,7 +199,6 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(parsed.fams.reduce((n, family) => n + family.chil.length, 0), 3600);
             assert.match(full, /Персона 0[\s\S]+личное примечание/);
             assert.doesNotMatch(full, /Другой чат|Изменено после снимка/);
-            await db.update(indi).set({ name: 'Персона 0' }).where(eq(indi.chatId, 1), eq(indi.xref, 'I0')).run();
             await command('/hide1');
             await exportStart();
             await drain();
@@ -212,17 +227,12 @@ if (process.argv[2] === '--run-bundle') {
 
             failure = 'wrong-id';
             const panel = await offer(documents[1]);
-            await drain();
+            while (!delayed.length && pendingTasks.length) await runTask(pendingTasks.shift());
+            assert.ok(delayed.at(-1) >= 9);
             assert.equal(await snapshotSize(), 5000);
-            const recovery = trace.findLast(row => row.method === 'editMessageText' && row.id === panel);
-            const resume = recovery.params.reply_markup.inline_keyboard[0].find(button => button.text === 'Продолжить');
-            assert.ok(resume);
-            await tap(panel, resume.callback_data);
-            assert.match(trace.at(-1).params.text, /Повторите через/);
-            const clock = Date.now;
-            Date.now = () => clock() + 11000;
+            Date.now = () => clock() + 12000;
             failure = undefined;
-            try { await tap(panel, resume.callback_data); await drain(); }
+            try { await drain(); }
             finally { Date.now = clock; }
             assert.equal(await snapshotSize(), 3);
             assert.equal(files.at(-1).ged, full, 'The reserve is complete even under /hide1');
@@ -245,15 +255,11 @@ if (process.argv[2] === '--run-bundle') {
             if (table === fam && failRead) throw new Error('SQLITE_FULL');
             return select(...args).from(table);
         } });
-        const run = db.run.bind(db);
-        db.run = (sql, params) => {
-            if (failRead && sql.startsWith('WITH owner AS')) throw new Error('SQLITE_FULL');
-            return run(sql, params);
-        };
         const clock = Date.now;
         const all = db.all.bind(db);
         db.all = async (sql, params) => {
-            if (expireBuild && params?.[':kind'] === 'people') Date.now = () => clock() + 9001;
+            if (failRead && sql.includes('FROM indi WHERE')) throw new Error('SQLITE_FULL');
+            if (expireBuild && sql.includes('FROM indi WHERE')) Date.now = () => clock() + 9001;
             return all(sql, params);
         };
         const del = db.delete.bind(db);
@@ -270,7 +276,7 @@ if (process.argv[2] === '--run-bundle') {
             trace.push({ method, params });
             if (method === 'getChatMember') return { status: 'member' };
             if (method === 'editMessageMedia') {
-                assert.match(await log(1), /gedcom\.read\.indi[\s\S]+gedcom\.read\.chil[\s\S]+gedcom\.read\.fam[\s\S]+gedcom\.built bytes=\d+[\s\S]+gedcom\.upload bytes=\d+\n$/);
+                assert.match(await log(1), /gedcom\.read\.indi[\s\S]+gedcom\.read\.chil[\s\S]+gedcom\.read\.fam[\s\S]+gedcom\.built from=0 cursor=\d+[\s\S]+gedcom\.upload bytes=\d+\n$/);
                 exportSeen = true;
                 return { message_id: params.message_id };
             }
@@ -284,12 +290,14 @@ if (process.argv[2] === '--run-bundle') {
             failRead = true;
             await command('/gedcom');
             failRead = false;
-            assert.match(await log(1), /ERROR gedcom\.snapshot: SQLITE_FULL/);
+            assert.match(await log(1), /ERROR gedcom\.read\.indi: SQLITE_FULL/);
             expireBuild = true;
             try { await command('/gedcom'); }
             finally { expireBuild = false; Date.now = clock; }
-            assert.match(await log(1), /ERROR gedcom\.read\.indi: timeout/);
-            assert.match(trace.at(-1).params.text, /Не удалось выгрузить/);
+            assert.match(await log(1), /ERROR gedcom\.read\.chil: timeout/);
+            const failure = trace.at(-1).params;
+            assert.match(failure.text, /Не удалось продолжить выгрузку GEDCOM за 9 секунд/);
+            assert.deepEqual(failure.entities, [{ type: 'bot_command', offset: failure.text.indexOf('/gedcom'), length: 7 }]);
             assert.equal(await db.$count(gedExportPart), 0);
             failEnqueue = true;
             try { await command('/gedcom'); } finally { failEnqueue = false; }
@@ -312,10 +320,9 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
         });
     } else if (batches) {
-        const { indi, fam, chil, edges, gedDrops, runtimeJournal, importTaskPart, importTaskState } = await import(new URL('schema.js', bundle));
+        const { indi, fam, chil, edges, runtimeJournal, importTaskPart, importTaskState } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const tables = [indi, fam, chil, edges];
-        const storedLog = id => db.select().from(gedDrops).where(eq(gedDrops.chatId, 2 ** 52 + id)).get();
         const nameAt = i => 'Person ' + i.toString(26).replace(/./g, digit => String.fromCharCode(65 + Number.parseInt(digit, 26)));
         const large = '-Родитель 1920-01-01\n' + Array.from({ length: 5256 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
         let inputText, panel, measuring = false, expectDirectBatches = false, reads = 0;
@@ -331,8 +338,18 @@ if (process.argv[2] === '--run-bundle') {
         };
         let interruptedUpdate = false;
         let familyUpdates = 0;
+        let lastIntent, savedBatches = 0;
         db.update = table => {
             const query = update(table);
+            if (measuring && table === importTaskState) return { set: fields => ({ where(...conditions) {
+                const stmt = query.set(fields).where(...conditions);
+                return { async run() {
+                    const result = await stmt.run();
+                    const pending = JSON.parse(fields.progress ?? '{}').pending;
+                    if (result.rowsAffected === 1 && pending?.kind === 'batch') lastIntent = pending;
+                    return result;
+                } };
+            } }) };
             if (expectDirectBatches && table === fam) familyUpdates++;
             if (!expectDirectBatches || interruptedUpdate || ![indi, chil].includes(table)) return query;
             return { set: fields => ({ where(...conditions) {
@@ -346,16 +363,9 @@ if (process.argv[2] === '--run-bundle') {
             } }) };
         };
         const run = db.run.bind(db);
-        let lastSaved = '', savedBatches = 0;
         const durableSteps = [];
         db.run = async (query, params) => {
-            if (measuring && query.startsWith('INSERT INTO runtime_journal') && /batch=/.test(params[':text']) && savedBatches === 0)
-                assert.equal(await storedLog(30), null, 'Old diagnostics must be cleared with the tree');
             const result = await run(query, params);
-            if (measuring && query.startsWith('INSERT INTO runtime_journal') && /batch=/.test(params[':text'])) {
-                lastSaved = params[':text'];
-                savedBatches++;
-            }
             if (measuring && query.startsWith('INSERT INTO runtime_journal')) durableSteps.push(params[':text']);
             return result;
         };
@@ -377,13 +387,12 @@ if (process.argv[2] === '--run-bundle') {
                 }
                 if (measuring && tables.includes(table)) {
                     assert.ok(Array.isArray(rows));
-                    assert.ok(rows.length <= 50 && rows.length * Object.keys(rows[0]).length <= 900);
+                    assert.ok(rows.length <= 100 && rows.length * Object.keys(rows[0]).length <= 900);
                     const label = labels.get(table);
                     const { number, count } = writes.get(label) ?? { number: 0, count: 0 };
-                    const encoder = new TextEncoder();
-                    const bytes = rows.reduce((sum, row) => sum + encoder.encode(JSON.stringify(row)).length, 0);
-                    assert.ok(lastSaved.includes(`import.write.${label} batch=${number + 1} rows=${rows.length} params=${rows.length * Object.keys(rows[0]).length} data_bytes=${bytes} before=${count}/`),
-                        'The batch parameters must be saved before every insert');
+                    assert.equal(lastIntent?.identities.length, rows.length, 'Save the batch identities before each insert');
+                    lastIntent = null;
+                    savedBatches++;
                     writes.set(label, { number: number + 1, count: count + rows.length });
                 }
                 const statement = query.values(rows);
@@ -405,7 +414,7 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'deleteMessage') return true;
             if (method === 'getChatMember') return { status: 'member' };
             if (measuring && method === 'editMessageText' && params.text.startsWith('✅ древо:'))
-                assert.match(durableSteps.at(-1), /import\.apply\.chart\.done/);
+                assert.match(durableSteps.at(-1), /import\.report/);
             const row = { method, params, messageId: params.message_id ?? trace.length + 101 };
             trace.push(row);
             if (method === 'sendMessage' && params.reply_markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:')) panel = row;
@@ -456,12 +465,10 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(largest.get(indi), 47);
             assert.equal(largest.get(chil), 100);
             assert.equal(largest.get(edges), 100);
-            await db.insert(gedDrops).values({ chatId: 2 ** 52 + 30, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'ДО ИМПОРТА' }).run();
-            await db.insert(gedDrops).values({ chatId: 2 ** 52 + 31, fromId: 1, ts: 1, fileName: 'tgcloud:import-log', content: 'Соседний чат' }).run();
-            // Legacy and new routes both write directly, but use different continuation formats.
-            await db.insert(gedDrops).values({ chatId: 30, fromId: from.id, fileName: 'legacy.ged.txt', content: large, ts: Date.now() }).run();
+            await db.insert(runtimeJournal).values({ chatId: 30, content: 'ДО ИМПОРТА' }).run();
+            await db.insert(runtimeJournal).values({ chatId: 31, content: 'Соседний чат' }).run();
             measuring = true;
-            await deliver(callback, 'callback_query', { id: 'legacy-large', from, data: 'ged:rep', message: { chat: { id: 30, type: 'private' }, message_id: 123 } });
+            await importFile('ged.txt', large, 30);
             measuring = false;
             const [people, families, children, links] = await snapshot(30);
             assert.equal(people.length, 5257);
@@ -473,7 +480,7 @@ if (process.argv[2] === '--run-bundle') {
             const totalBatches = [...writes.values()].reduce((sum, batch) => sum + batch.number, 0);
             assert.ok(totalBatches < 400);
             assert.equal(savedBatches, totalBatches);
-            const doneSteps = ['import.write.done', 'import.apply.chart.done', 'import.done'];
+            const doneSteps = ['import.write.done', 'import.report', 'import.done'];
             const positions = doneSteps.map(step => durableSteps.findIndex(text => text.includes(`ms ${step}\n`) || text.includes(`ms ${step} `)));
             assert.ok(positions[0] >= 0 && positions[0] < positions[1] && positions[1] < positions[2]);
             assert.ok(!trace.some(row => row.params.document?.filename === 'log.txt' || row.params.text?.includes('import.clear')));
@@ -484,7 +491,7 @@ if (process.argv[2] === '--run-bundle') {
             const { document, caption } = trace.at(-1).params;
             assert.equal(document.filename, 'log.txt');
             assert.match(caption, /indi \| 20 \| 5257 \| \d+/);
-            assert.match(caption, /ged_drops \| 5 \| 0 \| 0/);
+            assert.doesNotMatch(caption, /ged_drops/);
             assert.match(caption, /runtime_journal \| 2 \| 1 \| \d+/);
             const content = new TextDecoder().decode(document.bytes);
             const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
@@ -492,11 +499,10 @@ if (process.argv[2] === '--run-bundle') {
             assert.doesNotMatch(newImportLog.content, /message\.start|import\.pending\.ready/);
             assert.match(newImportLog.content, /phase=prepare[\s\S]+phase=backup[\s\S]+phase=clear[\s\S]+phase=write[\s\S]+import\.report/);
             assert.doesNotMatch(newImportLog.content, /import\.apply\.chart/);
-            assert.match(content, /import\.write\.persons written=47\/5257/);
-            assert.match(content, /import\.done persons=5257 families=1 children=5256/);
-            assert.match(content, /import\.write\.done[\s\S]+import\.apply\.chart\.done[\s\S]+import\.done/);
+            assert.match(content, /import\.write\.indi cursor=47 rows=47/);
+            assert.match(content, /import\.done\n/);
+            assert.match(content, /import\.write\.done[\s\S]+import\.report[\s\S]+import\.done/);
             assert.doesNotMatch(content, /Родитель|Person |ДО ИМПОРТА|Соседний чат/);
-            assert.equal((await storedLog(31)).content, 'Соседний чат');
             await post({ chat: { id: 31, type: 'private' }, text: '/log' });
             assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Соседний чат');
             await command('/log');
@@ -515,13 +521,9 @@ if (process.argv[2] === '--run-bundle') {
         const longText = `${tree}\n${('# проверка ' + 'x'.repeat(80) + '\r\n').repeat(24000)}-Хвост 1985-01-01\r\n`;
         const large = new TextEncoder().encode(longText);
         let mode, pendingRace;
-        const { gedDrops, gedImportPanel, indi, importTaskState, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { gedImportPanel, indi, importTaskState, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const insert = db.insert.bind(db);
-        await insert(gedDrops).values({ chatId: chat.id, fileName: 'old.ged.txt', content: '-Старая заявка 1940-01-01', fromId: from.id, ts: Date.now() }).run();
-        const remove = db.delete.bind(db);
-        db.delete = table => table === gedDrops && mode === 'no-legacy-clear'
-            ? { where: () => ({ run: async () => { throw new Error('SQLITE_BUSY'); } }) } : remove(table);
         db.insert = table => {
             const query = insert(table);
             if (table === indi && mode === 'no-apply') return {
@@ -559,7 +561,6 @@ if (process.argv[2] === '--run-bundle') {
                 };
                 return statement;
             } };
-            assert.notEqual(table, gedDrops, 'New imports must not store the file body');
             if (table === gedImportPanel) {
                 const values = query.values;
                 query.values = row => {
@@ -635,14 +636,8 @@ if (process.argv[2] === '--run-bundle') {
             await offer();
             assert.equal(await pending(), null);
             let panel;
-            mode = 'no-legacy-clear';
-            const retained = await offer();
-            const start = trace.length;
-            await assert.rejects(tap(retained), /SQLITE_BUSY/);
-            assert.ok(!trace.slice(start).some(row => row.filename?.endsWith('-old.ged')));
-            assert.equal((await pending()).panelId, retained.messageId);
             await deliver(callback, 'callback_query', { id: 'old', from, data: 'ged:rep', message: { chat, message_id: 25 } });
-            assert.equal(trace.at(-1).text, 'запрос устарел или недоступен');
+            assert.match(trace.at(-1).text, /Перешлите файл/);
             const before = trace.filter(row => row.method === 'getFileContent').length;
             mode = undefined;
             const first = await offer();
@@ -695,6 +690,8 @@ if (process.argv[2] === '--run-bundle') {
             await tap(panel, 1, false);
             const stoppedDuringBackup = trace.at(-1);
             pendingRace = () => stop(stoppedDuringBackup);
+            await runTask(pendingTasks.shift());
+            await runTask(pendingTasks.shift());
             await runTask(pendingTasks.shift());
             await runTask(pendingTasks.shift());
             assert.equal((await pending()).panelId, panel.messageId);
@@ -815,7 +812,6 @@ if (process.argv[2] === '--run-bundle') {
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
                 assert.deepEqual(await people(), expected);
             }
-            assert.equal(await db.select().from(gedDrops).where(eq(gedDrops.chatId, chat.id)).get(), null);
         });
     } else await withBotApi(async (method, params) => {
         const messageId = params.message_id ?? 101 + trace.length;
@@ -850,8 +846,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap(promptFor(3), 'wrong-user', { id: 99 });
             assert.equal(trace.filter(row => row.method === 'getFileContent').length, 0);
             await Promise.all([tap(promptFor(3), 'fail-download-3'), tap(promptFor(4), 'fail-download-4')]);
-            await assert.rejects(deliver(callback, 'callback_query', { id: 'failed-callback', from, data: 'ged:rep',
-                message: { chat, message_id: 25 } }), /SQLITE_BUSY/);
+            await deliver(callback, 'callback_query', { id: 'failed-callback', from, data: 'ged:rep', message: { chat, message_id: 25 } });
             await post({ document: { file_id: 'txt', file_name: 'ignored.txt' } });
             return;
         }
@@ -1017,7 +1012,6 @@ if (process.argv[2] === '--run-bundle') {
         assert.equal(run.status, 0, run.stderr);
         const trace = JSON.parse(run.stdout.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
         assert.ok(trace.some(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === 'failed-callback' && row.params.text));
-        assert.match(run.stderr, /import\.pending\.read: SQLITE_BUSY/);
         assert.match(run.stderr, /import\.panel\.save: SQLITE_TOOBIG/);
         assert.match(run.stderr, /import\.download: code=400/);
         assert.doesNotMatch(run.stderr, /private|Tester|Галина|file_id|token/);
@@ -1049,16 +1043,16 @@ if (process.argv[2] === '--run-bundle') {
         assert.equal(trace.filter(row => row.filename === 'log.txt').length, 1, 'Only explicit /log sends a journal');
     });
 
-    test('built tgcloud consumes a pre-upgrade import once without downloading it again', t => {
+    test('built tgcloud rejects pre-upgrade import buttons without reading obsolete storage', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-legacy-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
         const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--legacy'], {
             cwd: repo, encoding: 'utf8', timeout: 30000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         const trace = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
-        assert.equal(trace.filter(row => row.method === 'editMessageText' && /^✅ древо:/.test(row.params.text)).length, 1);
+        assert.equal(trace.filter(row => row.method === 'editMessageText' && /^✅ древо:/.test(row.params.text)).length, 0);
         assert.ok(trace.some(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === 'stale'
-            && /файл не найден/.test(row.params.text)));
+            && /Перешлите файл/.test(row.params.text)));
         assert.ok(!trace.some(row => row.method === 'getFileContent'));
     });
 
@@ -1113,10 +1107,11 @@ if (process.argv[2] === '--run-bundle') {
         mkdirSync(join(dir, '.tgcloud'));
         cpSync(bundle, join(dir, 'tgcloud'), { recursive: true });
         let revision = 1, modules = { schema: starterSchema }, migrated = false, synced = true, migrationStatus = 'warning';
-        let race = false, drift = false, unexpectedMigration = false;
+        let race = false, drift = false, unexpectedMigration = false, cleanup = false;
         const writes = [];
         const changes = () => unexpectedMigration ? [{ kind: 'drop_table', table: 'indi', status: 'bad', sql: 'DROP TABLE indi' }]
-            : migrated ? [] : [{ kind: 'create_table', table: 'indi', status: migrationStatus,
+            : migrated ? [] : cleanup ? [{ kind: 'drop_table', table: 'ged_drops', status: 'warning', sql: 'DROP TABLE ged_drops' }]
+            : [{ kind: 'create_table', table: 'indi', status: migrationStatus,
             sql: 'CREATE TABLE indi (id INTEGER)' }];
         const server = createServer(async (req, res) => {
             const chunks = [];
@@ -1189,13 +1184,25 @@ if (process.argv[2] === '--run-bundle') {
         drift = true;
         // Fetch observes a change before and again after the push; the final comparison must fail.
         await assert.rejects(run(), /Published cloud modules do not match/);
+        drift = false;
+        cleanup = true;
+        migrated = false;
+        modules['handlers/message'] = 'Previous handlers';
+        const start = writes.length;
+        await run();
+        assert.equal(writes[start][0], 'deploy');
+        assert.ok(writes[start][2].includes('handlers/message'));
+        assert.deepEqual(writes[start + 1], ['migrate', ['drop_table:ged_drops']]);
     });
 
     test('guarded migrations allow only the expected new table or an already synchronized schema', () => {
         const schema = readFileSync(new URL('schema.js', bundle), 'utf8');
-        const continuation = 'Schema out of sync — 2 changes:\n  +  import_task_part   new table\n  +  import_task_state.progress   new column\n\n@@ import_task_part: new table @@\n@@ import_task_state.progress: new column @@';
+        const continuation = 'Schema out of sync — 2 changes:\n  +  ged_export_job   new table\n  +  import_task_state.progress   new column\n\n@@ ged_export_job: new table @@\n@@ import_task_state.progress: new column @@';
         assert.doesNotThrow(() => checkMigration(continuation, schema, true));
         assert.throws(() => checkMigration(continuation.replaceAll('import_task_state.progress', 'settings.config'), schema, true), /Unexpected/);
+        const cleanup = 'Schema out of sync — 2 changes:\n  ✗  import_task_part  drop table\n  ✗  settings.orth  drop column\n\n@@ import_task_part: drop table @@\n@@ settings.orth: drop column @@\n  Warning: data will be removed';
+        assert.equal(checkMigration(cleanup, schema, true), 'drop');
+        assert.throws(() => checkMigration(cleanup.replaceAll('settings.orth', 'settings.config'), schema, true), /Unexpected/);
         for (const table of ['ged_import_panel', 'runtime_journal', 'import_task_state']) {
             const output = `Schema out of sync — 1 change:\n  +  ${table}   new table\n\n@@ ${table}: new table @@`;
             assert.doesNotThrow(() => checkMigration(output, schema, true));

@@ -6,12 +6,18 @@ import { cloudImportPanels } from '../lib/import-panel.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { downloadDoc } from '../handlers/message.js';
 import { importTaskStatus, releaseImportTask, setImportTaskStatus } from '../lib/import-task-state.js';
+import { withChatGate } from '../lib/chat-gate.js';
 
 export default withUpdateLog('task', async (input, _ctx, journal) => {
     const { chatId, panelId, sourceId, threadId, noticeId } = input;
     if (!Number.isSafeInteger(chatId) || !chatId || !Number.isSafeInteger(panelId) || panelId <= 0
         || !Number.isSafeInteger(sourceId) || sourceId <= 0) return;
     if (input.step !== undefined) return runImportContinuation(input, journal);
+    return withChatGate(chatId, `legacy-import:${panelId}`, () => journal.step('import.chat.busy'),
+        () => runLegacyImport(input, journal));
+});
+
+async function runLegacyImport({ chatId, panelId, sourceId, threadId, noticeId }, journal) {
     const target = { chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}) };
     const emptyMarkup = { inline_keyboard: [] };
     const notify = text => api.sendMessage({ ...target, text,
@@ -81,8 +87,6 @@ export default withUpdateLog('task', async (input, _ctx, journal) => {
     try {
         await journal.checkpoint('import.settings');
         if ((await getSettings(chatId)).trim) trimImport(parsed);
-        await journal.checkpoint('import.legacy.clear');
-        await cloudImportPanels.clearLegacy(chatId);
         if (await stopped()) return;
         await journal.checkpoint('import.panel.consume');
         if (!await cloudImportPanels.remove(chatId, panelId, sourceId)) { journal.step('import.panel.stale'); return; }
@@ -134,4 +138,4 @@ export default withUpdateLog('task', async (input, _ctx, journal) => {
         throw error;
     }
     }
-});
+}

@@ -1,5 +1,5 @@
 import { api } from 'sdk';
-import { appendRuntimeLog, clearLegacyImportLog } from './runtime-journal.js';
+import { appendRuntimeLog } from './runtime-journal.js';
 
 function errorCode(error) {
     const code = error?.code;
@@ -56,10 +56,6 @@ export function withUpdateLog(kind, handle) {
                     await appendRuntimeLog(chatId, `[${callId}]\n` + buffer, reset);
                     buffer = '';
                 } catch (error) { console.error('tgcloud runtime log storage:', errorCode(error)); }
-            },
-            async clear() {
-                try { await clearLegacyImportLog(chatId); }
-                catch (error) { journal.error('import.log.clear', error); }
             },
         };
         record(`${new Date(started).toISOString()} ${kind}.start`);

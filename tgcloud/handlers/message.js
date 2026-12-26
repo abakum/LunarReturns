@@ -22,6 +22,7 @@ import { cloudImportPanels } from '../lib/import-panel.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
 import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
+import { withChatGate } from '../lib/chat-gate.js';
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -288,7 +289,17 @@ async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journa
     }
 }
 
-export default withUpdateLog('message', async function (message, ctx, journal) {
+export default withUpdateLog('message', async (message, ctx, journal) => {
+    const text = (message.text || '').trim();
+    if (ctx?.local || /^\/log(?:@\w+)?$/i.test(text)
+        || !message.reply_to_message && TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase() === 'gedcom')
+        return handleMessage(message, ctx, journal);
+    return withChatGate(message.chat.id, message.message_id, () => api.sendMessage({ chat_id: message.chat.id,
+        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
+        text: 'Древо чата занято. Повторите после завершения операции.' }), () => handleMessage(message, ctx, journal));
+});
+
+async function handleMessage(message, ctx, journal) {
     const chatId = message.chat.id;
     const text = (message.text || "").trim();
     const local = ctx?.local;
@@ -398,12 +409,6 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
                 return;
             }
             throw error;
-        }
-        if (!local) {
-            journal?.step('import.legacy.clear');
-            try {
-                await cloudImportPanels.clearLegacy(chatId);
-            } catch (error) { journal?.error('import.legacy.clear', error); }
         }
         for (const { panel: old } of replaced) await removePanel(old);
         journal?.step('import.pending.ready');
@@ -904,4 +909,4 @@ export default withUpdateLog('message', async function (message, ctx, journal) {
         await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards, journal);
         console.log("record:", rec.n, rec.d, "xref", rec.xref, "chat", chatId);
     }
-});
+}

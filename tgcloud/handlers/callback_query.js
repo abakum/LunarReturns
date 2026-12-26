@@ -1,6 +1,6 @@
 import { api, db, InputFile, tasks } from 'sdk';
 import { and, eq } from 'sdk/db';
-import { gedDrops, focusView } from '../schema.js';
+import { focusView } from '../schema.js';
 import { jubileeText } from '../lib/text.js';
 import { normalizeFocusRadius, focusListMessage } from '../lib/tree.cjs';
 import { parseGedcom, parseTree, trimImport } from '../lib/parse.cjs';
@@ -23,11 +23,21 @@ import { downloadDoc, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { stopGedcomExport } from '../tasks/exportGedcom.js';
-import { forgetGedcom, reserveKey } from '../lib/gedcom-job.js';
+import { withChatGate } from '../lib/chat-gate.js';
+import { deleteGedcomBuffer, reserveBufferKey } from '../lib/gedcom-job.js';
 import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importRecoveryMarkup,
     importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 
-export default withUpdateLog('callback_query', async function (cq, ctx, journal) {
+export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
+    if (ctx?.local || cq.message?.chat?.id == null || cq.data === 'gedexport:stop' || /^job:stop:/.test(cq.data ?? ''))
+        return handleCallback(cq, ctx, journal);
+    return withChatGate(cq.message.chat.id, cq.id, async () => {
+        await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Древо чата занято. Повторите позже.' });
+        journal.answered();
+    }, () => handleCallback(cq, ctx, journal));
+});
+
+async function handleCallback(cq, ctx, journal) {
     const chatId = cq.message?.chat?.id;
     const localDelete = ctx?.local?.deletions;
     const deleteTap = localDelete && /^del:(yes|no)(?::([a-f0-9]{24}))?$/.exec(cq.data || '');
@@ -79,7 +89,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await answer(status === 'cancelled' ? 'импорт остановлен' : status === 'requested' ? 'остановка запрошена' : 'запрос устарел или недоступен');
             if (status === 'cancelled') {
                 if (state.reservePhase && !state.backup) {
-                    await forgetGedcom(reserveKey(chatId, panelId, attempt));
+                    await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
                     if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
                 }
                 await updateImportPanel(panelId, state.cleared ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.',
@@ -97,7 +107,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             await cloudImportPanels.remove(chatId, panelId, state.input.sourceId);
             await answer('не добавлено');
             if (state.reservePhase && !state.backup) {
-                await forgetGedcom(reserveKey(chatId, panelId, attempt)).catch(error => journal.error('import.backup.cleanup', error));
+                await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
                 if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
             }
             await updateImportPanel(panelId, 'Импорт закрыт.', { inline_keyboard: [] });
@@ -115,11 +125,11 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const progress = { ...state, attempt: input.attempt, input, step: input.step, started: Date.now(), stop: false,
             ...(action === 'yes' ? { phase: 'prepare', cursor: 0, dots: 0, lastDot: 0, noDots: false,
                 backup: state.cleared ? state.backup : undefined, backupPanel: undefined, reservePhase: undefined,
-                reserveRetryAt: undefined, reserveDots: undefined, reserveDotAt: undefined, reserveNoDots: undefined, input } : {}) };
+                 reserveRetryAt: undefined, reserveCursor: undefined, input } : {}) };
         if (!await advanceImportTask(job, 'queued', progress)) { await answer('запрос устарел или недоступен'); return; }
         await answer(action === 'yes' ? 'идёт замена древа…' : 'продолжаю импорт…');
         if (action === 'yes' && state.reservePhase && !state.backup) {
-            await forgetGedcom(reserveKey(chatId, panelId, attempt)).catch(error => journal.error('import.backup.cleanup', error));
+            await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
             if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
         }
         await queueImport(input, progress, action === 'yes');
@@ -693,7 +703,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
         const emptyMarkup = { inline_keyboard: [] };
         const [, action, id] = importAction || [null, deferred[1] === 'yes' ? 'rep' : 'ign', deferred[2]];
         const panels = local?.importPanels ?? cloudImportPanels;
-        let row, parsed, partial = false;
+        let row, parsed;
         if (deferred) {
             const panel = cq.message;
             const source = Number(id);
@@ -720,30 +730,8 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }
             row = { fileName: pending.name, content: pending.text };
         } else {
-            journal?.step('import.panel.read');
-            if (await cloudImportPanels.current(chatId)) { await answer('запрос устарел или недоступен'); return; }
-            journal?.step('import.pending.read');
-            row = await db.select().from(gedDrops).where(eq(gedDrops.chatId, chatId)).get();
-            partial = row?.ts < 0;
-            if (id ? !partial || !row.fileName.startsWith(id + ':') : partial) {
-                await answer('запрос устарел или недоступен');
-                return;
-            }
-            if (!row || Date.now() - Math.abs(row.ts) > GED_TTL) {
-                if (row) await cloudImportPanels.consumeLegacy(chatId, row);
-                await answer("файл не найден — перешлите .ged заново");
-                return;
-            }
-            if (cq.message.chat.type !== "private" && row.fromId !== cq.from?.id) {
-                await answer("только отправивший файл");
-                return;
-            }
-            journal?.step('import.pending.delete');
-            if (!await cloudImportPanels.consumeLegacy(chatId, row)) { await answer('запрос устарел или недоступен'); return; }
-            if (partial) {
-                row.fileName = row.fileName.slice(id.length + 1);
-                journal?.step('import.partial', new TextEncoder().encode(row.content).byteLength);
-            }
+            await answer('Запрос устарел. Перешлите файл заново.');
+            return;
         }
         const consumePanel = async () => {
             try {
@@ -766,11 +754,7 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
             }
         };
         const removeRequest = async () => {
-            if (!local) {
-                journal?.step('import.legacy.clear');
-                await cloudImportPanels.clearLegacy(chatId);
-                journal?.step('import.panel.consume');
-            }
+            if (!local) journal?.step('import.panel.consume');
             return panels.remove(chatId, cq.message.message_id, Number(id));
         };
         // ответ сразу: callback_query короткоживущий, замена большого древа
@@ -953,4 +937,4 @@ export default withUpdateLog('callback_query', async function (cq, ctx, journal)
     }
 
     await answer();
-});
+}

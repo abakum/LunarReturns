@@ -6,11 +6,14 @@ import { db, table, integer, text, boolean, json, index, uniqueIndex, check, sql
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 const transport = new AsyncLocalStorage();
+const taskQueue = new AsyncLocalStorage();
 export const withBotApi = (call, run) => transport.run(call, run);
+export const withTaskQueue = (enqueue, run) => taskQueue.run(enqueue, run);
 export const tasks = {
-    async enqueue(name, input) {
-        if (!globalThis.__tgdev?.enqueueTask) throw new Error('Task queue unavailable in SDK mock');
-        await globalThis.__tgdev.enqueueTask(name, JSON.parse(JSON.stringify(input)));
+    async enqueue(name, input, options) {
+        const enqueue = taskQueue.getStore() ?? globalThis.__tgdev?.enqueueTask;
+        if (!enqueue) throw new Error('Task queue unavailable in SDK mock');
+        await enqueue(name, JSON.parse(JSON.stringify(input)), options);
     },
 };
 

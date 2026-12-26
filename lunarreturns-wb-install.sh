@@ -49,13 +49,14 @@ fi
 app=/usr/local/lib/lunarreturns-wb
 install -d -o root -g root -m 755 "$app" "$app/tgcloud" "$app/dev" "$app/node_modules/sdk"
 install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcloud/"
-cp -R -- tgcloud/handlers tgcloud/lib "$app/tgcloud/"
+cp -R -- tgcloud/handlers tgcloud/lib tgcloud/tasks "$app/tgcloud/"
 install -o root -g root -m 644 dev/polling-handlers.mjs "$app/dev/"
 install -d -o root -g root -m 755 "$app/runtime"
 install -o root -g root -m 644 runtime/*.cjs "$app/runtime/"
 install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"
 install -o root -g root -m 644 dev/tg-sqlite.mjs "$app/node_modules/sdk/db.js"
 install -o root -g root -m 644 lunarreturns-wb.js "$app/lunarreturns-wb.js"
+"$node_bin" --input-type=module -e 'await import(process.argv[1])' "$app/dev/polling-handlers.mjs"
 sed "s|@NODE@|$node_bin|g" lunarreturns-wb.service.in > "/etc/systemd/system/$unit"
 systemctl daemon-reload
 systemctl enable "$unit"

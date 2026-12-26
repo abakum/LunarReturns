@@ -1056,7 +1056,6 @@ export async function confirmPair(chatId, link, cand) {
 // очистить древо чата (замена при импорте; настройки остаются)
 export async function clearChatTree(chatId, journal, deleteStage) {
     await journal?.checkpoint?.('import.clear.start');
-    await journal?.clear();
     await deleteStage?.('clear.views');
     await clearDatelessViews(chatId);
     await deleteStage?.('clear.indi');
@@ -1352,7 +1351,13 @@ export function splitText(text, MAX = 4000) {
 // у бездатных половин ключа нет, и семьи разных жён одного мужа сливаться
 // не должны). keys — необязательный набор персон: фрагмент только по ним (для
 // сообщений-связей)
-export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace, rows) {
+export async function gedcomText(...args) {
+    const records = [];
+    for await (const record of gedcomRecords(...args)) records.push(record);
+    return records.join('\n');
+}
+
+async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace, rows) {
     const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     const gdate = d => { const [y, mo, dd] = d.split("-").map(Number); return dd + " " + MON[mo - 1] + " " + y; };
     // хвост-метка заглушки «Имя ~xref» живёт в БД для уникальности ключей
@@ -1480,10 +1485,13 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
         for (const st of f.kstubs) addStub(st);
     }
     const fidOf = new Map(fams.map(f => [f, f.xref]));
-    const out = ["0 HEAD", "1 SOUR LunarReturns", "1 GEDC", "2 VERS 5.5.1", "2 FORM LINEAGE-LINKED", "1 CHAR UTF-8"];
+    const record = lines => {
+        const text = lines.join('\n');
+        return privacy ? redactGedcom(text, privacy) : text;
+    };
+    yield '0 HEAD\n1 SOUR LunarReturns\n1 GEDC\n2 VERS 5.5.1\n2 FORM LINEAGE-LINKED\n1 CHAR UTF-8';
     for (const r of persons) {
-        const start = out.length;
-        out.push("0 @" + idOf.get(r.xref) + "@ INDI");
+        const out = ["0 @" + idOf.get(r.xref) + "@ INDI"];
         out.push("1 NAME " + cleanName(r.n));
         if (r.sex) out.push("1 SEX " + r.sex);
         out.push("1 BIRT", "2 DATE " + gdateAbt(r.d, r.abt));
@@ -1497,7 +1505,7 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
             if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
             if (r.dp) out.push("2 PLAC " + r.dp);
         }
-        out.push(...gedNoteLines(r.note, true, out, start));
+        out.push(...gedNoteLines(r.note, true, out));
         for (const f of fams) {
             if (f.chd.some(c => c.x === r.xref)) {
                 out.push("1 FAMC @" + fidOf.get(f) + "@");
@@ -1505,11 +1513,11 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
             }
             if (f.par.some(p => p.x === r.xref)) out.push("1 FAMS @" + fidOf.get(f) + "@");
         }
+        yield record(out);
     }
     // заглушки (бездатные супруги/дети): имя + пол + смерть/место, если известны
     for (const [x, st] of stubInfo) {
-        const start = out.length;
-        out.push("0 @" + stubId.get(x) + "@ INDI");
+        const out = ["0 @" + stubId.get(x) + "@ INDI"];
         out.push("1 NAME " + cleanName(st.name));
         if (st.sex) out.push("1 SEX " + st.sex);
         if (st.plac) out.push('1 BIRT', '2 PLAC ' + st.plac);
@@ -1522,15 +1530,15 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
             if (r.dsrcH !== undefined) out.push("3 TIME " + String(r.dsrcH).padStart(2, "0") + ":" + String(r.dsrcM).padStart(2, "0"));
             if (st.dp) out.push("2 PLAC " + st.dp);
         }
-        out.push(...gedNoteLines(st.note, true, out, start));
+        out.push(...gedNoteLines(st.note, true, out));
         for (const f of fams) {
             if (f.stubs.some(s => s.xref === x)) out.push("1 FAMS @" + fidOf.get(f) + "@");
             if (f.kstubs.some(s => s.xref === x)) out.push("1 FAMC @" + fidOf.get(f) + "@");
         }
+        yield record(out);
     }
     for (const f of fams) {
-        const start = out.length;
-        out.push("0 @" + fidOf.get(f) + "@ FAM");
+        const out = ["0 @" + fidOf.get(f) + "@ FAM"];
         // Family slots are independent of SEX.
         const all = [
             ...f.par.map(p => ({ ref: p.x, role: p.role })),
@@ -1552,11 +1560,10 @@ export async function gedcomText(chatId, keys, privacy = null, snapshot = keys?.
             else out.push('1 DIV Y');
             if (f.div.plac) out.push("2 PLAC " + f.div.plac);
         }
-        out.push(...gedNoteLines(f.fnote, false, out, start));
+        out.push(...gedNoteLines(f.fnote, false, out));
+        yield record(out);
     }
-    out.push("0 TRLR");
-    const ged = out.join("\n");
-    return privacy ? redactGedcom(ged, privacy) : ged;
+    yield '0 TRLR';
 }
 
 // ============================== РОДОСЛОВНАЯ РОСПИСЬ -+=: вывод ==============================
@@ -1627,9 +1634,9 @@ function flatRowsFrom(source) {
     return snapshot;
 }
 
-export function snapshotGedcom(chatId, rows, hide) {
+export function snapshotGedcomRecords(chatId, rows, hide) {
     const snapshot = hide ? flatRowsFrom(rows) : undefined;
-    return gedcomText(chatId, undefined, snapshot ? exportPrivacy(snapshot) : null, snapshot, undefined, rows);
+    return gedcomRecords(chatId, undefined, snapshot ? exportPrivacy(snapshot) : null, snapshot, undefined, rows);
 }
 
 // метка росписи РАДИУСА (chatFlatText по keys — .ged.txt третьего прицепа 🧬):
