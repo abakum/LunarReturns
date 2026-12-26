@@ -1485,6 +1485,21 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
         for (const st of f.kstubs) addStub(st);
     }
     const fidOf = new Map(fams.map(f => [f, f.xref]));
+    const personLinks = new Map(), stubLinks = new Map();
+    const addLink = (links, xref, ...lines) => {
+        if (!links.has(xref)) links.set(xref, []);
+        links.get(xref).push(...lines);
+    };
+    for (const f of fams) {
+        const ref = '@' + fidOf.get(f) + '@';
+        for (const x of new Set(f.chd.map(c => c.x))) {
+            addLink(personLinks, x, '1 FAMC ' + ref);
+            if (adoptedOf.get(x) === f.xref) addLink(personLinks, x, '1 ADOP', '2 FAMC ' + ref);
+        }
+        for (const x of new Set(f.par.map(p => p.x))) addLink(personLinks, x, '1 FAMS ' + ref);
+        for (const x of new Set(f.stubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMS ' + ref);
+        for (const x of new Set(f.kstubs.map(s => s.xref))) addLink(stubLinks, x, '1 FAMC ' + ref);
+    }
     const record = lines => {
         const text = lines.join('\n');
         return privacy ? redactGedcom(text, privacy) : text;
@@ -1506,13 +1521,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
             if (r.dp) out.push("2 PLAC " + r.dp);
         }
         out.push(...gedNoteLines(r.note, true, out));
-        for (const f of fams) {
-            if (f.chd.some(c => c.x === r.xref)) {
-                out.push("1 FAMC @" + fidOf.get(f) + "@");
-                if (adoptedOf.get(r.xref) === f.xref) out.push("1 ADOP", "2 FAMC @" + fidOf.get(f) + "@");
-            }
-            if (f.par.some(p => p.x === r.xref)) out.push("1 FAMS @" + fidOf.get(f) + "@");
-        }
+        for (const line of personLinks.get(r.xref) ?? []) out.push(line);
         yield record(out);
     }
     // заглушки (бездатные супруги/дети): имя + пол + смерть/место, если известны
@@ -1531,10 +1540,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
             if (st.dp) out.push("2 PLAC " + st.dp);
         }
         out.push(...gedNoteLines(st.note, true, out));
-        for (const f of fams) {
-            if (f.stubs.some(s => s.xref === x)) out.push("1 FAMS @" + fidOf.get(f) + "@");
-            if (f.kstubs.some(s => s.xref === x)) out.push("1 FAMC @" + fidOf.get(f) + "@");
-        }
+        for (const line of stubLinks.get(x) ?? []) out.push(line);
         yield record(out);
     }
     for (const f of fams) {

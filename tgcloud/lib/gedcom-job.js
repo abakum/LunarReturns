@@ -61,7 +61,9 @@ export async function appendGedcom({ key, cursor = 0, rows, chatId, hide, deadli
         block = [];
         bytes = 0;
     };
+    let first = true;
     outer: for await (const text of snapshotGedcomRecords(chatId, rows, hide)) {
+        if (first) { first = false; await journal.checkpoint('gedcom.serialize'); }
         for (const line of text.split('\n')) {
             if (seen < cursor) {
                 if (Date.now() >= cutoff) { done = false; break outer; }

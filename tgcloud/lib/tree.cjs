@@ -419,17 +419,23 @@ function eventListText(rows, byFullDate = false, mmddNow = "") {
 // как страховка. Связь: семья g, где половина f — ребёнок, идёт перед f;
 // сторонние семьи и циклы — в прежнем порядке (стабильно).
 function famsByGenerations(fams, halvesOf, kidsOf) {
-    const parentFams = f => {
-        const hs = halvesOf(f), out = [];
-        for (const g of fams)
-            if (g !== f && !out.includes(g) && kidsOf(g).some(c => hs.includes(c))) out.push(g);
-        return out;
-    };
+    const familiesOfChild = new Map();
+    for (const f of fams) for (const child of kidsOf(f)) {
+        if (!familiesOfChild.has(child)) familiesOfChild.set(child, new Set());
+        familiesOfChild.get(child).add(f);
+    }
+    const parents = new Map(fams.map(f => {
+        const dependencies = new Set();
+        for (const half of halvesOf(f)) for (const parent of familiesOfChild.get(half) ?? []) {
+            if (parent !== f) dependencies.add(parent);
+        }
+        return [f, [...dependencies]];
+    }));
     const done = new Set(), out = [];
     while (out.length < fams.length) {
         let step = false;
         for (const f of fams)
-            if (!done.has(f) && parentFams(f).every(g => done.has(g))) {
+            if (!done.has(f) && parents.get(f).every(g => done.has(g))) {
                 done.add(f); out.push(f); step = true;
             }
         if (!step) break;

@@ -19,6 +19,8 @@ export async function queueGedcomExport(message, journal) {
     let queued = false, panelId;
     try {
         if (await importBlocksEdit(chatId)) return await api.sendMessage({ ...target, text: busy });
+        journal.step('export.gedcom.command');
+        await journal.flush(true);
         ({ message_id: panelId } = await api.sendMessage({ ...target, text: '⏳', reply_markup: markup }));
         if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('GEDCOM panel not confirmed');
         state = { ...state, panelId, queued: true };
@@ -37,7 +39,15 @@ export async function queueGedcomExport(message, journal) {
 export async function stopGedcomExport(chatId, panelId, user, answer, journal) {
     const row = await readGate(chatId);
     const state = JSON.parse(row?.progress ?? '{}');
-    if (state.status !== 'export' || state.panelId !== panelId || row.expires <= Date.now()) return answer('Запрос устарел или недоступен');
+    if (state.status !== 'export' || state.panelId !== panelId || row.expires <= Date.now()) {
+        await answer('Запрос устарел или недоступен');
+        try { await api.editMessageReplyMarkup({ chat_id: chatId, message_id: panelId, reply_markup: emptyButtons }); }
+        catch (error) {
+            if (!missingWorkMessage(error) && !/message is not modified/i.test(error?.description ?? error?.message ?? ''))
+                journal.error('gedcom.cancel.stale', error);
+        }
+        return;
+    }
     if (state.fromId !== user) return answer('Только инициатор операции');
     if (state.publishing) return answer('Файл уже отправляется');
     const cancelled = await updateGate(row, { ...state, status: 'cancelled' });
@@ -88,19 +98,31 @@ export default withUpdateLog('task', async ({ chatId, panelId, step }, _ctx, jou
         const current = await readGate(chatId);
         if (current?.progress !== row.progress || current.expires <= Date.now()) throw new Error('GEDCOM export superseded');
     };
+    const point = async () => {
+        const now = Date.now();
+        if (state.noDots || now - (state.lastDot ?? -Infinity) < 5000 || now >= deadline - 500) return;
+        const dots = Math.min(4000, (state.dots ?? 0) + 1);
+        if (!await save({ dots, lastDot: now })) return;
+        try { await api.editMessageText({ ...target, text: '⏳' + '.'.repeat(dots), reply_markup: markup }); }
+        catch (error) {
+            journal.error('gedcom.progress', error);
+            await save({ noDots: true });
+        }
+    };
     try {
         if (step === 0) {
             const { hide } = await getSettings(chatId);
             return await next({ phase: 'build', hide, cursor: 0 });
         }
         if (state.phase !== 'publish') {
+            await point();
             const rows = await readGedcom(chatId, deadline, journal);
             if (!rows.children.length && !rows.families.some(f => f.husb != null || f.wife != null)) {
                 if (await save({ status: 'done' })) await show('связей пока нет');
                 return;
             }
             const result = await appendGedcom({ key, rows, chatId, hide: state.hide, cursor: state.cursor,
-                deadline, beforeWrite: owned, journal });
+                deadline, beforeWrite: async () => { await owned(); await point(); }, journal });
             return await next({ cursor: result.cursor, phase: result.done ? 'publish' : 'build' });
         }
         try {

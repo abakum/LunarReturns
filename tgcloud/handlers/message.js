@@ -319,7 +319,6 @@ async function handleMessage(message, ctx, journal) {
     if (removeGedcom) {
         const target = { chat_id: chatId, ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) };
         const trace = async stage => { journal.step('delete.command.' + stage); await journal.flush(); };
-        await trace('permissions');
         if (removeGedcom[1] && removeGedcom[1].toLowerCase() !== (await api.getMe()).username?.toLowerCase()) return;
         if (!await chatAdmin(message.chat, message.from?.id, journal)) {
             journal.step('delete.command.denied');
@@ -327,6 +326,8 @@ async function handleMessage(message, ctx, journal) {
             return;
         }
         if (await editBlocked()) return;
+        journal.step('delete.command.permissions');
+        await journal.flush(true);
         try { await clearChatTree(chatId, undefined, trace); }
         catch (error) {
             journal.error(null, error);
@@ -372,6 +373,7 @@ async function handleMessage(message, ctx, journal) {
         const source = message.message_id;
         local?.importLog('panel', { source });
         journal?.step('import.panel.read');
+        if (!local && !await importBlocksEdit(chatId)) await journal.flush(true);
         const previous = !local && await cloudImportPanels.current(chatId);
         const removePanel = async old => {
             try {
@@ -518,6 +520,10 @@ async function handleMessage(message, ctx, journal) {
     if (!local && exportCommand?.[1].toLowerCase() === 'gedcom' && !message.reply_to_message) {
         await queueGedcomExport(message, journal);
         return;
+    }
+    if (journal && exportCommand?.[1].toLowerCase() === 'gedcom' && !await importBlocksEdit(chatId)) {
+        journal.step('export.gedcom.command');
+        await journal.flush(true);
     }
     const gedcomStage = journal && exportCommand?.[1].toLowerCase() === 'gedcom' ? async stage => {
         journal.step('export.gedcom.' + stage);

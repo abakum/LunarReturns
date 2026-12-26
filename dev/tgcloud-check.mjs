@@ -121,7 +121,7 @@ if (process.argv[2] === '--run-bundle') {
             return select(...fields).from(table);
         } });
         const files = [];
-        let failure, requestId = 100, splitBuild = false;
+        let failure, requestId = 100, splitBuild = false, rejectDots = false;
         const clock = Date.now;
         const insert = db.insert.bind(db);
         db.insert = table => {
@@ -157,6 +157,8 @@ if (process.argv[2] === '--run-bundle') {
             const id = params.message_id ?? ++requestId;
             trace.push({ method, params, id });
             if (method === 'getFileContent') return new TextEncoder().encode(params === 'ged' ? gedTree : tree);
+            if (rejectDots && method === 'editMessageText' && /^⏳\.+$/.test(params.text))
+                throw new BotApiError('Too many requests', 429);
             if (method === 'editMessageMedia') {
                 const panel = trace.find(row => row.method === 'sendMessage' && row.id === id);
                 assert.equal(panel.params.message_thread_id, 42);
@@ -176,7 +178,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(trace.at(-1).params.text, '⏳');
                 return trace.at(-1).id;
             };
-            await exportStart();
+            const firstPanel = await exportStart();
             const first = pendingTasks.shift();
             await runTask(first);
             await runTask(first);
@@ -192,6 +194,8 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(files.length, 0);
             assert.equal(pendingTasks.length, 1);
             await drain();
+            assert.ok(trace.some(row => row.id === firstPanel && row.params.text === '⏳.'
+                && row.params.reply_markup.inline_keyboard[0][0].callback_data === 'gedexport:stop'));
             const full = files.at(-1).ged;
             const parsed = parseGedcom(full);
             assert.equal(parsed.indis.length, 5000);
@@ -200,13 +204,21 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(full, /Персона 0[\s\S]+личное примечание/);
             assert.doesNotMatch(full, /Другой чат|Изменено после снимка/);
             await command('/hide1');
-            await exportStart();
+            rejectDots = true;
+            const privatePanel = await exportStart();
             await drain();
+            rejectDots = false;
+            assert.equal(trace.filter(row => row.id === privatePanel && /^⏳\.+$/.test(row.params.text)).length, 1);
             assert.doesNotMatch(files.at(-1).ged, /личное примечание|7 FEB 1990/);
             assert.equal(parseGedcom(files.at(-1).ged).indis.length, 5000);
 
             const cancelled = await exportStart();
             await runTask(pendingTasks.shift());
+            await tap(firstPanel, 'gedexport:stop');
+            assert.deepEqual(trace.slice(-2).map(row => row.method), ['answerCallbackQuery', 'editMessageReplyMarkup']);
+            assert.equal(trace.at(-1).id, firstPanel);
+            assert.deepEqual(trace.at(-1).params.reply_markup.inline_keyboard, []);
+            assert.equal(await db.$count(gedExportJob), 1);
             await tap(cancelled, 'gedexport:stop', { id: 42 });
             assert.equal(trace.at(-1).params.text, 'Только инициатор операции');
             await tap(cancelled, 'gedexport:stop');
@@ -291,10 +303,12 @@ if (process.argv[2] === '--run-bundle') {
             await command('/gedcom');
             failRead = false;
             assert.match(await log(1), /ERROR gedcom\.read\.indi: SQLITE_FULL/);
+            assert.doesNotMatch(await log(1), /gedcom\.sent/);
             expireBuild = true;
             try { await command('/gedcom'); }
             finally { expireBuild = false; Date.now = clock; }
             assert.match(await log(1), /ERROR gedcom\.read\.chil: timeout/);
+            assert.doesNotMatch(await log(1), /SQLITE_FULL/);
             const failure = trace.at(-1).params;
             assert.match(failure.text, /Не удалось продолжить выгрузку GEDCOM за 9 секунд/);
             assert.deepEqual(failure.entities, [{ type: 'bot_command', offset: failure.text.indexOf('/gedcom'), length: 7 }]);
@@ -318,6 +332,7 @@ if (process.argv[2] === '--run-bundle') {
             await command('/rm gedcom');
             assert.equal(await db.$count(indi), 0);
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
+            assert.doesNotMatch(await log(1), /gedcom\.read|SQLITE_BUSY/);
         });
     } else if (batches) {
         const { indi, fam, chil, edges, runtimeJournal, importTaskPart, importTaskState } = await import(new URL('schema.js', bundle));
