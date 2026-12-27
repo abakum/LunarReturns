@@ -804,8 +804,7 @@ if (process.argv[2] === '--run-bundle') {
             const { document, caption } = trace.at(-1).params;
             assert.equal(document.filename, 'log.txt');
             assert.match(caption, /indi \| 20 \| 5257 \| \d+/);
-            assert.doesNotMatch(caption, /ged_drops/);
-            assert.match(caption, /runtime_journal \| 2 \| 1 \| \d+/);
+            assert.doesNotMatch(caption, /ged_drops|runtime_journal/);
             const content = new TextDecoder().decode(document.bytes);
             const newImportLog = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 20)).get();
             assert.match(newImportLog.content, /callback_query\.start[\s\S]+import\.confirmed[\s\S]+import\.task\.start/);
