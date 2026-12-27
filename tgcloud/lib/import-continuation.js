@@ -420,7 +420,7 @@ export default async function runImportContinuation(input, journal) {
             try { await checkStop(); }
             catch (stop) { if (stop === stopped) return; throw stop; }
         }
-        if (!completed && await current()) await stopOrFail('failed', '💥 Импорт не завершён. Подробности: /log.');
+        if (!completed && await current()) await stopOrFail('failed', '💥 Импорт не завершён. Подробности: / → 🗑️.');
         throw error;
     } finally {
         await settlePoint();

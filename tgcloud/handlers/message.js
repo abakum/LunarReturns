@@ -9,18 +9,17 @@ import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch
 import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
     CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch } from '../lib/text.cjs';
 import {
-    helpText, startMarkup, chatAdmin, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
+    helpText, startMarkup, chatAdmin, canDeleteChatTree, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
     recordOf, recordShownOf, recordByXref, replaceWithGedcom, clearChatTree,
     linkPairs, personRows, weddingRows, sendGedcom, sendViewer, sendPdf, focusHead, focusMarkup,
     focusListKeys, focusSpousePairs, focusDepth, focusListText, mmddToday, upcomingText, upsertPerson, applyTree, cutAndGraft, treeReport,
     editTrigger, hasTree, NOT_FOR_GRAFT,
-    chatFlatText, flatSearch, sendFlatPack, flatHitKey, searchHead, cutLines,
+    chatFlatText, flatSearch, sendFlatDocument, flatHitKey, searchHead, cutLines, missingWorkMessage,
     flatRows, flatRowsFrom, sendDatelessView, isDatelessView, startWork, deleteEventCascade, deleteDatelessPerson,
 } from '../lib/bot.js';
 import { withUpdateLog } from '../lib/update-log.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
-import { importDbStats, readRuntimeLog } from '../lib/runtime-journal.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
@@ -295,10 +294,10 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
     const format = TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase();
     const toggle = CHAT_SWITCH_COMMAND.exec(text);
     if (!ctx?.local && !message.document && !(toggle && !message.reply_to_message) &&
-        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/links(?:@\S+)?$|^связи$/i.test(text)))
+        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/(?:links|csv)(?:@\S+)?$|^связи$/i.test(text)))
         return queueFileExport('message', message, format, journal);
-    if (ctx?.local || /^\/log(?:@\w+)?$/i.test(text)
-        || !message.reply_to_message && TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase() === 'gedcom')
+    if (ctx?.local || !message.reply_to_message && !message.document
+        && (format === 'gedcom' || /^\/(?:start(?:@\w+)?)?$/i.test(text)))
         return handleMessage(message, ctx, journal);
     const first = text.split(/\r?\n/).find(line => line.trim() && !line.trimStart().startsWith('#'));
     const busy = () => api.sendMessage({ chat_id: message.chat.id,
@@ -344,37 +343,12 @@ export async function handleMessage(message, ctx, journal) {
         catch (error) {
             journal.error(null, error);
             await journal.flush();
-            await api.sendMessage({ ...target, text: 'Не удалось завершить очистку древа. Подробности: /log.' });
+            await api.sendMessage({ ...target, text: 'Не удалось завершить очистку древа. Подробности: / → 🗑️.' });
             return;
         }
         await trace('report');
         await api.sendMessage({ ...target, text: 'Древо чата удалено.' });
         journal.step('delete.command.done');
-        return;
-    }
-
-    if (!local && /^\/log(?:@\w+)?$/i.test(text)) {
-        const target = { chat_id: chatId,
-            ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
-            ...(message.message_id > 0 ? { reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } } : {}) };
-        // In groups, avoid responding to commands explicitly addressed to a different bot.
-        if (text.includes('@') && text.split('@')[1].toLowerCase() !== (await api.getMe()).username?.toLowerCase()) return;
-        if (!await chatAdmin(message.chat, message.from?.id, journal)) {
-            await api.sendMessage({ ...target, text: 'Журнал доступен только администраторам чата.' });
-            return;
-        }
-        let log, stats;
-        try { log = await readRuntimeLog(chatId); }
-        catch (error) { journal?.error('log.read', error); log = 'Не удалось прочитать журнал.\n'; }
-        try {
-            const rows = await importDbStats(chatId);
-            stats = ['База текущего чата: таблица | полей | строк | байт текста',
-                ...rows.map(row => `${row.name} | ${row.fields} | ${row.row_count} | ${row.text_bytes}`),
-                'Байты текста не включают служебные данные, числа и индексы SQLite.'].join('\n');
-        } catch (error) { journal?.error('log.stats', error); stats = 'Не удалось получить статистику БД.'; }
-        await api.sendDocument({ ...target, document: new InputFile(new TextEncoder().encode(log || 'Журнала пока нет.\n'),
-            'log.txt', { type: 'text/plain' }), caption: stats,
-        });
         return;
     }
 
@@ -519,7 +493,7 @@ export async function handleMessage(message, ctx, journal) {
         const key = chatSwitch[1].toLowerCase(), enabled = chatSwitch[2] === '1';
         if (!message.reply_to_message) {
             await patchSetting(chatId, key, enabled);
-            await api.sendMessage({ chat_id: chatId, text: chatSwitchText(key, enabled) });
+            await api.sendMessage({ chat_id: chatId, text: chatSwitchText(enabled) });
             return;
         }
         if (!enabled) {
@@ -543,9 +517,9 @@ export async function handleMessage(message, ctx, journal) {
     } : undefined;
     const bm = BELL_COMMAND.exec(text);
     const bellRows = focused => fileExport?.bellRows(focused);
-    const scopedCommand = start || text === "/" || exportCommand || bm
-        || /^\/links(?:@\S+)?$/i.test(text)
-        || text.toLowerCase() === "связи";
+    const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text)?.[1].toLowerCase()
+        ?? (text.toLowerCase() === 'связи' ? 'links' : null);
+    const scopedCommand = start || text === "/" || exportCommand || bm || flatCommand;
     const searchInput = /^\//.test(text.split(/\r?\n/).find(l => l.trim() && !l.trimStart().startsWith('#')) || "");
     const anchorInput = !searchInput && (text.split(/\r?\n/).some(l => /^\s*[-+=]/.test(l))
         || (text.split(/\r?\n/).length === 1 && parseTrigger(text)));
@@ -577,10 +551,12 @@ export async function handleMessage(message, ctx, journal) {
                 return;
             }
         }
-        const admin = await chatAdmin(message.chat, message.from?.id, journal);
+        const canDelete = await canDeleteChatTree(message.chat, message.from?.id, journal);
+        const settings = await getSettings(chatId);
         await api.sendMessage({
-            chat_id: chatId, text: helpText(await getSettings(chatId), Boolean(local)),
-            reply_markup: startMarkup(message.chat, admin, chatId, await getSettings(chatId), Boolean(local)),
+            chat_id: chatId, text: helpText(settings, Boolean(local)),
+            ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
+            reply_markup: startMarkup(message.chat, canDelete, chatId, settings),
         });
         return;
     }
@@ -591,15 +567,29 @@ export async function handleMessage(message, ctx, journal) {
         return;
     }
 
-    // /bellN (в ответ на триггер): список родни в радиусе N — как тап 🔔 на
-    // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
-    // отрезаем (целые строки)
-    if (bm) {
+    const format = exportCommand?.[1].toLowerCase() ?? (bm ? 'bell' : flatCommand);
+    if (format) {
+        const reply = message.reply_to_message;
+        const radius = flatCommand ? 1 : bm ? Number(bm[1]) || 1 : ((!exportCommand?.[2] && resolved?.cardRadius)
+            || exportReplyRadius(exportCommand?.[2], reply?.from?.is_bot ? reply.text : null));
+        return runExportAction(format, message, resolved, radius, ctx, journal, gedcomStage);
+    }
+
+    return handleTreeInput(message, ctx, journal, { chatId, text, resolved, conflicts, searchInput, reply, replyTo, editBlocked, eventRows, listConflicts });
+}
+
+export async function runExportAction(format, message, resolved, radius, ctx, journal, gedcomStage) {
+    const chatId = message.chat.id;
+    const local = ctx?.local;
+    const fileExport = ctx?.fileExport;
+    const bellRows = focused => fileExport?.bellRows(focused);
+    const report = text => api.sendMessage({ chat_id: chatId, text,
+        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
+    if (format === 'bell') {
         const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
         try {
         const source = await bellRows(Boolean(resolved));
         if (source) await journal.checkpoint('export.bell.render');
-        const radius = Number(bm[1]) || 1;
         if (resolved) {
             const rec = resolved;
             if (rec) {
@@ -644,18 +634,15 @@ export async function handleMessage(message, ctx, journal) {
         }
     }
 
-    if (exportCommand) {
-        const format = exportCommand[1].toLowerCase();
+    if (format !== 'links' && format !== 'csv') {
         try {
-        const reply = message.reply_to_message;
-        const radius = !exportCommand[2] && resolved?.cardRadius || exportReplyRadius(exportCommand[2], reply?.from?.is_bot ? reply.text : null);
         if (resolved) {
             await gedcomStage?.('focus.persons');
             const rows = await personRows(chatId);
             const skey = resolved.n + ' ' + resolved.d;
             const hero = rows.find(r => r.n + ' ' + r.d === skey);
             if (!hero && format !== 'gedcom') {
-                await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
+                await report(REPLY_TARGET_ERROR);
                 return;
             }
             await gedcomStage?.('focus.links');
@@ -679,7 +666,7 @@ export async function handleMessage(message, ctx, journal) {
         await gedcomStage?.('check');
         if (!(await hasTree(chatId, gedcomStage))) {
             await gedcomStage?.('empty');
-            await api.sendMessage({ chat_id: chatId, text: "связей пока нет" });
+            await report('связей пока нет');
             return;
         }
         if (format === 'epub' || format === 'html') {
@@ -695,25 +682,25 @@ export async function handleMessage(message, ctx, journal) {
         } catch (e) {
             journal?.error(gedcomStage ? null : 'export', e);
             console.error('tree export:', e.message);
-            await api.sendMessage({ chat_id: chatId, text: 'Не удалось подготовить файл.' });
+            await report('Не удалось подготовить файл.');
             return;
         }
     }
 
-    // «/links» / «связи» (как в VK): роспись ВЕТВИ героя — как «-+=» на фокусе
-    // (>4000 — файлом .ged.txt); без reply — роспись древа
-    // чата. Листинг сообщений-связей не восстановлен (листинг был одноразовым)
-    if (/^\/links(?:@\S+)?$/i.test(text) || text.toLowerCase() === "связи") {
-        let key = null, head = "";
-        if (resolved) {
-            const rec = resolved;
-            if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
-        }
-        await sendFlatPack(chatId, key, head, message, null, local, journal, fileExport);
-        console.log("links flat pack:", key || "chat", "chat", chatId);
-        return;
+    const key = resolved ? resolved.n + ' ' + resolved.d : null;
+    const head = key ? focusHead(key, radius, resolved.dd, resolved.dabt) : '';
+    try {
+        await sendFlatDocument(chatId, resolved?.xref ? { xref: resolved.xref } : key, head,
+            { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format === 'csv');
+    } catch (error) {
+        if (missingWorkMessage(error)) return;
+        journal?.error('export.' + format, error);
+        await report('Не удалось подготовить файл.');
     }
+}
 
+async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, conflicts, searchInput, reply, replyTo, editBlocked, eventRows, listConflicts }) {
+    const local = ctx?.local;
     // сообщение-гедком → ЗАМЕНА древа (до разбора триггеров); не пустой чат —
     // сначала автоматический резерв прежнего древа файлом
     const g = parseGedcom(text);

@@ -64,7 +64,7 @@ test('large flat replacement writes the same tree in VK, local TG and WB', { tim
 
 test('VK does not move an ID-bound confirmation onto a fallback message', async t => {
     const { sent, trace, dbPath } = await run(t, 'vk', 'Анна 1970-01-07\n/\n/4 1\n', { LR_PARITY_CONFIRM_FAIL: '1' });
-    assert.ok(trace.some(row => row.method === 'messages.edit' && row.params.message.startsWith('Удалить все события чата?')));
+    assert.ok(trace.some(row => row.method === 'messages.edit' && row.params.message.endsWith('Удалить всё древо чата?')));
     assert.ok(sent('Не удалось открыть подтверждение.'));
     const fallback = trace.find(row => row.method === 'messages.send' && row.params.message.startsWith('Не удалось открыть подтверждение.'));
     assert.equal(fallback.params.keyboard, undefined);
@@ -76,7 +76,7 @@ test('VK does not move an ID-bound confirmation onto a fallback message', async 
 });
 
 test('VK reports a failed delete even when the group keyboard was removed', async t => {
-    const { sent, call } = await run(t, 'vk', '/\n/2 4\n', { LR_PARITY_DELETE_FAIL: '1' }, 2000000001);
+    const { sent, call } = await run(t, 'vk', '/\n/2 8\n', { LR_PARITY_DELETE_FAIL: '1' }, 2000000001);
     const toast = call(['messages.sendMessageEventAnswer'], ({ params }) => /Закрываю/.test(params.event_data));
     const edit = call(['messages.edit'], ({ params }) => JSON.parse(params.keyboard ?? '{}').buttons?.length === 0);
     const deletion = call(['messages.delete'], () => true);
@@ -239,20 +239,22 @@ for (const platform of Object.keys(platforms)) {
     });
 
     test(`${platform}: empty bell keeps the help panel and does not change settings`, async t => {
-        const { sent, trace, dbPath } = await run(t, platform, '/\n/2 2\n');
+        const { sent, trace, dbPath } = await run(t, platform, platform === 'vk' ? '/\n/2 2\n/2 7\n' : '/\n/2 8\n');
         const panel = sent('Отправьте событие');
         const callbacks = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method));
-        assert.equal(callbacks.length, 1);
-        assert.match(callbacks[0].params.event_data ?? callbacks[0].params.text, /событий нет/i);
-        assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
-            && [panel.message_id, panel.global_id].includes(Number(row.params.message_id ?? row.params.conversation_message_id))));
+        assert.equal(callbacks.length, platform === 'vk' ? 2 : 1);
+        assert.ok(callbacks.every(({ params }) => (params.event_data ?? params.text).trim()));
+        if (platform !== 'vk') assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
+            && [panel.message_id, panel.global_id].includes(Number(row.params.message_id ?? row.params.conversation_message_id))
+            && !(row.params.message ?? row.params.text).startsWith('Отправьте событие')));
+        assert.ok(trace.some(row => (row.params?.message ?? row.params?.text) === 'Событий нет'));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try { assert.equal(db.prepare('SELECT count(*) AS n FROM settings').get().n, 0); }
         finally { db.close(); }
     });
 
     test(`${platform}: close acknowledges before deletion and reports API refusal`, async t => {
-        const { sent, call } = await run(t, platform, '/\n/2 10\n', { LR_PARITY_DELETE_FAIL: '1' });
+        const { sent, call } = await run(t, platform, `/\n/2 ${platform === 'vk' ? 8 : 14}\n`, { LR_PARITY_DELETE_FAIL: '1' });
         const toast = call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) => /Закрываю/.test(params.event_data ?? params.text));
         const deletion = call(['messages.delete', 'deleteMessage'], ({ params }) =>
             Number(params.conversation_message_ids ?? params.message_id) === sent('Отправьте событие').message_id);
@@ -261,14 +263,13 @@ for (const platform of Object.keys(platforms)) {
     });
 
     test(`${platform}: empty chat export acknowledges once before updating the panel`, async t => {
-        const { sent, trace, call } = await run(t, platform, '/\n/2 3\n');
+        const { trace, call } = await run(t, platform, platform === 'vk' ? '/\n/2 2\n/2 2\n' : '/\n/2 3\n');
         const toasts = ['messages.sendMessageEventAnswer', 'answerCallbackQuery'];
-        const toast = call(toasts, ({ params }) => /роспись древа чата/.test(params.event_data ?? params.text));
+        const toast = call(toasts, ({ params }) => /выгрузк/i.test(params.event_data ?? params.text));
         const result = call(['messages.edit', 'editMessageText'], ({ params }) =>
-            Number(params.conversation_message_id ?? params.message_id) === sent('Отправьте событие').message_id
-            && (params.message ?? params.text).includes('(древо пусто)'));
+            /связей пока нет|древо пусто/i.test(params.message ?? params.text));
         assert.ok(toast >= 0 && result > toast);
-        assert.equal(trace.filter(row => toasts.includes(row.method)).length, 1);
+        assert.equal(trace.filter(row => toasts.includes(row.method)).length, platform === 'vk' ? 2 : 1);
         assert.ok(!trace.some(row => row.file || row.method === 'upload'));
     });
 
@@ -344,7 +345,8 @@ for (const platform of Object.keys(platforms)) {
 
     test(`${platform}: focused bell uses the selected radius without changing subscriptions`, async t => {
         const { trace, dbPath } = await run(t, platform,
-            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n/6 1\n/6 4\n');
+            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n/6 1\n'
+                + (platform === 'vk' ? '/6 3\n/6 7\n' : '/6 10\n'));
         const list = trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method))
             .map(row => row.params.message ?? row.params.text ?? '').find(text => /^2 Анна 1950-01-07\n/.test(text) && text.includes('Вера'));
         assert.ok(list);
@@ -379,60 +381,50 @@ for (const platform of Object.keys(platforms)) {
         try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 2); } finally { db.close(); }
     });
 
-    test(`${platform}: DNA exports distinguish chat scope from focus and flat branch`, async t => {
+    test(`${platform}: standalone exports distinguish chat scope, focus and full branch`, async t => {
+        const focus = platform === 'vk' ? 9 : 8;
         const { trace, dbPath } = await run(t, platform,
-            '-Анна 1970-01-07\\n--Борис 2000-01-07\nПосторонний 1960-01-07\n/gedcom1\n/\n/8 3\n!wait-dna\n/Анна\n/11 4\n!wait-dna\n/11 5\n');
+            `-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/gedcom\n/Анна\n>${focus} /gedcom1\n>${focus} /csv\n>${focus} /links\n`);
         const ged = trace.filter(row => row.base64 && /\.ged(?:"|$)/.test(row.file ?? row.body ?? ''))
             .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
         assert.equal(ged.length, 2);
         assert.match(ged[0], /1 NAME Посторонний/);
         assert.match(ged[1], /1 NAME Анна/);
-        assert.doesNotMatch(ged[1], /1 NAME Посторонний/);
-        const branch = trace.filter(row => row.base64 && /\.ged\.txt(?:"|$)/.test(row.file ?? row.body ?? ''))
+        assert.doesNotMatch(ged[1], /1 NAME (?:Посторонний|Вера)/);
+        const branch = trace.filter(row => row.base64 && /\.ged\.csv(?:"|$)/.test(row.file ?? row.body ?? ''))
             .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
-        assert.ok([...branch, ...trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method))
-            .map(row => row.params.text ?? row.params.message ?? '')].some(text =>
+        assert.equal(branch.length, 1);
+        assert.match(branch[0], /Анна[\s\S]*Борис[\s\S]*Вера/);
+        assert.doesNotMatch(branch[0], /Посторонний/);
+        assert.ok(trace.filter(row => ['messages.edit', 'editMessageText'].includes(row.method))
+            .map(row => row.params.text ?? row.params.message ?? '').some(text =>
             /^-Анна/m.test(text) && /^--Борис/m.test(text) && !text.includes('Посторонний')));
         const db = new DatabaseSync(dbPath, { readOnly: true });
-        try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 3); }
+        try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi').get().n, 4); }
         finally { db.close(); }
     });
 
-    test(`${platform}: an explicit HTML refusal preserves the successful GEDCOM export`, async t => {
-        const { trace, sent, call } = await run(t, platform,
-            '-Анна 1970-01-07\\n--Борис 2000-01-07\n/gedcom1\n/html1\n/\n/8 3\n!wait-dna\n',
-            { LR_PARITY_EXPORT_REJECT: '1' });
-        const panel = sent('Отправьте событие');
-        const ged = call(['messages.edit', 'editMessageMedia'], ({ params, file }) =>
-            params.attachment && Number(params.conversation_message_id) === panel.message_id || /\.ged$/.test(file ?? ''));
-        const refused = trace.findIndex(row => row.method === 'export_rejected');
-        const report = call(['messages.edit', 'editMessageText'], ({ params }) =>
-            /Не удалось выложить файлы:[\s\S]*HTML/.test(params.message ?? params.text));
-        assert.ok(ged >= 0 && ged < refused && refused < report);
-        assert.equal(trace.filter(row => row.method === 'export_rejected').length, 1);
-        assert.ok(!trace.some(({ method }) => ['messages.delete', 'deleteMessage'].includes(method)));
-        if (platform === 'vk') assert.equal(trace[report].params.attachment, trace[ged].params.attachment);
-    });
-
-    test(`${platform}: cancelling DNA during HTML upload does not republish attachments`, async t => {
-        const { trace, sent } = await run(t, platform,
-            '-Анна 1970-01-07\\n--Борис 2000-01-07\n/gedcom1\n/html1\n/\n/8 3\n!wait-dna\n',
-            { LR_PARITY_EXPORT_CANCEL: '1' });
-        const panel = sent('Отправьте событие');
-        const first = trace.findIndex(row => row.method === 'messages.edit' && row.params.attachment
-            && Number(row.params.conversation_message_id) === panel.message_id || row.method === 'editMessageMedia' && /\.ged$/.test(row.file ?? ''));
-        const abort = trace.findIndex(row => row.method === 'export_aborted');
-        assert.ok(first >= 0 && abort > first);
-        assert.ok(trace.some(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
-            && Object.values(row.params).includes('parity-export-cancel') && /отмен/i.test(row.params.event_data ?? row.params.text)));
-        assert.ok(!trace.slice(abort + 1).some(row => row.method === 'editMessageMedia' || row.method === 'upload'));
-        if (platform === 'vk') {
-            assert.ok(trace.some(row => row.method === 'messages.edit' && row.params.message === 'Выгрузка отменена.'
-                && row.params.attachment === trace[first].params.attachment));
-            assert.ok(!trace.some(row => row.method === 'messages.delete'));
-        } else {
-            const gedId = Number(trace[first].params.message_id);
-            assert.ok(!trace.some(row => row.method === 'deleteMessage' && row.params.message_id === gedId));
+    test(`${platform}: slash menu links and CSV buttons follow the GEDCOM panel flow`, async t => {
+        const { trace, sent } = await run(t, platform, '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n'
+            + (platform === 'vk' ? '/4 2\n/4 1\n/4 2\n/4 3\n' : '/4 2\n/4 3\n/4 4\n'));
+        const docs = trace.filter(row => row.base64 && /\.ged(?:\.(?:csv|txt))?(?:"|$)/.test(row.file ?? row.body ?? ''));
+        assert.equal(docs.length, 3);
+        for (const [file, suffix] of docs.map((doc, i) => [doc, ['.ged', '.ged.txt', '.ged.csv'][i]])) {
+            assert.ok((file.file ?? file.body).includes('Древо чата' + suffix));
+            assert.match(Buffer.from(file.base64, 'base64').toString('utf8'), /Анна[\s\S]*Борис/);
         }
+        const menu = sent('Отправьте событие');
+        if (platform === 'vk') {
+            assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment
+                && Number(row.params.conversation_message_id) === menu.message_id).length, 3);
+        } else {
+            const panels = trace.filter(row => row.method === 'sendMessage' && row.params.reply_parameters?.message_id === menu.message_id);
+            assert.equal(panels.length, 3);
+            assert.ok(panels.every(row => row.params.reply_markup.inline_keyboard[0][0].text === '❌'));
+            assert.ok(docs.every(row => row.method === 'editMessageMedia' && !row.caption));
+            assert.equal(new Set(docs.map(row => row.params.message_id)).size, 3);
+        }
+        assert.equal(trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
+            && (row.params.event_data ?? row.params.text)?.trim()).length, platform === 'vk' ? 4 : 3);
     });
 }

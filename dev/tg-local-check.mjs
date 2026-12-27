@@ -151,7 +151,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     const deniedIndex = replies.findIndex(([method, args], i) => i >= beforeDenial && method === 'sendMessage' && args.chat_id === 11);
     await run({ updates: [tap(21, 'group:no:-52', 101 + deniedIndex), grouped(22, -52)] });
     assert.deepEqual(replies.slice(before).filter(([method, args]) => method !== 'getChat' && args.chat_id < 0).map(([method, args]) => [method, args.chat_id]),
-        [['getChatMember', -50], ['sendMessage', -50], ['sendMessage', -51], ['getChatMember', -51], ['sendMessage', -51], ['leaveChat', -52]]);
+        [['sendMessage', -50], ['sendMessage', -51], ['sendMessage', -51], ['leaveChat', -52]]);
     assert.deepEqual(replies.filter(([method, args]) => method === 'sendMessage' && args.chat_id === -51 && args.text === 'help'),
         [['sendMessage', { chat_id: -51, text: 'help' }]]);
     assert.deepEqual(replies.slice(before).filter(([method]) => method === 'editMessageText').map(([, args]) => args),

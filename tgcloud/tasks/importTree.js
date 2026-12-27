@@ -131,8 +131,8 @@ async function runLegacyImport({ chatId, panelId, sourceId, threadId, noticeId }
         journal.error(null, error);
         await journal.flush();
         try {
-            if (consumed) await showResult('💥 Импорт не завершён. Подробности: /log.');
-            else await notify('💥 Не удалось начать импорт. Прежнее древо цело. Подробности: /log.');
+            if (consumed) await showResult('💥 Импорт не завершён. Подробности: / → 🗑️.');
+            else await notify('💥 Не удалось начать импорт. Прежнее древо цело. Подробности: / → 🗑️.');
         }
         catch (delivery) { journal.error('import.report.delivery', delivery); }
         throw error;

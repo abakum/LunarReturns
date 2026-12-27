@@ -452,7 +452,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
             : [title + '.zip', zipFiles([[title + '.html', html]], new Date())])
             : [title + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || publicKey, radius: radius || 1, html })];
     }
-    function branchFlatText(key) {
+    function branchFlatText(key, privacy) {
         const [rows, fams] = flatRows();
         const xrefs = new Map(rows.map(r => [r.name + ' ' + (r.d ?? ''), r.key]));
         const root = typeof key === 'object' ? key.xref : xrefs.get(key);
@@ -467,10 +467,11 @@ function createExportData({ people, families, children, pairs, settings }, publi
         const [picked, branch] = subsetBranch(rows, fams, root, kids);
         const i = picked.findIndex(p => p.key === root);
         const ordered = i > 0 ? [picked[i], ...picked.slice(0, i), ...picked.slice(i + 1)] : picked;
-        return flatTreeText(ordered, branch);
+        return flatTreeText(...(privacy ? privacy.rows([ordered, branch]) : [ordered, branch]));
     }
 
     return { gedcomText, gedcomRecords, flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, exportFlatText,
+        exportBranchText: key => branchFlatText(key, privacyOf()),
         exportChart, exportViewer, personsOf, spousesOf, pairsOf };
 }
 

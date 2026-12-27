@@ -191,7 +191,7 @@ const srv = http.createServer((req, res) => {
                 }
                 if (process.env.LR_PARITY_BACKUP_REJECT && p.attachment && p.message === '🧬 Резерв прежнего древа')
                     return json({ error: { error_code: 909, error_msg: 'Cannot edit this message' } });
-                if (process.env.LR_PARITY_CONFIRM_FAIL && !rejectedConfirmation && String(p.message).startsWith('Удалить все события чата?')) {
+                if (process.env.LR_PARITY_CONFIRM_FAIL && !rejectedConfirmation && String(p.message).endsWith('Удалить всё древо чата?')) {
                     rejectedConfirmation = true;
                     return json({ error: { error_code: 100, error_msg: 'injected confirmation edit failure' } });
                 }

@@ -1,8 +1,9 @@
 import { api, db, InputFile, tasks } from 'sdk';
-import { eq } from 'sdk/db';
-import { gedExportPart } from '../schema.js';
+import { and, eq } from 'sdk/db';
+import { focusView, gedExportPart } from '../schema.js';
 import { acquireExportGate, hasOtherReaders, readExportGate, releaseGate, sourceExportGates, updateGate } from './chat-gate.js';
-import { branchFlatText, edgeKids, editWorkText, flatRowsFrom, missingWorkMessage } from './bot.js';
+import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, getSettings, isDatelessView, missingWorkMessage } from './bot.js';
+import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
 import { appendExportRecords, deleteGedcomBuffer, emptyButtons, GedcomDeadline, gedcomBudget, gedcomRetryAt,
@@ -34,14 +35,24 @@ export async function queueFileExport(kind, source, format, journal, answer) {
     const chatId = message.chat.id;
     const target = { chat_id: chatId, ...topic(message), reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
     const onBusy = () => answer ? answer(busy) : api.sendMessage({ ...target, text: busy });
-    const state = { status: 'files', id: Date.now().toString(36) + 'x' + message.message_id.toString(36), user: source.from?.id,
+    const state = { status: 'files', id: kind === 'callback' ? 'c' + (source.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-32) || Date.now().toString(36))
+        : Date.now().toString(36) + 'x' + message.message_id.toString(36), user: source.from?.id,
         source: message.message_id, kind, format, payload: payloadOf(kind, source), step: 0, queued: true, files: {} };
-    const row = await acquireExportGate(chatId, state.id, state);
+    let row = await acquireExportGate(chatId, state.id, state);
     if (!row) { journal.step('export.files.busy gate'); return onBusy(); }
     journal.step(`tree.RO.set operation=export-files id=${state.id}`);
     let queued = false;
     try {
         if (await importBlocksEdit(chatId)) { journal.step('export.files.busy import'); return await onBusy(); }
+        if (kind === 'callback' && source.data.startsWith('foc:export:')) {
+            const focus = await db.select().from(focusView).where(and(eq(focusView.chatId, chatId),
+                eq(focusView.messageId, message.message_id))).get();
+            if (!focus || isDatelessView(focus) || focus.ts < Date.now() - VIEW_AGE)
+                return await answer('Карточка устарела. Откройте фокус заново.');
+            const saved = await updateGate(row, { ...state, focus: { pkey: focus.pkey, radius: focus.radius } });
+            if (!saved) return await onBusy();
+            row = saved;
+        }
         if (answer) await answer('Готовлю выгрузку…');
         journal.step(`export.files.accept id=${state.id}`);
         await journal.flush(!await hasOtherReaders(chatId, row));
@@ -144,10 +155,12 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
         ? { ...s, files: { ...s.files, [index]: { ...s.files[index], ...fields } } } : null);
     const showError = async (panel, text) => {
         if (!panel) return;
-        const command = state.kind === 'message' && !message.reply_to_message && /^\/(?:links|bell|html|pdf|epub)(?:@\w+)?$/i.exec(message.text?.trim());
+        const tapFormat = state.kind === 'callback' && /^export:(links|csv|bell|html|pdf|epub)$/.exec(state.payload.data)?.[1];
+        const command = tapFormat ? '/' + tapFormat : state.kind === 'message' && !message.reply_to_message
+            && /^\/(?:links|csv|bell|html|pdf|epub)(?:@\w+)?$/i.exec(message.text?.trim())?.[0];
         const prefix = text + '\nПовторить: ';
         await api.editMessageText({ ...target(panel), reply_markup: emptyButtons, ...(command
-            ? { text: prefix + command[0], entities: [{ type: 'bot_command', offset: prefix.length, length: command[0].length }] }
+            ? { text: prefix + command, entities: [{ type: 'bot_command', offset: prefix.length, length: command.length }] }
             : { text }) }).catch(() => api.editMessageReplyMarkup({ ...target(panel), reply_markup: emptyButtons }).catch(() => {}));
     };
     const enqueue = async (phase, delay, retryIndex) => {
@@ -287,10 +300,13 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
                 await refresh();
                 if (state.stopping || state.files[i].phase !== 'panel') return;
                 await journal.checkpoint(`export.files id=${id} file=${i} render ${format}`);
-                const [document, caption] = await make();
+                const [document, caption, text] = await make();
                 guardGedcom(deadline);
                 if (!document) {
-                    if (await patchFile(i, { phase: 'failed' }, 'panel')) await api.deleteMessage(target(file.panel)).catch(() => {});
+                    if (await patchFile(i, { phase: 'done' }, 'panel')) {
+                        if (text) await editWorkText(chatId, file.panel, text, emptyButtons);
+                        else await api.deleteMessage(target(file.panel)).catch(() => {});
+                    }
                     return;
                 }
                 const { bytes, records, filename: name, type } = document;
@@ -324,8 +340,9 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
             } catch (error) {
                 journal.error('export.files.render', error);
                 if (await patchFile(i, { phase: 'failed' }, file ? 'panel' : 'creating')) {
-                    if (file) await showError(file.panel, error instanceof GedcomDeadline
-                        ? 'Не удалось подготовить файл за 9 секунд.' : 'Не удалось подготовить файл.');
+                    const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
+                    if (file) await showError(file.panel, limit ?? (error instanceof GedcomDeadline
+                        ? 'Не удалось подготовить файл за 9 секунд.' : 'Не удалось подготовить файл.'));
                     else await api.sendMessage({ chat_id: chatId, ...topic(message), text: `Не удалось подтвердить панель файла ${format}.` }).catch(() => {});
                 }
             }
@@ -336,49 +353,43 @@ export async function runFileExport({ chatId, id, step }, journal, handlers) {
                 ? await readGedcom(chatId, deadline, journal, 'export.flat', needsEdges) : null;
             const snapshot = branch?.snapshot ?? flatRowsFrom(rows);
             await journal.checkpoint('export.flat.render');
-            let text;
-            {
-                const xref = branch.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === branch)?.key;
-                if (xref == null) return '';
-                text = await branchFlatText(chatId, { xref, snapshot, pairs: branch.pairs,
-                    kids: needsEdges ? await edgeKids(chatId, rows.people, rows.edges) : undefined });
-            }
+            const xref = branch.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === branch)?.key;
+            if (xref == null) return '';
+            const text = await branchFlatText(chatId, { xref, snapshot, pairs: branch.pairs,
+                kids: needsEdges ? await edgeKids(chatId, rows.people, rows.edges) : undefined });
             guardGedcom(deadline);
             journal.step(`export.flat.rendered chars=${text.length}`);
             return text;
         };
-        const flatFiles = async (_chat, reply, csv) => {
-            let hasPeople = true;
-            for (const format of csv ? ['ged.txt', 'ged.csv'] : ['ged.txt']) {
-                await publishAttachment(chatId, reply, format, async () => {
-                    const snapshot = flatRowsFrom(await readGedcom(chatId, deadline, journal, 'export.flat'));
-                    if (!snapshot[0].length) { hasPeople = false; return []; }
-                    const rows = function* () {
-                        for (const record of flatTreeRecords(...snapshot, true)) yield* record.split(/\r?\n/);
-                    };
-                    const records = (function* () {
-                        if (format === 'ged.txt') {
-                            yield '\uFEFF' + NOT_FOR_GRAFT;
-                            for (const record of flatTreeRecords(...snapshot, true)) yield record;
-                        } else {
-                            let prefix = '\uFEFF';
-                            for (const row of packCsvRecords(rows, () => guardGedcom(deadline))) {
-                                yield prefix + row;
-                                prefix = '';
-                            }
-                            if (prefix) yield prefix;
-                        }
-                    })();
-                    return [{ records, filename: 'Древо чата.' + format, type: format === 'ged.txt' ? 'text/plain' : 'text/csv' }];
-                });
-                if (!hasPeople) break;
-            }
-            return hasPeople;
+        const readFlat = edges => readGedcom(chatId, deadline, journal, 'export.flat', edges);
+        const buildFlatDocument = async (format, empty) => {
+            const snapshot = flatRowsFrom(await readFlat());
+            if (!snapshot[0].length) return [null, null, empty];
+            const csv = format === 'ged.csv';
+            const rows = csv && (await getSettings(chatId)).hide ? exportPrivacy(snapshot).rows(snapshot) : snapshot;
+            const records = (function* () {
+                if (!csv) {
+                    yield '\uFEFF' + NOT_FOR_GRAFT;
+                    yield* flatTreeRecords(...rows, true);
+                    return;
+                }
+                const lines = function* () {
+                    for (const record of flatTreeRecords(...rows, true)) yield* record.split(/\r?\n/);
+                };
+                let prefix = '\uFEFF';
+                for (const row of packCsvRecords(lines, () => guardGedcom(deadline))) {
+                    yield prefix + row;
+                    prefix = '';
+                }
+                if (prefix) yield prefix;
+            })();
+            return [undefined, { records, filename: 'Древо чата.' + format, type: csv ? 'text/csv' : 'text/plain' }];
         };
         let bellSource;
         const bellRows = (focused = false) => bellSource ??= readGedcom(chatId, deadline, journal, 'export.bell', focused, !focused);
         const bellCheck = () => guardGedcom(deadline);
-        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, buildFlat, flatFiles, bellRows, bellCheck,
+        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, buildFlat, buildFlatDocument, readFlat, bellRows, bellCheck,
+            focus: state.focus,
             file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
         await refresh();
         if (!state.stopping && deferred && built) await enqueue('build');

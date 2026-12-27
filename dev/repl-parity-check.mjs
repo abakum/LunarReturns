@@ -8,7 +8,7 @@ import test from 'node:test';
 test('Telegram and WB REPL show identical quotes, buttons, toast and deletion', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-repl-parity-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
-    const input = '/Нет 1963-09-27\nАнна 2000-01-07\n/Анна\n/6 2\n/6 6\n/4 1\n/Анна\n';
+    const input = '/Нет 1963-09-27\nАнна 2000-01-07\n/Анна\n/6 1\n/6 10\n/4 1\n/Анна\n';
     const run = (...args) => execFileSync(process.execPath, ['dev/repl.mjs', '--fresh', '--private', ...args], {
         cwd: new URL('../', import.meta.url), input, encoding: 'utf8', timeout: 15000,
         env: { ...process.env, LR_TG_LOCAL_DEV_DB: join(dir, 'tg.db'), LR_WB_DEV_DB: join(dir, 'wb.db'), TG_TOKEN: '', WBCHAT_BOT_TOKEN: '' },
@@ -20,7 +20,7 @@ test('Telegram and WB REPL show identical quotes, buttons, toast and deletion', 
     assert.match(wb, /\[4\] sendMessage: \(в ответ №3\)/);
     assert.match(wb, /\[6\] sendMessage: \(в ответ №5\)/);
     assert.match(wb, /\[6\] текст →\n    1 Анна 2000-01-07/);
-    assert.match(wb, /\[6\] текст →\n    Анна 2000-01-07 \d+/);
+    assert.match(wb, /toast: подробно/);
     assert.match(wb, /toast: \S/);
     assert.match(wb, /\[6\] deleteMessage/);
     assert.match(wb, /\[4\] текст →\n    🗑 Событие удалено: Анна 2000-01-07\n    клавиатура убрана/);

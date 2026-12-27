@@ -4,7 +4,9 @@ import { and, eq, or, inArray, sql } from 'sdk/db';
 import { indi, fam, chil, edges, settings, focusView } from '../schema.js';
 import { TZ_MS, mskToday, nowText } from './astro.cjs';
 import { kinLabel, fynny } from './kinship.cjs';
-import { REL_DEFS, religiousDigest } from './religion.cjs';
+import { religiousDigest } from './religion.cjs';
+import { mainLayout, focusLayout } from './menu-layout.cjs';
+export { focusMarkupState } from './menu-layout.cjs';
 import { normalizeSettings, settingPatch } from './settings.cjs';
 import { jubileeText, approxOut } from './text.js';
 import { findShownRecord, GEDCOM_BACKUP_NAME, REPLY_TARGET_ERROR } from './text.cjs';
@@ -14,7 +16,7 @@ import { viewerAnnotations } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
-import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, trimImport } from './parse.cjs';
+import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, packToCsv, trimImport } from './parse.cjs';
 import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, gedcomBacklinks, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
 // импорта handlers не менялись
@@ -48,44 +50,18 @@ export async function patchSetting(chatId, key, value) {
     return normalizeSettings(row.config)[key];
 }
 
-// inline-клавиатура настроек (личка): 🗑 (удалить всё) + колокольчик (список) + религии (🔔/🔕) + ❌
-// раскладка как в VK relKeyboard: действия, затем пять подписок в два ряда и ❌;
-// колокольчик всегда 🔔: ручной список не зависит от подписки на годовщины.
+const menuMarkup = rows => ({ inline_keyboard: rows.map(row => row.map(([text, callback_data]) => ({ text, callback_data }))) });
+
 export function relMarkup(chatId, s, panel) {
-    const btn = (text, data) => ({ text, callback_data: data });
-    const rel = key => btn(REL_DEFS[key].icon + (s[key] ? "🔔" : "🔕"), "rel:" + key + (panel === key ? ':shown' : ''));
-    return {
-        inline_keyboard: [
-            [btn("🗑", "del"), btn("🔔", "bell"), btn("🧬", "tree"), btn("-+=", "flat")],
-            [rel("orth"), rel("islam"), rel("bud")],
-            [rel("cath"), rel("jud"), btn("❌", "close")]
-        ]
-    };
+    return menuMarkup(mainLayout('private', s, panel));
 }
 
-// клавиатура админа группы: 🗑 (удалить всё), колокольчик (список), 🧬 (гедком), ❌
-export function ownerMarkup(_bellOn) {
-    return {
-        inline_keyboard: [[
-            { text: "🗑", callback_data: "del" },
-            { text: "🔔", callback_data: "bell" },
-            { text: "🧬", callback_data: "tree" },
-            { text: "-+=", callback_data: "flat" },
-            { text: "❌", callback_data: "close" },
-        ]]
-    };
+export function ownerMarkup() {
+    return menuMarkup(mainLayout('owner'));
 }
 
-// клавиатура участника группы: колокольчик (список), 🧬 (гедком), ❌
-export function bellMarkup(_bellOn) {
-    return {
-        inline_keyboard: [[
-            { text: "🔔", callback_data: "bell" },
-            { text: "🧬", callback_data: "tree" },
-            { text: "-+=", callback_data: "flat" },
-            { text: "❌", callback_data: "close" },
-        ]]
-    };
+export function bellMarkup() {
+    return menuMarkup(mainLayout('member'));
 }
 
 // ============================== STORE (sdk/db, xref-древо) ==============================
@@ -1080,7 +1056,7 @@ async function clearDatelessViews(chatId, person = null) {
 }
 
 const datelessViewKey = p => 'dateless:' + JSON.stringify([p.key, p.id, p.name]);
-const VIEW_AGE = 7 * 24 * 3600000;
+export const VIEW_AGE = 7 * 24 * 3600000;
 
 function datelessLine(snapshot, key) {
     const line = datelessSearchLine(snapshot, key);
@@ -1225,9 +1201,9 @@ export function mmddToday() {
 // кнопки под ответом на триггер и под найденной одним попаданием персоной:
 // ряд 1 — цифры радиуса (по фактической глубине focusDepth, радиус 1 скрыт)
 // и 👎 — удалить событие (как реакция 👎 в VK-боте); ряд 2 — 👀/🌙 тоггл
-// детальности, 🔔/🧬/-+= в радиусе 1 (callback_data — xref; фок-кнопки
+// детальности, 🔔/🧬/🔗 в радиусе 1 (callback_data — xref; фок-кнопки
 // работают через строку focus_view, которую вставляет отправитель);
-// handlers/callback_query.js det:/mon:; у свадьбы (wed) цифры/🔔/🧬/-+=
+// handlers/callback_query.js det:/mon:; у свадьбы (wed) цифры/🔔/🧬/🔗
 // бессмысленны (пара-заглушка) — один ряд [👀|🌙 👎 ❌]
 export function jubileeMarkup(xref, depth, detail = false, wed = false) {
     const btn = (text, data) => ({ text, callback_data: data });
@@ -1242,7 +1218,7 @@ export function jubileeMarkup(xref, depth, detail = false, wed = false) {
         inline_keyboard: [
             [...digits, btn("👎", "del1:" + xref)],
             [btn(detail ? "🌙" : "👀", (detail ? "mon:" : "det:") + xref),
-                btn("🔔", "focbell"), btn("🧬", "foctree"), btn("-+=", "focflat"), btn("❌", "close")],
+                btn("🔔", "focbell"), btn("🧬", "foctree"), btn("🔗", "focflat"), btn("❌", "close")],
         ]
     };
 }
@@ -1261,14 +1237,27 @@ export async function chatAdmin(chat, userId, journal) {
     }
 }
 
-// клавиатура /start: личка — полная, админ группы — ownerMarkup, участник — bellMarkup
-// (паритет VK: relKeyboard/ownerKeyboard/bellMarkup); колокольчик всегда 🔔
-export function startMarkup(chat, isAdmin, chatId, s, help = false) {
-    const markup = chat.type === 'private' ? relMarkup(chatId, s) : isAdmin ? ownerMarkup() : bellMarkup();
-    if (help) for (const row of markup.inline_keyboard) for (const btn of row) {
-        if (btn.callback_data === 'bell') btn.callback_data = 'bell:help';
+export async function canDeleteChatTree(chat, userId, journal) {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return false;
+    if (chat?.type === 'private') return true;
+    if (!['group', 'supergroup'].includes(chat?.type)) return false;
+    try {
+        const member = await api.getChatMember({ chat_id: chat.id, user_id: userId });
+        return member?.status === 'creator';
+    } catch (error) {
+        journal?.error('delete.getChatMember', error);
+        return false;
     }
-    return markup;
+}
+
+export async function countTreeRows(chatId) {
+    let count = 0;
+    for (const table of [indi, fam, chil, edges]) count += await db.$count(table, eq(table.chatId, chatId));
+    return count;
+}
+
+export function startMarkup(chat, canDelete, chatId, s) {
+    return chat.type === 'private' ? relMarkup(chatId, s) : canDelete ? ownerMarkup() : bellMarkup();
 }
 
 // фокус-родня: чистая логика (focusKeys…focusListKeys, focusDepth,
@@ -1294,38 +1283,15 @@ export const focusHead = (key, radius, dd, dabt) =>
 // (с A3): формат строки и сортировки общие с ВК; handlers берут его реэкспортом ниже,
 // копий больше нет.
 
-// клавиатура фокус-сообщения: как /start по роли, но без кнопок религий,
-// 🔔/🧬 действуют в радиусе, а в ряд с ❌ добавлены неактивные цифры радиуса
-// (активная скрыта; цифра r выводится, если есть предки глубины r — depth
-// = focusDepth; grace при старом вызове без depth — все цифры);
-// колокольчик всегда 🔔 (подписки нет — список всегда «от сегодня»);
-// с xref — единая раскладка с юбилеем (jubileeMarkup): ряд 1 [цифры 👎],
-// ряд 2 [👀|🌙 🔔 🧬 -+= ❌] — новые кнопки не отпадают после тапа по
-// 🔔/🧬/-+=/цифре на сообщении-юбилее
 export function focusMarkup(chat, chatId, s, radius, depth, xref, detail = false) {
-    const btn = (text, data) => ({ text, callback_data: data });
-    const bell = btn("🔔", "focbell");
-    const tree = btn("🧬", "foctree");
-    const flat = btn("-+=", "focflat");
-    const digits = [1, 2, 3, 4, 5]
-        .filter(n => n !== radius && n <= (depth === undefined ? 5 : depth))
-        .map(n => btn(String(n), "foc" + n));
-    if (xref) {
-        const row1 = [...digits, btn("👎", "del1:" + xref)];
-        const row2 = [btn(detail ? "🌙" : "👀", (detail ? "mon:" : "det:") + xref), bell, tree, flat, btn("❌", "close")];
-        return { inline_keyboard: [row1, row2] };
-    }
-    // цифры (радиус — только 🔔/🧬) своим рядом; 🔔 🧬 -+= ❌ — вторым;
-    // цифр нет (глубина 1) — один ряд, пустой ряд не выводим
-    const base = [bell, tree, flat, btn("❌", "close")];
-    return { inline_keyboard: digits.length ? [digits, base] : [base] };
+    return menuMarkup(focusLayout(radius, depth, xref, detail));
 }
 
 export function datelessMarkup(radius, depth) {
     const btn = (text, action) => ({ text, callback_data: 'dateless:' + action });
     const digits = [1, 2, 3, 4, 5].filter(n => n !== radius && n <= depth).map(n => btn(String(n), n));
     return { inline_keyboard: [[...digits, btn('👎', 'delete')],
-        [btn('🔔', 'bell'), btn('🧬', 'tree'), btn('-+=', 'flat'), btn('❌', 'close')]] };
+        [btn('🔔', 'bell'), btn('🧬', 'tree'), btn('🔗', 'flat'), btn('❌', 'close')]] };
 }
 
 // разбить длинный текст на куски < 4000 по границам строк (как splitText VK)
@@ -1710,6 +1676,7 @@ export async function branchFlatText(chatId, key) {
     // в порядке массива
     const hi = picked.findIndex(p => p.key === x);
     const persons = hi > 0 ? [picked[hi], ...picked.slice(0, hi), ...picked.slice(hi + 1)] : picked;
+    if (key?.privacy) return flatTreeText(...key.privacy.rows([persons, fams]));
     return flatTreeText(persons, fams);
 }
 
@@ -1925,26 +1892,32 @@ export async function editWorkText(chatId, messageId, text, markup) {
 
 const noWorkButtons = { inline_keyboard: [] };
 export async function startWork(chatId, message, text) {
-    const markup = { inline_keyboard: [[{ text: '❌', callback_data: 'work:cancel:' + (message.from?.id ?? 0) }]] };
+    const markup = { inline_keyboard: [[{ text: '❌', callback_data: 'work:cancel:' + (message.ownerId ?? message.from?.id ?? 0) }]] };
     const { message_id } = await api.sendMessage({ chat_id: chatId, text, reply_markup: markup,
+        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
         reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
     return { message_id, markup, finish: text => editWorkText(chatId, message_id, text, noWorkButtons) };
 }
 
 async function sendWorkDocument(chatId, message, format, make, journal, trace, fileExport) {
-    if (fileExport) return fileExport.publishAttachment(chatId, { message_id: message.message_id,
-        allow_sending_without_reply: true }, format, async () => {
-        const [caption, file] = await make();
-        return [file, format === 'gedcom' && caption === 'Древо чата' ? undefined : caption.slice(0, 1024)];
-    });
+    const publish = fileExport?.publishAttachment ?? message.publishAttachment;
+    const captionOf = caption => format === 'gedcom' && caption === 'Древо чата' ? undefined : caption?.slice(0, 1024);
+    if (publish) return publish(chatId, { message_id: message.message_id, allow_sending_without_reply: true },
+        format, async (signal, progress) => {
+            const [caption, file, text] = await make(signal, progress);
+            return [file, captionOf(caption), text];
+        });
     const label = format.toUpperCase();
     await trace?.('panel');
-    const work = await startWork(chatId, message, (format === 'pdf' ? '🖨️' : format === 'gedcom' ? '🧬' : '📖') + '⏳');
+    const icon = { pdf: '🖨️', gedcom: '🧬', html: '🌐', epub: '📖', 'ged.txt': '🔗', 'ged.csv': '🧾' }[format];
+    const work = await startWork(chatId, message, icon + '⏳');
     try {
-        const [caption, media] = await make();
+        const [caption, media, text] = await make();
+        if (!media) return await work.finish(text);
+        const shownCaption = captionOf(caption);
         await trace?.('upload');
         await api.editMessageMedia({ chat_id: chatId, message_id: work.message_id,
-            media: { type: 'document', media, ...(format === 'gedcom' && caption === 'Древо чата' ? {} : { caption: caption.slice(0, 1024) }) }, reply_markup: noWorkButtons });
+            media: { type: 'document', media, ...(shownCaption === undefined ? {} : { caption: shownCaption }) }, reply_markup: noWorkButtons });
         await trace?.('sent');
     } catch (e) {
         if (missingWorkMessage(e)) return;
@@ -1962,18 +1935,18 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
     }
 }
 
-async function localExportDocument(local, format, chatId, settings, input) {
-    const { caption, name, bytes, type } = await local.buildExport(chatId, format, settings, input);
+async function localExportDocument(local, format, chatId, settings, input, signal, progress) {
+    const { caption, name, bytes, type } = await local.buildExport(chatId, format, settings, input, signal, progress);
     return [caption, new InputFile(bytes, name ?? fileBaseOf(caption) + (format === 'gedcom' ? '.ged' : '.' + format), { type })];
 }
 
 export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local, journal, fileExport) {
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
     const trace = journal && (async stage => { journal.step('export.gedcom.' + stage); await journal.flush(); });
-    return sendWorkDocument(chatId, message, 'gedcom', async () => {
+    return sendWorkDocument(chatId, message, 'gedcom', async (signal, progress) => {
         await trace?.('settings');
         const s = await getSettings(chatId);
-        if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref });
+        if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref }, signal, progress);
         const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId, trace) : null;
         if (snapshot) await trace?.('privacy');
         const privacy = snapshot ? exportPrivacy(snapshot) : null;
@@ -1986,9 +1959,9 @@ export async function sendGedcom(chatId, keys, head, message, heroKey = null, he
 
 export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local, journal, fileExport) {
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
-    return sendWorkDocument(chatId, message, 'pdf', async () => {
+    return sendWorkDocument(chatId, message, 'pdf', async (signal, progress) => {
         const s = await getSettings(chatId);
-        if (local?.buildExport) return localExportDocument(local, 'pdf', chatId, s, { head, heroKey, heroXref, radius });
+        if (local?.buildExport) return localExportDocument(local, 'pdf', chatId, s, { head, heroKey, heroXref, radius }, signal, progress);
         const snapshot = await flatRows(chatId);
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
         const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
@@ -2020,10 +1993,10 @@ async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { sn
 }
 
 export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message, local, journal, fileExport) {
-    return sendWorkDocument(chatId, message, format, async () => {
+    return sendWorkDocument(chatId, message, format, async (signal, progress) => {
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, format, chatId, s,
-            { keys, head, heroKey, heroXref, radius: parseInt(head, 10) || 1 });
+            { keys, head, heroKey, heroXref, radius: parseInt(head, 10) || 1 }, signal, progress);
         const snapshot = keys?.snapshot ?? await flatRows(chatId);
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
         const selector = Array.isArray(keys?.xrefs) ? keys : null;
@@ -2496,34 +2469,77 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
     }
 }
 
-// «/links» и тап 🔗: роспись ВЕТВИ героя (key) — как «-+=» на фокусе, или
-// роспись всего древа чата (key=null). Ветвь: короткая — текстом, длинная
-// (>4000) — файлом «.ged.txt» (как tailDoc). Роспись радиуса — ВСЕГДА файлом:
-// ⏳ на панели (origin.edit) либо на отдельном сообщении команды.
-// Файлы — строгими ответами на эту цель; после выдачи сохраняется метка для цитаты.
-export async function sendFlatPack(chatId, key, head, message, origin = null, local, journal, fileExport) {
+export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, csv) {
+    const format = csv ? 'ged.csv' : 'ged.txt';
+    const file = fileExport?.file ?? ((...args) => new InputFile(...args));
+    const makeFile = ({ content, name, type }) => file(new TextEncoder().encode(content), name, { type });
+    const prefix = head ? head + '\n' : '';
+    const empty = key === null ? 'связей пока нет' : prefix + 'ветвь пуста';
+    return sendWorkDocument(chatId, message, format, async (signal, progress) => {
+        if (key === null && fileExport?.buildFlatDocument) return fileExport.buildFlatDocument(format, empty);
+        if (csv) {
+            const settings = await getSettings(chatId);
+            if (!fileExport && local?.buildCsv) {
+                const artifact = await local.buildCsv(chatId, key, head, settings, signal, progress);
+                return artifact ? [key === null ? undefined : artifact.title, makeFile(artifact)] : [null, null, empty];
+            }
+            const source = await fileExport?.readFlat(key !== null);
+            const snapshot = source ? flatRowsFrom(source) : await flatRows(chatId);
+            const privacy = settings.hide ? exportPrivacy(snapshot) : null;
+            const xref = key?.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === key)?.key;
+            const pack = key === null ? await chatFlatText(chatId, null, snapshot, privacy) : xref == null ? ''
+                : await branchFlatText(chatId, { xref, snapshot, privacy, ...(source && { kids: await edgeKids(chatId, source.people, source.edges) }) });
+            if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) return [null, null, empty];
+            const title = privacy ? privacy.head(head, typeof key === 'string' ? key : null, key?.xref) : head;
+            return [title || undefined, makeFile({ name: fileBaseOf(title || 'Древо чата') + '.ged.csv',
+                type: 'text/csv', content: '\uFEFF' + packToCsv(pack) })];
+        }
+        const pack = fileExport?.buildFlat ? await fileExport.buildFlat(chatId, key)
+            : local?.buildFlat ? await local.buildFlat(chatId, key, key !== null, false, signal, progress)
+                : key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
+        if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) return [null, null, empty];
+        if (key === null) return [undefined, makeFile(chatFlatArtifacts(pack).txt)];
+        if (prefix.length + pack.length <= 4000) return [null, null, prefix + pack];
+        const mark = pack.trimStart().toLowerCase().startsWith(NOT_FOR_GRAFT.toLowerCase()) ? '' : NOT_FOR_GRAFT + '\n';
+        const preview = cutLines(pack, 1024, prefix.length + mark.length + '\n✂️'.length, false);
+        return [prefix + mark + preview + '\n✂️', makeFile({ content: '\uFEFF' + pack,
+            name: fileBaseOf(head) + '.ged.txt', type: 'text/plain' })];
+    }, journal, undefined, fileExport);
+}
+
+// Older cards keep the register preview on the source card.
+export async function sendFlatPack(chatId, key, head, message, origin, local, journal, fileExport) {
     const prefix = head ? head + "\n" : "";
-    const loading = prefix + "-+=⏳";
+    const label = '🔗';
+    const loading = prefix + label + '⏳';
     const work = origin?.edit ? null : await (fileExport?.startWork ?? startWork)(chatId, message, loading);
     const holdId = origin?.edit?.message_id ?? work.message_id;
     const edit = text => work ? work.finish(text) : editWorkText(chatId, holdId, text, origin.edit.markup);
     if (!work && !(await edit(loading))) return;
     const reply_parameters = { message_id: holdId, allow_sending_without_reply: false };
-    const sendFile = (format, make) => {
-        const document = () => {
-            const { content, name, type } = make();
+    const sendFile = async (format, make) => {
+        const document = async (signal, progress) => {
+            const artifact = await make(signal, progress);
+            if (!artifact) return null;
+            const { content, name, type } = artifact;
             if (fileExport) return fileExport.file(new TextEncoder().encode(content), name, { type });
             return new InputFile(new TextEncoder().encode(content), name, { type });
         };
         const publish = fileExport?.publishAttachment ?? local?.publishAttachment;
-        return publish ? publish(chatId, reply_parameters, format, () => [document()])
-            : api.sendDocument({ chat_id: chatId, reply_parameters, document: document() });
+        if (publish) return publish(chatId, reply_parameters, format, async (signal, progress) => [await document(signal, progress)]);
+        const file = await document();
+        if (file) return api.sendDocument({ chat_id: chatId, reply_parameters, document: file,
+            ...(message?.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
     };
     try {
-    if (key === null && fileExport?.flatFiles) {
-        const { csv } = await getSettings(chatId);
-        const hasPeople = await fileExport.flatFiles(chatId, reply_parameters, csv);
-        await edit(hasPeople ? '-+=' : 'связей пока нет');
+    if (key === null && fileExport?.buildFlatDocument) {
+        let empty = false;
+        await fileExport.publishAttachment(chatId, reply_parameters, 'ged.txt', async () => {
+            const [, document] = await fileExport.buildFlatDocument('ged.txt');
+            empty = !document;
+            return [document];
+        });
+        await edit(empty ? 'связей пока нет' : label);
         return;
     }
     const pack = fileExport?.buildFlat ? await fileExport.buildFlat(chatId, key)
@@ -2533,52 +2549,19 @@ export async function sendFlatPack(chatId, key, head, message, origin = null, lo
     if (key === null) {
         const artifacts = chatFlatArtifacts(pack);
         const base = artifacts.txt.name;
-        const { csv } = await getSettings(chatId);
-        // метка «не для прививки» первой строкой (как в tailDoc): роспись радиуса
-        // в ответе на триггер правок не делает (parseTree → noGraft)
         try {
-            // метка-держатель «-+=⏳»: правка сообщения с кнопками (клавиатура
-            // остаётся) либо новое сообщение ответом на /links; файл ответом
-            // на него; по готовности — «-+=» (видимая цитата на /links живёт)
-            // BOM — чтобы Windows-редакторы открывали как UTF-8
-            if (local?.publishAttachment || fileExport) {
-                const failed = [];
-                const files = [['ged.txt', () => artifacts.txt]];
-                if (csv) files.push(['ged.csv', artifacts.csv]);
-                for (const [format, make] of files) {
-                    try { await sendFile(format, make); }
-                    catch (err) {
-                        if (local?.exportSignal?.aborted) return;
-                        journal?.error('export.' + format, err);
-                        failed.push(format);
-                    }
-                }
-                await edit(failed.length ? '-+=\n💥 Не удалось выложить: ' + failed.join(', ') : '-+=');
-                return;
-            }
             await sendFile('ged.txt', () => artifacts.txt);
-            // рядом «Древо чата.ged.csv» — роспись таблицей с табами (Excel);
-            // провал — .ged.txt остаётся, CSV молча не выкладывается
-            if (csv) try {
-                await sendFile('ged.csv', artifacts.csv);
-            } catch (e2) {
-                if (missingWorkMessage(e2)) return;
-                journal?.error('export.csv', e2);
-                console.error("flat pack csv:", e2.message);
-                await edit("-+=\n💥 Не удалось выложить CSV: " + e2.message);
-                return;
-            }
-            await edit("-+=");
+            await edit(label);
         } catch (e) {
             if (missingWorkMessage(e)) return;
             journal?.error('export.flat.upload', e);
             console.error("flat pack doc:", e.message);
-            await edit("-+=\n💥 Не удалось выложить файл " + base);
+            await edit(label + "\n💥 Не удалось выложить файл " + base);
         }
         return;
     }
     // метка «не для прививки»: у росписи радиуса (древо чата) она уже есть —
-    // первой строкой росписи; влезающая ветвь — как ответ на «-+=», БЕЗ метки
+    // первой строкой росписи; влезающая ветвь — как ответ на 🔗, БЕЗ метки
     // (прививка ей дозволена); в переливе метка есть всегда (текст усечён).
     // Порядок строк: голова/герой, метка, роспись (правило — коммент у
     // NOT_FOR_GRAFT выше)

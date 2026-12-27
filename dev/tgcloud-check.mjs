@@ -90,7 +90,7 @@ if (process.argv[2] === '--run-bundle') {
     let updateId = 0;
     const deliver = async (handler, field, payload, drain = true) => {
         await handler(payload, { update: { update_id: ++updateId, [field]: payload } });
-        if (drain && (handler === callback || /^\/(?:gedcom|html|pdf|epub)(?:\d+)?(?:@\w+)?$|^\/(?:bell\d*|links)(?:@\w+)?$|^связи$/i.test(payload.text ?? '')))
+        if (drain && (handler === callback || /^\/(?:gedcom|html|pdf|epub)(?:\d+)?(?:@\w+)?$|^\/(?:bell\d*|links|csv)(?:@\w+)?$|^связи$/i.test(payload.text ?? '')))
             while (pendingTasks.length) await runTask(pendingTasks.shift());
     };
     const runTask = input => input.id ? fileTask(input, { task: { name: 'exportFiles' } })
@@ -102,7 +102,7 @@ if (process.argv[2] === '--run-bundle') {
         const { gedExportJob, gedExportPart, indi, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const readLog = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
-        const media = [], panelsByLabel = new Map(), edits = [], toasts = [], deletes = [];
+        const media = [], panelsByLabel = new Map(), edits = [], toasts = [], deletes = [], sentPanels = [];
         let id = 100, rejectCsv = true, verifyRelease = false;
         const submit = (text, fields) => deliver(message, 'message', { chat, from, text, message_id: ++id, message_thread_id: 42, ...fields }, false);
         const click = (panel, data, user = from) => deliver(callback, 'callback_query', { id: String(++id), from: user, data,
@@ -120,6 +120,7 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'answerCallbackQuery') { toasts.push(params.text); return true; }
             if (method === 'sendMessage') {
                 const message_id = ++id;
+                sentPanels.push({ message_id, params });
                 if (/^[\w.]+⏳$/.test(params.text)) {
                     assert.equal(params.message_thread_id, 42);
                     panelsByLabel.set(params.text, { message_id, params });
@@ -143,6 +144,7 @@ if (process.argv[2] === '--run-bundle') {
                     return { message_id: params.message_id };
                 }
                 if (doc.filename.endsWith('.ged')) assert.equal(params.media.caption, undefined);
+                if (/^Древо чата\.ged\.(?:txt|csv)$/.test(doc.filename)) assert.equal(params.media.caption, undefined);
                 const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
                 assert.ok(panel);
                 media.push({ name: doc.filename, id: params.message_id, bytes: doc.bytes });
@@ -153,8 +155,8 @@ if (process.argv[2] === '--run-bundle') {
         }, async () => {
             await submit('-Анна 1970-01-07\n--Борис 2000-01-07');
             assert.match(await readLog(), /tree\.WO\.set operation=mutation[\s\S]+tree\.WO\.clear operation=mutation/);
-            await submit('/csv1');
             await submit('/links');
+            await submit('/csv');
             assert.equal(panelsByLabel.size, 0, 'The update handler only queues the export');
             while (!delayed.length) await runNext();
             assert.deepEqual(delayed, [17]);
@@ -175,12 +177,19 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(await db.$count(gedExportJob), 0);
             assert.equal(await db.$count(gedExportPart), 0);
             rejectCsv = false;
-            await submit('/csv0');
-            await click(87, 'flat');
-            assert.ok(toasts.at(-1));
-            await drain();
-            assert.equal(media.length, 3);
-            assert.match(media.at(-1).name, /\.ged\.txt$/);
+            for (const [action, ext] of [['links', 'txt'], ['csv', 'csv']]) {
+                const start = sentPanels.length, before = media.length;
+                await click(87, 'export:' + action);
+                assert.ok(toasts.at(-1));
+                await drain();
+                assert.equal(media.length, before + 1);
+                assert.equal(media.at(-1).name, 'Древо чата.ged.' + ext);
+                const [panel] = sentPanels.slice(start);
+                assert.equal(sentPanels.length, start + 1, 'Only the file panel is sent');
+                assert.equal(panel.params.reply_parameters.message_id, 87);
+                assert.match(panel.params.reply_markup.inline_keyboard[0][0].callback_data, /^xf:/);
+                assert.equal(media.at(-1).id, panel.message_id);
+            }
             await submit('/html');
             await drain();
             assert.match(media.at(-1).name, /\.html$/);
@@ -202,11 +211,10 @@ if (process.argv[2] === '--run-bundle') {
             await drain();
             assert.equal(media.length, count);
             assert.ok(edits.some(row => /Анна/.test(row.text)));
-            await submit('/gedcom1');
-            await submit('/html1');
-            await click(88, 'tree');
+            await click(88, 'export:gedcom');
+            await click(88, 'export:html');
             await drain();
-            assert.deepEqual(media.slice(count).map(file => file.name), ['Древо чата.ged', 'Древо чата.html']);
+            assert.deepEqual(media.slice(count).map(file => file.name).sort(), ['Древо чата.ged', 'Древо чата.html']);
 
             await submit('', { document: documents[0] });
             const importSource = id - 1, importPanel = id;
@@ -453,7 +461,7 @@ if (process.argv[2] === '--run-bundle') {
         trace.length = 0;
     } else if (deleteGedcom) {
         const { eq } = await import('./sdk-mock/db.js');
-        const { indi, fam, runtimeJournal, gedExportPart } = await import(new URL('schema.js', bundle));
+        const { indi, fam, settings, runtimeJournal, gedExportJob, gedExportPart } = await import(new URL('schema.js', bundle));
         const log = async id => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, id)).get())?.content ?? '';
         let failDelete = false, failRead = false, expireBuild = false, exportSeen = false;
         const select = db.select.bind(db);
@@ -478,9 +486,11 @@ if (process.argv[2] === '--run-bundle') {
                 return run.run();
             } };
         } });
+        let role = 'member', failLog = false, tapId = 0;
         await withBotApi(async (method, params) => {
             trace.push({ method, params });
-            if (method === 'getChatMember') return { status: 'member' };
+            if (method === 'getChatMember') return { status: role };
+            if (method === 'sendDocument' && failLog) throw new BotApiError('Cannot attach log', 403);
             if (method === 'editMessageMedia') {
                 assert.match(await log(1), /gedcom\.read\.indi[\s\S]+gedcom\.read\.chil[\s\S]+gedcom\.read\.fam[\s\S]+gedcom\.built from=0 cursor=\d+[\s\S]+gedcom\.upload bytes=\d+\n$/);
                 exportSeen = true;
@@ -488,7 +498,21 @@ if (process.argv[2] === '--run-bundle') {
             }
             return { message_id: 100 + trace.length };
         }, async () => {
-            const tap = data => deliver(callback, 'callback_query', { id: data, from, data, message: { chat, message_id: 35 } });
+            const tap = (data, messageId = 35, author = from, target = chat) => deliver(callback, 'callback_query', {
+                id: `delete${++tapId}`, from: author, data, message: { chat: target, message_id: messageId, message_thread_id: 42,
+                    caption: 'Existing caption', document: { file_id: 'existing' } },
+            });
+            const toast = () => trace.findLast(row => row.method === 'answerCallbackQuery').params.text;
+            const prompt = async (target = chat, author = from) => {
+                const start = trace.length;
+                await tap('tree:delete', 35, author, target);
+                const offset = trace.findIndex((row, i) => i >= start && (row.method === 'sendDocument' || row.method === 'sendMessage' && failLog)
+                    && (!failLog || row.method === 'sendMessage'));
+                assert.ok(offset >= start);
+                assert.equal(trace[offset].params.message_thread_id, 42);
+                return { id: 101 + offset, ...trace[offset].params };
+            };
+            const buttons = panel => panel.reply_markup.inline_keyboard[0].map(button => button.callback_data);
             await command(tree);
             await command('/gedcom');
             assert.ok(exportSeen);
@@ -510,21 +534,99 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = true;
             try { await command('/gedcom'); } finally { failEnqueue = false; }
             assert.match(trace.at(-1).params.text, /Не удалось поставить выгрузку/);
-            await tap('del');
-            assert.ok(trace.some(row => row.params.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === 'del:yes'));
-            failDelete = true;
-            await assert.rejects(tap('del:yes'), /SQLITE_BUSY/);
-            assert.match(await log(1), /ERROR delete\.clear\.indi: SQLITE_BUSY/);
-            failDelete = false;
-            await tap('del:yes');
-            assert.match(await log(1), /delete\.clear\.done[\s\S]+delete\.report[\s\S]+delete\.done/);
-            assert.equal(await db.$count(indi), 0);
-            await command(tree);
-            await post({ chat: { id: -1, type: 'supergroup' }, text: '/rm gedcom' });
-            assert.match(await log(-1), /delete\.command\.denied/);
+            for (const old of ['del', 'del:yes', 'del:no', 'del:yes:1234567890abcdef12345678']) {
+                const start = trace.length;
+                await tap(old);
+                assert.equal(toast(), 'Устарело');
+                assert.deepEqual(trace.slice(start).at(-1), { method: 'editMessageReplyMarkup', params: {
+                    chat_id: chat.id, message_id: 35, reply_markup: { inline_keyboard: [] },
+                } });
+            }
             assert.equal(await db.$count(indi), 3);
+            const cancelled = await prompt();
+            assert.equal(cancelled.document.filename, 'log.txt');
+            assert.match(cancelled.caption, /^Древо чата: таблица \| полей \| строк \| байт\nindi \| 20 \| 3 \| \d+\nfam \| 13 \| \d+ \| \d+\nchil \| 5 \| \d+ \| \d+\nedges \| 7 \| \d+ \| \d+\nУдалить всё древо чата\?$/);
+            assert.deepEqual(cancelled.reply_markup.inline_keyboard[0].map(button => button.text), ['Да', 'Нет']);
+            const [cancelYes, no] = buttons(cancelled);
+            await tap(cancelYes, cancelled.id + 1);
+            assert.match(toast(), /устарел/);
+            await tap(cancelYes, cancelled.id, { ...from, id: 2 });
+            assert.match(toast(), /устарел/);
+            await tap(cancelYes, cancelled.id, from, { ...chat, id: 2 });
+            assert.match(toast(), /устарел/);
+            await tap(no, cancelled.id);
+            assert.equal(toast(), 'Отменено');
+            assert.equal(trace.at(-1).method, 'editMessageReplyMarkup');
+            await tap(cancelYes, cancelled.id);
+            assert.match(toast(), /устарел/);
+            assert.equal(await db.$count(indi), 3);
+
+            const expiring = await prompt();
+            Date.now = () => clock() + 3600001;
+            try { await tap(buttons(expiring)[0], expiring.id); }
+            finally { Date.now = clock; }
+            assert.match(toast(), /устарел/);
+            const fail = await prompt();
+            failDelete = true;
+            await tap(buttons(fail)[0], fail.id);
+            assert.match(await log(1), /ERROR delete\.clear\.indi: SQLITE_BUSY/);
+            assert.match(trace.at(-1).params.text, /Подробности: \/ → 🗑️/);
+            failDelete = false;
+            await tap(buttons(fail)[0], fail.id);
+            assert.match(toast(), /устарел/);
+            assert.equal(await db.$count(indi), 3);
+
+            await command('/trim1');
+            const other = { id: -1, type: 'supergroup' };
+            await post({ chat: other, text: tree });
+            const before = trace.length;
+            await tap('tree:delete', 35, from, other);
+            role = 'administrator';
+            await tap('tree:delete', 35, from, other);
+            assert.equal(toast(), 'Только владелец чата');
+            assert.ok(!trace.slice(before).some(row => row.method === 'sendDocument'));
+            role = 'creator';
+            const groupPreview = await prompt(other);
+            role = 'administrator';
+            await tap(buttons(groupPreview)[0], groupPreview.id, from, other);
+            assert.equal(toast(), 'Только владелец чата');
+            assert.equal(await db.$count(indi, eq(indi.chatId, other.id)), 3);
+            role = 'member';
+
+            const panel = await prompt();
+            const [yes] = buttons(panel);
+            await db.insert(gedExportJob).values({ key: 'read:1:another-export', progress: '{}', expires: Date.now() + 60000 }).run();
+            await tap(yes, panel.id);
+            assert.match(toast(), /Древо чата занято/);
+            await db.delete(gedExportJob).where(eq(gedExportJob.key, 'read:1:another-export')).run();
+            const filesBefore = trace.filter(row => row.method === 'sendDocument').length;
+            await tap(yes, panel.id);
+            assert.match(await log(1), /delete\.clear\.done[\s\S]+delete\.report[\s\S]+delete\.done/);
+            assert.match(await log(1), /SQLITE_BUSY/, 'Delete retains earlier journal entries');
+            assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 0);
+            assert.equal(await db.$count(indi, eq(indi.chatId, other.id)), 3);
+            assert.equal(await db.$count(settings, eq(settings.chatId, chat.id)), 1);
+            assert.equal(trace.filter(row => row.method === 'sendDocument').length, filesBefore, 'Delete makes no backup');
+            await tap(yes, panel.id);
+            assert.match(toast(), /устарел/);
+            const empty = await prompt();
+            assert.equal(empty.caption, 'Древо чата: таблица | полей | строк | байт\nindi | 20 | 0 | 0\nfam | 13 | 0 | 0\nchil | 5 | 0 | 0\nedges | 7 | 0 | 0\nДрево чата пусто.');
+            assert.deepEqual(empty.reply_markup.inline_keyboard, []);
+            const fileCount = trace.filter(row => row.method === 'sendDocument').length;
+            await command('/log');
+            assert.equal(trace.filter(row => row.method === 'sendDocument').length, fileCount);
+            await command(tree);
+            failLog = true;
+            const fallback = await prompt();
+            failLog = false;
+            assert.match(fallback.text, /Удалить всё древо чата\?[\s\S]+Журнал не приложен/);
+            await tap(buttons(fallback)[1], fallback.id);
+            assert.equal(toast(), 'Отменено');
+            await post({ chat: other, text: '/rm gedcom' });
+            assert.match(await log(-1), /delete\.command\.denied/);
+            assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 3);
             await command('/rm gedcom');
-            assert.equal(await db.$count(indi), 0);
+            assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 0);
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
             assert.doesNotMatch(await log(1), /gedcom\.read|SQLITE_BUSY/);
         });
@@ -696,7 +798,9 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(!trace.some(row => /import\.(?:prepare\.|apply\.(?:persons|estimated|families|children|edges|adoptions)\b)/.test(row.params.text ?? '')));
             assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.params.text ?? '')));
             assert.ok(!trace.some(row => row.params.text?.startsWith('Импорт +')));
-            await post({ chat: { id: 30, type: 'private' }, text: '/log' });
+            const diagnostics = (id, type = 'private') => deliver(callback, 'callback_query', { id: `stats-${id}`, from,
+                data: 'tree:delete', message: { chat: { id, type }, message_id: 200 } });
+            await diagnostics(30);
             const { document, caption } = trace.at(-1).params;
             assert.equal(document.filename, 'log.txt');
             assert.match(caption, /indi \| 20 \| 5257 \| \d+/);
@@ -712,13 +816,13 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(content, /import\.done\n/);
             assert.match(content, /import\.write\.done[\s\S]+import\.report[\s\S]+import\.done/);
             assert.doesNotMatch(content, /Родитель|Person |ДО ИМПОРТА|Соседний чат/);
-            await post({ chat: { id: 31, type: 'private' }, text: '/log' });
+            await diagnostics(31);
             assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Соседний чат');
-            await command('/log');
+            await diagnostics(1);
             assert.equal(new TextDecoder().decode(trace.at(-1).params.document.bytes), 'Журнала пока нет.\n');
             assert.match(trace.at(-1).params.caption, /indi \| 20 \| 0 \| 0/);
-            await post({ chat: { id: -30, type: 'supergroup' }, text: '/log' });
-            assert.match(trace.at(-1).params.text, /только администраторам/);
+            await diagnostics(-30, 'supergroup');
+            assert.match(trace.at(-1).params.text, /Только владелец чата/);
             await db.update(runtimeJournal).set({ content: 'OUTDATED' + 'x'.repeat(63993) }).where(eq(runtimeJournal.chatId, 31)).run();
             await post({ chat: { id: 31, type: 'private' }, text: '/' });
             const retained = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, 31)).get();
@@ -1003,8 +1107,18 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(recovery.messageId, panel.messageId);
             await command('Параллельная запись 1960-01-01');
             assert.match(trace.at(-1).text, /Идёт импорт/);
-            await command('/log');
-            assert.equal(trace.at(-1).markup, undefined);
+            await post({ text: '/', message_thread_id: 42 });
+            const menu = trace.at(-1);
+            assert.ok(menu.markup.inline_keyboard.flat().some(button => button.callback_data === 'tree:delete'));
+            await deliver(callback, 'callback_query', { id: 'interrupted-diagnostics', from, data: 'tree:delete',
+                message: { chat, message_id: menu.messageId, message_thread_id: 42 } }, false);
+            const diagnostics = trace.at(-1);
+            assert.equal(diagnostics.filename, 'log.txt');
+            assert.equal(diagnostics.thread, 42);
+            assert.match(diagnostics.markup.inline_keyboard[0][0].callback_data, /^tree:delete:yes:/);
+            await tap(diagnostics, 0, false);
+            assert.match(trace.at(-1).text, /Древо чата занято|Идёт импорт древа/);
+            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             await tap(recovery, 0);
             assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
             await command('/rm gedcom');
@@ -1257,7 +1371,7 @@ if (process.argv[2] === '--run-bundle') {
         assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '')));
-        assert.equal(trace.filter(row => row.filename === 'log.txt').length, 1, 'Only explicit /log sends a journal');
+        assert.equal(trace.filter(row => row.filename === 'log.txt').length, 1, 'Only explicit diagnostics sends a journal');
     });
 
     test('built tgcloud rejects pre-upgrade import buttons without reading obsolete storage', t => {

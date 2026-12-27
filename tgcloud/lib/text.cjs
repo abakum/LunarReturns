@@ -11,27 +11,25 @@ const { DEAT_Y_ABT } = require('./event-time.cjs');
 const REPLY_TARGET_ERROR = "Не удалось найти цитируемую запись в древе этого чата. Ответьте на актуальное событие пользователя, расчёт, фокус или экспорт ветви самого бота с однозначным героем. Для всего чата отправьте команду без ответа.";
 
 const DAILY_HELP = 'Блок «Сейчас» приходит ежедневно, если включён колокольчик или хотя бы один религиозный календарь.\n';
-const DNA_HELP = '🧬 Сейчас: роспись без дополнительных файлов.\n';
 const GEDCOM_BACKUP_NAME = 'Прежнее древо чата.ged';
 const HELP = "Отправьте событие, покажу лунно-солнечные юбилеи:\n"
     + "Иван 1950-01-02 12:30 (Пермь)\n"
     + "Без времени — полдень, без зоны — МСК. Можно указать дату смерти.\n\n"
     + "Часовой пояс только в скобках: (UTC+5), (МСК-2), (GMT).\n\n"
     + "Кнопки под ответом: 👎 — удалить событие, 👀/🌙 — подробно/сжато.\n"
-    + "🔔 — список событий, 🧬 — древо, -+= — родословная роспись.\n"
-    + "Цифры задают радиус родни для 🔔 и 🧬; -+= выводит всю ветвь потомков.\n\n"
+    + "🔔 — список событий, 🧬 — GEDCOM, 🔗 — роспись, 🧾 — таблица CSV.\n"
+    + "🌐 — HTML, 📖 — EPUB, 🖨️ — PDF. 🗑️ — статистика и удаление древа.\n"
+    + "Цифры меняют радиус выгрузок и списка событий; 🔗 и 🧾 показывают всю ветвь потомков.\n\n"
     + "/today — «Сейчас» по МСК и события по подписке. Можно вызвать повторно.\n"
     + "/bell — список событий, /gedcom — древо: в ответ на событие — родня героя, без ответа — весь чат. /bell2 и /gedcom2 — радиус 2.\n"
     + "/bell0 и /bell1 без ответа выключают и включают ежедневные оповещения о годовщинах, не затрагивая религиозные дни и список 🔔.\n"
     + DAILY_HELP
     + "/epub, /pdf и /html — древо одним файлом. В ответ на запись или фокус у /bell, /gedcom, /epub, /pdf и /html суффикс 1–9 задаёт радиус (например, /html9). Без суффикса экспорты берут радиус из заголовка, иначе 1; /bell берёт 1. Без ответа суффиксы 2–9 не ограничивают выдачу по чату.\n"
-     + "🧬 показывает роспись. Без ответа /gedcom1, /pdf1, /epub1 и /html1 добавляют файлы к 🧬; суффикс 0 отключает формат.\n"
-     + "/csv1 добавляет .ged.csv к полной росписи через /links, связи и -+=; /csv0 отключает CSV (по умолчанию).\n"
-    + DNA_HELP
     + "/links — родословная роспись: в ответ — ветвь героя, без ответа — весь чат.\n"
+    + "/csv — та же роспись одним файлом .ged.csv.\n"
     + "/fynny0 — обычные названия родства, /fynny1 — цепочки (fynny=0).\n"
     + "/trim1 — импорт .ged/.ged.txt: инициалы, без мест и примечаний; /trim0 — полные данные (trim=0).\n"
-    + `/hide1 — в .ged, .html, .pdf, .epub и росписи-файле 🧬 оставлять только годы событий живых и убирать их свободные примечания; /hide0 — полные данные (hide=0). Сообщения и резерв «${GEDCOM_BACKUP_NAME}» остаются полными. Защищённые файлы не подходят для точного восстановления.\n`
+     + `/hide1 — в .ged, .html, .pdf, .epub и .ged.csv оставлять только годы событий живых и убирать их свободные примечания; /hide0 — полные данные (hide=0). Роспись 🔗 и резерв «${GEDCOM_BACKUP_NAME}» остаются полными. Защищённые файлы не подходят для точного восстановления.\n`
     + "/текст — поиск по началу строки (/Иван или /Иван Петров или /Иван Петров 1991).\n"
     + "/ текст — поиск по подстроке. Справочник поиска: https://github.com/abakum/LunarReturns/blob/main/SEARCH.md\n\n"
     + "Родословная роспись обычным сообщением добавляет данные; в ответ на событие ЗАМЕНЯЕТ ветвь героя.\n"
@@ -40,17 +38,14 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "Формат росписи: https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md";
 
 function helpText(settings = {}, scheduled = true) {
-    const formats = ['gedcom', 'pdf', 'epub', 'html'].filter(key => settings[key]).map(key => key.toUpperCase());
     return (scheduled ? HELP : HELP.replace(DAILY_HELP, ''))
-        .replace(DNA_HELP, formats.length ? `🧬 Сейчас: роспись + ${formats.join(', ')}.\n` : DNA_HELP)
         .replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
         .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
         .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
 }
 
 function isHelpText(text) {
-    const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)')
-        .replace(/^🧬 Сейчас: роспись.*\n/m, DNA_HELP);
+    const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)');
     return normalized === HELP || normalized === helpText({}, false);
 }
 
@@ -110,14 +105,14 @@ function resolveReplyRecord(records, text, bot = false, context = null, strict =
 
 const TREE_EXPORT_COMMAND = /^\/(gedcom|epub|pdf|html)([1-9])?(?:@\S+)?$/i;
 const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
-const CHAT_SWITCH_COMMAND = /^\/(gedcom|pdf|epub|html|bell|csv)([01])(?:@[a-z0-9_]+)?$/i;
+const CHAT_SWITCH_COMMAND = /^\/(bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
 function chatPersonKey(name, date, abt) {
     if (!name || name !== name.trim() || /^[\/+\-=]/.test(name) || /[#\x00-\x1f\x7f\u2028\u2029]/.test(name)) return null;
     const query = '/' + name + (date != null ? ' ' + approxOut(date, abt) : '');
     if (TREE_EXPORT_COMMAND.test(query) || BELL_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
-        || /^\/(?:start|today|links|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
+        || /^\/(?:start|today|links|csv|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
     return query;
 }
 
@@ -151,10 +146,8 @@ function findPersonSearch(rows, parsed, ambiguousRows) {
     return matches.length > 1 ? false : matches[0] ?? null;
 }
 
-function chatSwitchText(key, enabled) {
-    if (key === 'bell') return 'Ежедневные оповещения о годовщинах ' + (enabled ? 'включены.' : 'выключены.');
-    if (key === 'csv') return 'CSV для полной росписи ' + (enabled ? 'включён.' : 'выключен.');
-    return '🧬 ' + key.toUpperCase() + ': ' + (enabled ? 'включён.' : 'выключен.');
+function chatSwitchText(enabled) {
+    return 'Ежедневные оповещения о годовщинах ' + (enabled ? 'включены.' : 'выключены.');
 }
 
 function exportReplyRadius(suffix, botReplyText) {

@@ -22,11 +22,11 @@ for (const input of [pack, NOT_FOR_GRAFT + '\n' + pack, '\uFEFF' + NOT_FOR_GRAFT
     assert.ok(files.csv().content.includes('\t'));
 }
 
-function run(platform, name, commands, extra = {}) {
+function run(platform, name, commands, extra = {}, options = []) {
     const trace = path.join(tmp, name + '.jsonl');
     const result = spawnSync(process.execPath,
         [platform === 'vk' ? 'dev/vk-repl.mjs' : 'dev/repl.mjs', '--fresh',
-            ...(platform === 'tg' ? ['--private'] : [])], {
+            ...(platform === 'tg' ? ['--private'] : []), ...options], {
             cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 120000,
             maxBuffer: 16 * 1024 * 1024, input: commands.join('\n') + '\n',
             env: { ...process.env, LR_DB: path.join(tmp, name + '.db'),
@@ -39,59 +39,94 @@ function run(platform, name, commands, extra = {}) {
     assert.doesNotMatch(log, /ERROR:|TypeError|ReferenceError/);
     return { log, calls: fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse) : [] };
 }
-const commands = [pack.replaceAll('\n', '\\n'), '/', '/csv1', '/4 4', '/links', '!wait 300'];
+const vkCommands = [pack.replaceAll('\n', '\\n'), '/', '/4 2', '/4 2', '/4 3', '/links', '/csv'];
+const tgCommands = [pack.replaceAll('\n', '\\n'), '/', '/4 3', '/4 4', '/links', '/csv'];
+const contentsOf = body => body.slice(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--'));
 for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], ['csv-fail', { LR_CSV_FAIL: '1' }]]) {
-    const { calls, log } = run('vk', name,
-        name === 'csv-fail' ? [...commands.slice(0, -1), '!wait 5500'] : commands, extra);
+    const { calls, log } = run('vk', name, vkCommands, extra);
     const edits = calls.filter(c => c.method === 'messages.edit' && c.params.attachment);
     const button = edits.filter(c => c.params.conversation_message_id);
     const links = edits.filter(c => c.params.message_id);
-    assert.equal(button.length, name === 'retry' ? 2 : 1, log);
-    assert.equal(links.length, 1, log);
-    for (const c of edits) {
-        assert.equal(c.params.message, '-+=');
-        assert.equal(c.params.attachment.split(',').length, name === 'csv-fail' ? 1 : 2);
-    }
+    assert.equal(button.length, name === 'retry' ? 3 : name === 'csv-fail' ? 1 : 2, log);
+    assert.equal(links.length, name === 'csv-fail' ? 1 : 2, log);
+    assert.ok(edits.every(c => c.params.attachment.split(',').length === 1));
+    assert.ok(edits.every(c => c.params.message === 'Древо чата'));
     const kb = JSON.parse(button.at(-1).params.keyboard);
-    assert.ok(kb.buttons.flat().some(b => b.action.label === '-+='));
+    assert.ok(kb.buttons.flat().some(b => b.action.label === '🔗'));
     if (name === 'retry') assert.deepEqual(button[0].params, button[1].params);
-    if (name === 'csv-fail') assert.match(log, /csv upload:/);
+    if (name === 'csv-fail') assert.match(log, /Не удалось выгрузить CSV/);
     const uploads = calls.filter(c => c.method === 'upload');
+    assert.deepEqual(uploads.map(c => /\.ged\.(txt|csv)"/.exec(c.body)?.[1]), ['txt', 'csv', 'txt', 'csv']);
     for (const ext of ['txt', 'csv']) {
         const bodies = uploads.filter(c => c.body.includes('.ged.' + ext + '"'));
         assert.equal(bodies.length, 2);
         const expected = ext === 'txt' ? '\uFEFF' + NOT_FOR_GRAFT : '\uFEFF';
-        assert.ok(bodies.every(c => c.body.includes(expected)));
-        const content = b => b.slice(b.indexOf('\r\n\r\n') + 4, b.lastIndexOf('\r\n--'));
-        assert.equal(content(bodies[0].body), content(bodies[1].body));
+        assert.ok(bodies.every(c => contentsOf(c.body).startsWith(expected)));
+        assert.equal(contentsOf(bodies[0].body), contentsOf(bodies[1].body));
     }
-    console.log('VK ' + name + ': button + /links OK');
+    console.log('VK ' + name + ': buttons + /links and /csv OK');
 }
 for (const platform of ['vk', 'tg']) {
-    const switches = [pack.replaceAll('\n', '\\n'), '/', '/4 4', '/links', '/csv1', '/4 4', '/links', '/csv0', '/4 4', '/links'];
-    const { log: switched, calls } = run(platform, platform + '-csv-switch', switches.flatMap(command =>
-        platform === 'vk' && (command === '/4 4' || command === '/links') ? [command, '!wait 300'] : [command]));
+    const switches = [pack.replaceAll('\n', '\\n'), '/csv1', '/links', '/csv0', '/links', '/csv'];
+    const { log: switched, calls } = run(platform, platform + '-csv-switch', switches);
     assert.deepEqual(platform === 'vk' ? calls.filter(c => c.method === 'upload').map(c => /\.ged\.(txt|csv)"/.exec(c.body)?.[1])
-        : Array.from(switched.matchAll(/sendDocument: Древо чата\.ged\.(txt|csv)/g), m => m[1]),
-    ['txt', 'txt', 'txt', 'csv', 'txt', 'csv', 'txt', 'txt'], switched);
-    const { log } = run(platform, platform + '-empty', ['/', '/2 4', '/links']);
-    assert.match(log, /древо пусто|связей пока нет/);
-    assert.doesNotMatch(log, /вложение|sendDocument:/);
+        : Array.from(switched.matchAll(/(?:sendDocument|editMessageMedia): Древо чата\.ged\.(txt|csv)/g), m => m[1]),
+    ['txt', 'txt', 'csv'], switched);
+    const { log } = run(platform, platform + '-empty', ['/', ...(platform === 'vk' ? ['/2 2', '/2 2', '/2 3'] : ['/2 3', '/2 4']), '/links', '/csv']);
+    assert.match(log, /древо пусто|связей пока нет/i);
+    assert.doesNotMatch(log, /вложение|sendDocument:|editMessageMedia:/);
 }
-const txtFail = run('vk', 'txt-fail', [...commands.slice(0, -1), '!wait 5500'], { LR_TXT_FAIL: '1' });
+const txtFail = run('vk', 'txt-fail', vkCommands, { LR_TXT_FAIL: '1' });
 assert.equal(txtFail.calls.filter(c => c.method === 'messages.edit' && c.params.message.startsWith('💥')).length, 2);
-assert.equal(txtFail.calls.filter(c => c.method === 'upload' && c.body.includes('.ged.csv"')).length, 0);
-assert.match(txtFail.log, /Не удалось выложить файл/);
-const tg = run('tg', 'tg-export', commands.slice(0, -1));
-assert.equal((tg.log.match(/sendDocument:/g) || []).length, 4, tg.log);
-assert.equal((tg.log.match(/sendDocument: Древо чата.ged.csv/g) || []).length, 2, tg.log);
-assert.match(tg.log, /\[4\.4\] -\+=/);
+assert.equal(txtFail.calls.filter(c => c.method === 'upload' && c.body.includes('.ged.csv"')).length, 2);
+assert.match(txtFail.log, /Не удалось выложить роспись/);
+const tg = run('tg', 'tg-export', tgCommands);
+assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia):/g) || []).length, 4, tg.log);
+assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.ged\.csv/g) || []).length, 2, tg.log);
+assert.match(tg.log, /\[4\.3\] 🔗/);
 const vkCalls = fs.readFileSync(path.join(tmp, 'normal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
 for (const ext of ['txt', 'csv']) {
     const body = vkCalls.find(c => c.method === 'upload' && c.body.includes('.ged.' + ext + '"')).body;
-    const content = body.slice(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--'));
+    const content = contentsOf(body);
     const output = tg.log.match(new RegExp('→ (.+Древо чата\\.ged\\.' + ext + ')'))[1];
     assert.equal(fs.readFileSync(output, 'utf8'), content);
+}
+{
+    const tree = pack + '\n---Внук 2001-01-01\n-Посторонний 1980-01-01';
+    const { calls, log } = run('vk', 'focus-exports', [tree.replaceAll('\n', '\\n'), 'Отец 1950-01-01', '>4 /',
+        '/6 1', '/6 5', '/6 1', '/6 5', '/6 3', '/6 1', '/6 2', '/6 3', '>6 /csv', '>6 /gedcom1', '>2 /csv']);
+    assert.match(log, /2 Отец 1950-01-01\n\s*\n\s*♑/);
+    assert.match(log, /1 Отец 1950-01-01\n\s*-Отец[\s\S]*---Внук 2001-01-01/);
+    assert.match(log, /Не удалось найти цитируемую запись/);
+    const files = calls.filter(c => c.method === 'upload').map(c => contentsOf(c.body));
+    assert.equal(files.length, 4, log);
+    assert.equal(files[0], files[2]);
+    assert.equal(files[1], files[3]);
+    assert.match(files[0], /Внук/);
+    assert.doesNotMatch(files[0], /Посторонний/);
+    assert.doesNotMatch(files[1], /Внук|Посторонний/);
+}
+{
+    const { calls, log } = run('vk', 'cancel-html', [pack.replaceAll('\n', '\\n'), '/', '/4 2', '/4 4'],
+        { LR_PARITY_EXPORT_CANCEL: '1' }, ['--long-poll']);
+    assert.ok(calls.some(c => c.method === 'export_aborted'), log);
+    assert.ok(calls.some(c => c.method === 'messages.sendMessageEventAnswer' && c.params.event_id === 'parity-export-cancel'
+        && /отмен/i.test(c.params.event_data)), log);
+    assert.ok(!calls.some(c => c.method === 'docs.save' || c.method === 'messages.edit' && c.params.attachment), log);
+}
+{
+    const tree = '-Герой 1970-03-05 ^тайна\n--Потомок 2000-05-05 ^заметка';
+    const { calls, log } = run('vk', 'hide-csv', [tree.replaceAll('\n', '\\n'), 'Герой 1970-03-05', '/hide1',
+        '/csv', '>4 /csv', '>4 /links']);
+    const csv = calls.filter(c => c.method === 'upload').map(c => contentsOf(c.body));
+    assert.equal(csv.length, 2, log);
+    for (const file of csv) {
+        assert.match(file, /Герой\t1970/);
+        assert.match(file, /Потомок\t2000/);
+        assert.doesNotMatch(file, /-03-05|-05-05|тайна|заметка/);
+    }
+    assert.match(log, /-Герой 1970-03-05/);
+    assert.match(log, /--Потомок 2000-05-05/);
 }
 for (const platform of ['vk', 'tg']) {
     for (const long of [false, true]) {
@@ -101,7 +136,7 @@ for (const platform of ['vk', 'tg']) {
             [tree.replaceAll('\n', '\\n'), 'Отец 1950-01-01', '>3 /links',
                 ...(platform === 'vk' ? ['!wait 300'] : [])]);
         assert.doesNotMatch(log, /csv|fetch failed|upload:/);
-        if (long) assert.match(log, platform === 'tg' ? /sendDocument:/ : /📎 вложение/);
+        if (long) assert.match(log, platform === 'tg' ? /sendDocument:|editMessageMedia:/ : /📎 вложение/);
         else assert.match(log, /-Отец 1950-01-01/);
         if (platform === 'vk') assert.equal(calls.filter(c => c.method === 'upload').length, long ? 1 : 0);
     }
@@ -119,7 +154,7 @@ const inputFile = path.join(tmp, name + '.ged.txt');
 fs.writeFileSync(inputFile, source);
 for (const platform of ['tg', 'vk']) {
     const { log, calls } = run(platform, platform + '-' + name,
-        ['!txt ' + inputFile, '/2 2', '/csv1', '/links', '/bell', '!dump', ...(platform === 'vk' ? ['!wait 300'] : [])]);
+         ['!txt ' + inputFile, '/2 2', '/csv', '/links', '/bell', '!dump']);
     assert.match(log, count);
     assert.doesNotMatch(log, /💥/);
     assert.match(log, /Иван|Отец/);
@@ -157,7 +192,7 @@ console.log('Logs: ' + tmp);
 for (const platform of ['tg', 'vk']) {
     const fixture = path.resolve('dev/fixtures/repeated-full-couple-marriages.ged');
     const first = run(platform, platform + '-repeated-ged',
-        ['!ged ' + fixture, '/2 2', '/csv1', '/links', '/bell', '!dump', ...(platform === 'vk' ? ['!wait 300'] : [])]);
+         ['!ged ' + fixture, '/2 2', '/csv', '/links', '/bell', '!dump']);
     const exported = (result, ext) => {
         if (platform === 'tg') {
             const output = result.log.match(new RegExp('→ (.+(?:Древо чата|Гедком-древо чата)\\.ged' + (ext ? '\\.' + ext : '') + ')\\r?$','m'));
@@ -203,7 +238,7 @@ for (const platform of ['tg', 'vk']) {
         const input = kind === 'notes' ? '!txt ' + notesFile
             : '!ged ' + path.resolve('dev/fixtures/hash-text-xrefs-dateless-notes.ged');
         const { log, calls } = run(platform, platform + '-' + kind,
-            [input, '/2 2', '/csv1', '/links', '/bell', '!dump', ...(platform === 'vk' ? ['!wait 300'] : [])]);
+             [input, '/2 2', '/csv', '/links', '/bell', '!dump']);
         assert.doesNotMatch(log, /💥/);
         const contents = {};
         for (const ext of ['txt', 'csv']) {

@@ -1,6 +1,7 @@
 import { db } from 'sdk';
 import { eq } from 'sdk/db';
-import { runtimeJournal } from '../schema.js';
+import { gedExportJob, runtimeJournal } from '../schema.js';
+import { statsQuery } from './tree-stats.cjs';
 
 const limit = 64000;
 
@@ -27,13 +28,25 @@ const tables = [
     ['fam', 13, ['xref', 'husb', 'wife', 'marr_d', 'marr_plac', 'div_d', 'div_plac', 'note']],
     ['chil', 5, ['fam', 'indi']],
     ['edges', 7, ['parent', 'child', 'who', 'fam_xref', 'pair_cand']],
-    ['settings', 2, ['config']],
-    ['ged_import_panel', 6, ['file_id', 'file_name']],
-    ['runtime_journal', 2, ['content']],
-    ['focus_view', 6, ['pkey']],
 ];
-const statsQuery = tables.map(([table, columns, fields]) => `SELECT '${table}' AS name, ${columns} AS fields,
-    count(*) AS row_count, coalesce(sum(${fields.map(field => `coalesce(length(CAST(${field} AS BLOB)),0)`).join('+')}),0) AS text_bytes
-    FROM ${table} WHERE chat_id=:chat`).join('\nUNION ALL\n');
+const dbStatsQuery = statsQuery(tables, ':chat');
 
-export const importDbStats = chatId => db.all(statsQuery, { ':chat': chatId });
+export const importDbStats = chatId => db.all(dbStatsQuery, { ':chat': chatId });
+
+// Store one expiring confirmation per chat in the existing operation table, outside the gate keys.
+const deleteKey = chatId => `delete:${chatId}`;
+export async function bindTreeDelete(chatId, id, messageId, userId, ttl) {
+    const values = { progress: JSON.stringify({ id, messageId, userId }), expires: Date.now() + ttl };
+    await db.insert(gedExportJob).values({ key: deleteKey(chatId), ...values })
+        .onConflictDoUpdate({ target: gedExportJob.key, set: values }).run();
+}
+
+export async function matchTreeDelete(chatId, id, messageId, userId) {
+    const row = await db.select().from(gedExportJob).where(eq(gedExportJob.key, deleteKey(chatId))).get();
+    if (row?.expires > Date.now() && row.progress === JSON.stringify({ id, messageId, userId })) return row;
+}
+
+export async function consumeTreeDelete(row) {
+    return (await db.delete(gedExportJob).where(eq(gedExportJob.key, row.key), eq(gedExportJob.progress, row.progress),
+        eq(gedExportJob.expires, row.expires)).run()).rowsAffected === 1;
+}

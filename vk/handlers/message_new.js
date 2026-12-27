@@ -16,11 +16,11 @@ const isStart = (text, payload) => {
 module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) => {
     const {
         applyTree, bellKeyboard, computeExport, cutAndGraft, editTrigger, parseImport,
-        focusHead, focusSpousePairs, focusText, getSettings, handleGedDrop, handleTxtDrop, hasTree, holdAttach,
-        isChatAdmin, linkPairs, messagesSend, mskNowParts, ownerKeyboard, personRows, pkey,
-        recordOf, relKeyboard, replaceWithGedcom, resolveReply, sendChatFlatArtifacts, sendFocus,
-        sendExactSearchResult, sendGedcom, sendJubileeMsg, sendPdf, sendViewer, setChatSetting, splitText, unpay,
-        todayMessages, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
+        focusSpousePairs, getSettings, handleGedDrop, handleTxtDrop, holdAttach,
+        linkPairs, messagesSend, peerKeyboard, personRows, pkey,
+        recordOf, replaceWithGedcom, resolveReply, runVkExport, sendFocus,
+        sendExactSearchResult, sendJubileeMsg, setChatSetting, splitText, unpay,
+        todayMessages, upsertPerson, vkApi, voiceLibrary, weddingRows,
     } = deps;
     const richText = voiceLibrary?.isRichText(msg);
     if (source === "catch_up") {
@@ -33,7 +33,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
         console.log("action:", msg.action.type, "peer", peerId, "member", msg.action.member_id ?? "");
         if (msg.action.type === "chat_invite_user" && msg.action.member_id !== -groupId) {
             await messagesSend(peerId, helpText(getSettings(peerId)), 0, msg.conversation_message_id,
-                deps.helpKeyboard((ownerId && msg.action.member_id === ownerId) ? ownerKeyboard() : bellKeyboard()));
+                bellKeyboard());
         }
         return;
     }
@@ -181,19 +181,20 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             else {
                 const key = setting[1].toLowerCase(), enabled = setting[2] === "1";
                 setChatSetting(peerId, key, enabled);
-                await messagesSend(peerId, chatSwitchText(key, enabled), msgId, convMsgId);
+                await messagesSend(peerId, chatSwitchText(enabled), msgId, convMsgId);
             }
             return;
         }
         const exportCommand = TREE_EXPORT_COMMAND.exec(text.trim());
         const bm = BELL_COMMAND.exec(text.trim());
-        const scopedCommand = isStart(text, payload) || exportCommand || bm
-            || /^\/links(?:@\S+)?$/i.test(text.trim())
-            || text.trim().toLowerCase() === "связи";
+        const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text.trim());
+        const format = exportCommand?.[1].toLowerCase() ?? (bm ? 'bell'
+            : flatCommand?.[1].toLowerCase() ?? (text.trim().toLowerCase() === 'связи' ? 'links' : null));
+        const scopedCommand = isStart(text, payload) || format;
         let ged;
         const getGed = async () => ged === undefined ? (ged = await parseImport(peerId, 'parse_gedcom', text)) : ged;
         if (originalReply && (scopedCommand || anchorInput) && !await getGed()) {
-            if (!resolved) {
+            if (!resolved || resolved.d == null && format) {
                 await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
                 return;
             }
@@ -208,10 +209,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
                     return;
                 }
             }
-            let kb;
-            if (peerId < 2000000000) kb = relKeyboard(peerId);
-            else kb = (await isChatAdmin(peerId, fromId)) ? ownerKeyboard() : bellKeyboard();
-            await messagesSend(peerId, helpText(getSettings(peerId)), msgId, convMsgId, deps.helpKeyboard(kb));
+            await messagesSend(peerId, helpText(getSettings(peerId)), msgId, convMsgId, await peerKeyboard(peerId, fromId));
             return;
         }
         const t = text.trim().toLowerCase();
@@ -229,179 +227,13 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             await messagesSend(peerId, "Родство: " + (mode ? "цепочки." : "обычные названия."), msgId, convMsgId);
             return;
         }
-        if (exportCommand) {
-            const format = exportCommand[1].toLowerCase();
-            const hold = source !== 'long_poll' && await messagesSend(peerId, (format === 'pdf' ? '🖨️' : format === 'epub' || format === 'html' ? '📖' : '🧬') + '⏳', msgId, convMsgId);
-            try {
-             const radius = !exportCommand[2] && resolved?.cardRadius || exportReplyRadius(exportCommand[2], replyMsg?.from_id < 0 ? replyMsg.text : null);
-            if (resolved) {
-                const skey = pkey(resolved);
-                const rows = personRows(peerId);
-                const hero = rows.find(p => pkey(p) === skey);
-                if (!hero && format !== 'gedcom') {
-                    await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
-                    return;
-                }
-                const pairs = linkPairs(peerId), spouses = focusSpousePairs(peerId);
-                const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
-                const head = focusHead(skey, r, resolved.dd, resolved.dabt);
-                if (format === 'pdf') {
-                    await sendPdf(peerId, head, skey, r, msgId, convMsgId, hero.xref);
-                    return;
-                }
-                if (format === 'epub' || format === 'html') {
-                    await sendViewer(format, peerId, undefined, head, skey, hero.xref, msgId, convMsgId);
-                    return;
-                }
-                await sendGedcom(peerId, undefined, head, msgId, convMsgId,
-                    { heroKey: skey, heroXref: resolved.fx ?? hero?.xref, radius: r, scoped: true });
-                console.log("focus text:", skey, "радиус", r, "peer", peerId);
-                return;
-            }
-            if (!hasTree(peerId)) { await messagesSend(peerId, "связей пока нет", msgId, convMsgId); return; }
-            if (format === 'epub' || format === 'html') {
-                await sendViewer(format, peerId, undefined, 'Древо чата', null, null, msgId, convMsgId);
-                return;
-            }
-            if (format === 'pdf') { await sendPdf(peerId, 'Древо чата', null, null, msgId, convMsgId); return; }
-            await sendGedcom(peerId, undefined, "Древо чата", msgId, convMsgId);
-            return;
-            } catch (e) {
-                if (deps.isWorkerCancelled?.(e)) throw e;
-                console.error('tree export:', e.message);
-                await messagesSend(peerId, 'Не удалось подготовить файл.', msgId, convMsgId);
-                return;
-            } finally {
-                if (hold) {
-                    try {
-                        const result = await vkApi('messages.delete', { peer_id: peerId, message_ids: hold, delete_for_all: 1 });
-                        if (!(result?.[hold] === 1 || result?.[0]?.response === 1 || result === 1))
-                            throw new Error('Не удалось удалить индикатор экспорта');
-                    } catch {
-                        await vkApi('messages.edit', { peer_id: peerId, message_id: hold, message: 'Экспорт завершён.' })
-                            .catch(e => console.error('export progress:', e.message));
-                    }
-                }
-            }
-        }
-        // /bellN (в ответ на триггер): список родни в радиусе N — как тап 🔔 на
-        // фокусе; без reply — весь список чата (как 🔔 чата), не влезает —
-        // отрезаем (целые строки)
-        if (bm) {
-            const sent = await messagesSend(peerId, "🔔⏳", msgId, convMsgId);
-            const finish = async text => {
-                if (sent) {
-                    try { await vkApi("messages.edit", { peer_id: peerId, message_id: sent, message: text }); return; }
-                    catch (e) { console.error("bell edit:", e.message); }
-                }
-                await messagesSend(peerId, text, msgId, convMsgId);
-            };
-            try {
-            const radius = Number(bm[1]) || 1;
-            if (resolved) {
-                const rec = resolved;
-                if (rec) {
-                    const skey = rec.n + " " + rec.d; // показанный ключ → хранимый
-                    // как тап: радиус не глубже имеющихся связей
-                    const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), skey, radius);
-                    const r = normalizeFocusRadius(radius, depth, COMMAND_MAX_RADIUS);
-                    const txt = await focusText(peerId, skey, r, rec.dd, false, undefined, rec.dabt);
-                    await finish(txt);
-                    console.log("bell text:", skey, "радиус", r, "peer", peerId);
-                    return;
-                }
-            }
-            const { mo, d: dToday } = mskNowParts();
-            const list = upcomingEvents(peerId, false,
-                String(mo).padStart(2, "0") + "-" + String(dToday).padStart(2, "0"));
-            // как у 🔔 чата: список «от сегодня» одним сообщением — что не
-            // влезает, отрезаем (целые строки)
-            const shownList = cutLines(list || "", 4000);
-            await finish(shownList || "Событий нет");
-            console.log("bell chat:", (list ? list.split("\n").length : 0) + "->" + shownList.split("\n").length, "строк, peer", peerId);
-            return;
-            } catch (e) {
-                if (deps.isWorkerCancelled?.(e)) {
-                    if (sent) await vkApi('messages.delete', { peer_id: peerId, message_ids: sent, delete_for_all: 1 }).catch(() => {});
-                    throw e;
-                }
-                console.error("bell text:", e.message);
-                await finish("Не удалось подготовить список. Попробуйте ещё раз.");
-                return;
-            }
-        }
-        // «/links» (в ТГ — кнопка 🔗 под событием): роспись ВЕТВИ героя — как тап
-        // «-+=» на фокусе (>4000 — вложением); без reply — роспись
-        // древа чата (листинг сообщений-связей не восстанавливается)
-        if (/^\/links(?:@\S+)?$/i.test(t) || t === "связи") {
-            let key = null, head = "";
-            if (resolved) {
-                const rec = resolved;
-                if (rec) { key = rec.n + " " + rec.d; head = focusHead(key, 1, rec.dd, rec.dabt); } // показанный ключ → хранимый
-            }
-            const sent = await messagesSend(peerId, (head ? head + "\n" : "") + "-+=⏳", msgId, convMsgId);
-            const edit = message => vkApi("messages.edit", { peer_id: peerId, message_id: sent, message });
-            try {
-            const pack = await computeExport(peerId, key ? 'branch' : 'flat', {}, key);
-            if (!pack) { await edit(key ? "ветвь пуста" : "связей пока нет"); return; }
-            if (!key) {
-                // роспись радиуса — ВСЕГДА файлом (зеркало ТГ sendFlatPack key=null):
-                // «-+=⏳» ответом с цитатой на команду (⏳ = «выполняю, подождите»),
-                // затем ОДНА комбинированная правка того же сообщения — часы
-                // сняты, метка «-+=» и файл в нём же (комбинированная правка
-                // message+attachment по message_id применяет и текст, и вложение;
-                // цитата при ней исчезает — принято); повтор при ошибке; провал
-                // выкладки — текстовая правка «💥». Метка NOT_FOR_GRAFT —
-                // первой строкой файла (роспись радиуса прививке не подлежит)
-                void sendChatFlatArtifacts(peerId, pack, { message_id: sent }, null, "links");
-            } else if (head.length + 1 + pack.length > 4000) {
-                // голова + ✂️⏳ первым сообщением (полное — в файле); ВСЯ роспись —
-                // файлом асинхронно: upload долгий, ответ — сразу; файл правкой
-                // приклеивается к тому же сообщению (⏳ снят, ✂️ остаётся),
-                // мимо — отдельным сообщением
-                const head0 = head || "Древо чата";
-                // перелив: порядок строк — герой, метка (правило у NOT_FOR_GRAFT)
-                const ngHead0 = head0 + "\n" + NOT_FOR_GRAFT;
-                await edit(ngHead0 + "\n✂️⏳");
-                (async () => {
-                    try {
-                        // ветвь — полная роспись («-+=») без метки; древо чата метку
-                        // уже несёт (chatFlatText)
-                        const att = await vkUploadDoc(peerId,
-                            fileBaseOf(head0) + ".ged.txt", "\uFEFF" + pack);
-                        try {
-                            await vkApi("messages.edit", {
-                                peer_id: peerId, message_id: sent, attachment: att });
-                            // правка без attachment сбрасывает вложения — повторяем
-                            await vkApi("messages.edit", {
-                                peer_id: peerId, message_id: sent, attachment: att,
-                                message: ngHead0 + "\n✂️" });
-                        } catch (e) {
-                            console.error("links edit:", e.message, "— отношу файлом");
-                            try { await vkApi("messages.edit", {
-                                peer_id: peerId, message_id: sent, message: ngHead0 + "\n✂️" }); } catch {}
-                            await messagesSend(peerId, head0, msgId, convMsgId, null, att);
-                        }
-                        console.log("links doc:", att, "peer", peerId);
-                    } catch (e) {
-                        console.error("links doc upload:", e.message);
-                        await edit(ngHead0 + "\n💥 Не удалось выложить роспись.").catch(() => {});
-                    }
-                })();
-            } else {
-                await edit((head ? head + "\n" : "") + pack);
-            }
-            } catch (e) {
-                if (deps.isWorkerCancelled?.(e)) {
-                    if (sent) await vkApi('messages.delete', { peer_id: peerId, message_ids: sent, delete_for_all: 1 }).catch(() => {});
-                    throw e;
-                }
-                console.error("links flat pack:", e.message);
-                const error = "Не удалось подготовить роспись. Попробуйте ещё раз.";
-                await edit(error).catch(() => messagesSend(peerId, error, msgId, convMsgId));
-            }
-            console.log("links flat pack:", key || "chat", "peer", peerId);
-            return;
+        if (format) {
+            const suffix = exportCommand?.[2] ?? bm?.[1];
+            const requested = bm ? Number(suffix) || 1 : (!suffix && resolved?.cardRadius)
+                || exportReplyRadius(suffix, replyMsg?.from_id < 0 ? replyMsg.text : null);
+            const radius = resolved && format !== 'links' && format !== 'csv'
+                ? normalizeFocusRadius(requested, focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(resolved), requested), COMMAND_MAX_RADIUS) : 1;
+            return runVkExport(peerId, format, { hero: resolved, radius, msgId, convMsgId });
         }
         // /Иван — префиксный поиск по родословной росписи -+= (/-Пётр — только
         // мужчины глубины 0, /--Иван — глубины 1, /=… — женщины); "/ текст" —

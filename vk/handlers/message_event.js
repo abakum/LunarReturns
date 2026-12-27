@@ -1,29 +1,32 @@
 "use strict";
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, treeReport } = require('../../tgcloud/lib/flat.cjs');
-const { NOT_FOR_GRAFT, trimImport, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
+const { trimImport, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
 const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
 const { helpText } = require('../../tgcloud/lib/text.cjs');
+const { localDbStats, localTreeRowCount, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } = require('../../tgcloud/lib/tree-stats.cjs');
 const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs');
 const { createImportTiming } = require('../../tgcloud/lib/import-timing.cjs');
 const cards = require('../../tgcloud/lib/card-buttons.cjs');
 const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 const { inboxTransaction } = require('../../runtime/sqlite-inbox.cjs');
+const legacyExports = new Map([['bell', 'bell'], ['tree', 'gedcom'], ['flat', 'links']]);
 
-module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) => {
+module.exports = async (o, { deps, peerId, ownerId, apply }) => {
     const {
-        GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, exportWhole, parseImport,
+        GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, parseImport,
         clearChatTree, deleteByCmid, deleteEventCascade, editOrigin,
-        editOriginDoc, focusHead, focusKeyboard, focusLabel, focusSpousePairs, focusText,
+        focusHead, focusKeyboard, focusLabel, focusSpousePairs,
         gedImports, getSettings, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend, sq,
-        mskNowParts, peerKeyboard, personRows, pkey, relKeyboard, replaceWithGedcom,
-        sendChatFlatArtifacts, sendTailDoc, sendTreeBackup, setChatSetting,
-        splitText, unpay, upcomingEvents, vkApi, vkUploadDoc, weddingRows,
+        mskNowParts, peerKeyboard, pkey, relKeyboard, replaceWithGedcom,
+        runVkExport, vkExportLabel, sendTreeBackup, setChatSetting,
+        splitText, unpay, vkApi, vkUploadDoc,
     } = deps;
     let p = unpay(o.payload);
     const card = cards.decodeCard(p?.card);
+    const answer = text => answerEvent(o.event_id || o.id, o.user_id, peerId, text);
     let selected;
-    if (p?.card !== undefined || ['dateless', 'foc', 'foc:bell', 'foc:tree', 'foc:flat', 'del1', 'det', 'mon'].includes(p?.c)) {
+    if (p?.card !== undefined || ['dateless', 'foc', 'foc:bell', 'foc:tree', 'foc:flat', 'foc:export', 'foc:formats', 'foc:main', 'del1', 'det', 'mon'].includes(p?.c)) {
         const closeOnly = cards.isCardClose(card, peerId) || p?.c === 'dateless' && p.a === 'close';
         if (!closeOnly) {
             if (!card || card.chat !== peerId) return answerEvent(o.event_id || o.id, o.user_id, peerId, cards.STALE);
@@ -38,7 +41,8 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
             }
         }
         p = closeOnly ? { c: 'close' } : card.kind === 'dateless' ? { c: 'dateless', a: card.action.slice(9), r: card.target }
-            : { c: card.action, r: card.target || card.radius };
+            : card.action.startsWith('foc:export:') ? { c: 'foc:export', f: card.action.slice(11), r: card.radius }
+                : { c: card.action, r: card.target || card.radius };
     }
     const action = p && typeof p === "object" ? p.c : p;
     if (action === 'voice:original') return deps.voiceLibrary?.sendOriginal(o, peerId, groupId, unpay, p.bound === true);
@@ -52,7 +56,6 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;
         const panel = card ? { xref: card.xref, name: selected.n, line: deps.datelessCardLine(peerId, selected), radius: card.radius } : deps.datelessPanel(peerId, cmid, p.id);
-        const answer = text => answerEvent(o.event_id || o.id, o.user_id, peerId, text);
         const current = () => {
             if (!card) return !!panel && deps.datelessPanel(peerId, cmid, panel.id) === panel;
             const rec = deps.cardRecordByXref(peerId, card.kind, card.xref);
@@ -101,7 +104,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
                     { heroXref: panel.xref, keys: { xrefs }, title: panel.name, current });
                 return;
             }
-            const loading = head + '\n' + (p.a === 'bell' ? '🔔' : '-+=') + '⏳';
+            const loading = head + '\n' + (p.a === 'bell' ? '🔔' : '🔗') + '⏳';
             const indicator = { cmid, text: loading, keyboard: kb };
             if (p.a === 'bell') {
                 const { mo, d } = mskNowParts();
@@ -142,10 +145,24 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
             ? 'Клавиатура убрана, но сообщение удалить не удалось.' : 'Не удалось удалить сообщение.');
         return;
     }
-    if (['foc', 'foc:bell', 'foc:flat', 'bell', 'flat', 'det', 'mon', 'del1'].includes(action))
-        cancelDnaExport(peerId, o.conversation_message_id);
-    // кнопки фокус-сообщения: радиус родни 1–5, 🔔/🧬 в радиусе, «-+=» ветвь
-    if (p && typeof p === "object" && (p.c === "foc" || p.c === "foc:bell" || p.c === "foc:tree" || p.c === "foc:flat")) {
+    const cmid = o.conversation_message_id;
+    const globalFormat = action === 'export' ? p.f : legacyExports.get(action);
+    if (globalFormat || action === 'export') {
+        if (typeof globalFormat !== 'string' || !Object.hasOwn(vkExportLabel, globalFormat))
+            return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
+        await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[globalFormat] + ' Готовлю');
+        return runVkExport(peerId, globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id, action === 'export') });
+    }
+    if (action === 'menu:exports' || action === 'menu:main') {
+        if (peerId >= 2000000000) return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
+        const formats = action === 'menu:exports';
+        const job = cancelDnaExport(peerId, cmid);
+        await answerEvent(o.event_id || o.id, o.user_id, peerId, formats ? 'Форматы выгрузки' : 'Главное меню');
+        await job?.progressTail;
+        return editOrigin(o, formats ? 'Форматы выгрузки' : helpText(getSettings(peerId)), await peerKeyboard(peerId, o.user_id, formats));
+    }
+    const focusFormat = action === 'foc:export' ? p.f : typeof action === 'string' && action.startsWith('foc:') ? legacyExports.get(action.slice(4)) : null;
+    if (focusFormat || action === 'foc:export' || ['foc', 'foc:formats', 'foc:main'].includes(action) || card?.focus && ['det', 'mon'].includes(action)) {
         const rec = selected;
         if (!rec) {
             await answerEvent(o.event_id || o.id, o.user_id, peerId, "персона не найдена");
@@ -153,99 +170,27 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         }
         const key = pkey(rec);
         const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
-        // радиус не глубже имеющихся предков (старые сообщения могут нести снятые кнопки)
+        // Радиус не глубже имеющейся родни.
         const radius = normalizeFocusRadius(p.r, depth);
+        const detail = action === 'det' || action !== 'mon' && card?.detail === true;
+        const formats = action === 'foc:formats' || action !== 'foc:main' && card?.formats === true;
+        if (focusFormat || action === 'foc:export') {
+            if (typeof focusFormat !== 'string' || !Object.hasOwn(vkExportLabel, focusFormat))
+                return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
+            await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[focusFormat] + ' Готовлю');
+            const keyboard = card.focus ? await focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats)
+                : await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes('+'), rec, radius);
+            return runVkExport(peerId, focusFormat, { hero: rec, radius, cmid, keyboard });
+        }
+        const job = cancelDnaExport(peerId, cmid);
         await answerEvent(o.event_id || o.id, o.user_id, peerId,
-            p.c === "foc" ? focusLabel(radius)
-                : (p.c === "foc:bell" ? "список " : (p.c === "foc:flat" ? "роспись ветви " : "древо ")) + focusLabel(radius));
-        if (p.c === "foc:tree") {
-            const head = focusHead(key, radius, rec.dd, rec.dabt);
-            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
-            try {
-                await exportFocused(o, head, key, radius, kb, undefined, rec.fx ?? rec.xref);
-            } catch (e) {
-                console.error("DNA export:", e);
-                await editOrigin(o, head + "\n💥 Не удалось подготовить древо. Попробуйте ещё раз.", kb);
-            }
-            return;
-        }
-        // «-+=» на фокусе: роспись ВЕТВИ героя (.ged.txt) — вся глубина, герой
-        // первой строкой; реплай правленной росписью на цитату заменяет ветвь
-        if (p.c === "foc:flat") {
-            const head = focusHead(key, radius, rec.dd, rec.dabt);
-            const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
-            if (!deps.withWorkerUpdate || source !== 'long_poll') await vkApi("messages.edit", { peer_id: peerId, conversation_message_id: o.conversation_message_id,
-                message: head + "\n-+=⏳", keyboard: kb }).catch(e => console.error("flat loading:", e.message));
-            try {
-            const pack = await computeExport(peerId, 'branch', {}, key,
-                { cmid: o.conversation_message_id, text: head + '\n-+=⏳', keyboard: kb });
-            if (!pack) { await editOrigin(o, head + "\n(ветвь пуста)", kb); return; }
-            const txt = focusHead(key, radius, rec.dd, rec.dabt) + "\n" + pack;
-            if (txt.length <= 4000) { await editOrigin(o, txt, kb); return; }
-            // перелив: держ = голова, метка, обрезанные целые строки росписи
-            // (до ~4000) и ✂️⏳ в конце; роспись — файлом, после прицепа — тот
-            // же текст со ✂️ без часов (правка текста обязательно с
-            // повторным attachment — ВК сбрасывает вложения у правки без них)
-            const fh = focusHead(key, radius, rec.dd, rec.dabt);
-            const inner = cutLines(pack, 4000,
-                fh.length + 1 + NOT_FOR_GRAFT.length + 1 + "\n✂️⏳".length, false);
-            const holdTxt = fh + "\n" + NOT_FOR_GRAFT + "\n" + inner + "\n✂️⏳";
-            const finalTxt = fh + "\n" + NOT_FOR_GRAFT + "\n" + inner + "\n✂️";
-            await editOrigin(o, holdTxt, kb);
-            try {
-                const att = await vkUploadDoc(o.peer_id,
-                    fileBaseOf(fh) + ".ged.txt", "\uFEFF" + pack);
-                try {
-                    await vkApi("messages.edit", {
-                        peer_id: peerId, conversation_message_id: o.conversation_message_id,
-                        attachment: att, keyboard: kb });
-                    await vkApi("messages.edit", {
-                        peer_id: peerId, conversation_message_id: o.conversation_message_id,
-                        attachment: att, keyboard: kb, message: finalTxt });
-                } catch (e2) {
-                    console.error("foc:flat edit:", e2.message, "— отношу файлом");
-                    try { await editOrigin(o, finalTxt, kb); } catch {}
-                    await messagesSend(peerId, finalTxt, 0, 0, kb, att);
-                }
-                console.log("foc:flat doc:", att, "peer", peerId);
-            } catch (e) {
-                console.error("foc:flat doc upload:", e.message);
-                await sendTailDoc(peerId, pack, fileBaseOf(fh), ".ged.txt", o.conversation_message_id);
-                await editOrigin(o, finalTxt + "\n💥 Не удалось прикрепить файл к сообщению.", kb);
-            }
-            } catch (e) {
-                if (deps.isWorkerCancelled?.(e)) return;
-                console.error("flat export:", e);
-                await editOrigin(o, head + "\n💥 Не удалось подготовить ветвь. Попробуйте ещё раз.", kb);
-            }
-            return;
-        }
-        // список всегда по ММ-ДД (сортировка подписки касается только дампа)
-        const byFull = false;
+            { det: 'Подробно', mon: 'Сжато', 'foc:formats': 'Форматы выгрузки' }[action] ?? focusLabel(radius));
+        await job?.progressTail;
         const head = focusHead(key, radius, rec.dd, rec.dabt);
-        const kb = await focusKeyboard(peerId, o.user_id, key, radius, depth, rec);
-        if (p.c === "foc") {
-            await editOrigin(o, head, kb);
-            return;
-        }
-        const loading = "🔔⏳";
-        // Не используем fallback отправки для промежуточных часов.
-        if (!deps.withWorkerUpdate || source !== 'long_poll') await vkApi("messages.edit", {
-            peer_id: peerId, conversation_message_id: o.conversation_message_id,
-            message: head + "\n" + loading, keyboard: kb
-        }).catch(e => console.error("focus loading:", e.message));
-        let text;
-        try {
-            text = await focusText(peerId, key, radius, rec.dd, byFull,
-                { cmid: o.conversation_message_id, text: head + '\n' + loading, keyboard: kb }, rec.dabt);
-        } catch (e) {
-            if (deps.isWorkerCancelled?.(e)) return;
-            console.error("focus list:", e);
-            text = head + "\nНе удалось подготовить список. Попробуйте ещё раз.";
-        }
-        await editOrigin(o, text, kb);
-        return;
+        const text = detail ? head + '\n\n' + jubileeText(rec, '', true).split('\n').slice(1).join('\n') : head;
+        return editOrigin(o, text, await focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats));
     }
+    if (['det', 'mon', 'del1'].includes(action)) await cancelDnaExport(peerId, cmid)?.progressTail;
     // кнопки сообщения-юбилея: 👎 — удалить событие, 👀/🌙 — тоггл
     // детальности (как реакции 👀/снятие, но тапом; клавиатура едина с ТГ).
     if (p && typeof p === "object" && (p.c === "del1" || p.c === "det" || p.c === "mon")) {
@@ -276,16 +221,13 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
              await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes("+"), rec, card.radius));
         return;
     }
-    // нормализуем: {c} / {rel} либо строка "del" / "del:yes" / "rel:orth"
-    const payload = typeof p === "object" ? (p.rel ? "rel:" + p.rel : String(p.c ?? "")) : p;
+    // Нормализуем {c} / {rel} и строковые payload.
+    const payload = typeof p === "object" ? (p?.rel ? "rel:" + p.rel : String(p?.c ?? "")) : p;
     console.log("event:", payload, "peer", peerId);
-    if (!["del", "del:yes", "del:no", "bell", "flat", "tree", "close", "ged:rep", "ged:bak", "ged:ign"].includes(payload) && !payload.startsWith("rel:")) {
+    if (staleDelete.test(payload) || ['tree:delete', 'tree:delete:yes', 'tree:delete:no'].includes(payload))
+        return handleTreeDelete(o, deps, peerId, payload, p?.id, apply);
+    if (!["ged:rep", "ged:bak", "ged:ign"].includes(payload) && !payload?.startsWith("rel:")) {
         await answerEvent(o.event_id || o.id, o.user_id, peerId, "неизвестная кнопка");
-        return;
-    }
-    // 🗑/❌ в групповом чате — только админ беседы или создатель сообщества
-    if (peerId >= 2000000000 && ["del", "del:yes", "del:no"].includes(payload) && !(await isChatAdmin(peerId, o.user_id))) {
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "только владелец");
         return;
     }
     // «Нет / Да» на дроп: замена с резервом или отказ.
@@ -367,108 +309,7 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         } finally { finish(status); }
         return;
     }
-    if (payload === 'del:yes' || payload === 'del:no') {
-        const deletions = deps.deleteRequests();
-        if (typeof p?.id !== 'string' || !deletions.match(peerId, p.id, o.conversation_message_id, o.user_id, GED_TTL)) {
-            console.log('кнопка: запрос устарел или недоступен', payload, 'peer', peerId);
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, 'Запрос устарел или недоступен');
-            return;
-        }
-    }
-    if (payload === "del") {
-        // подтверждение: список событий чата по полной дате ГГГГ-ММ-ДД + 🗑/❌
-        // (🗑-радиус снят: удаление — только глобальное)
-        const list = upcomingEvents(peerId, true); // по полной дате, со смертями
-        if (!list) {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, "событий нет");
-            return;
-        }
-        const head = "Удалить все события чата?";
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "подтвердите удаление");
-        const deletions = deps.deleteRequests();
-        const id = deletions.offer(peerId, o.user_id, '', '');
-        deletions.bind(peerId, id, o.conversation_message_id);
-        const kb = JSON.stringify({
-            inline: true,
-            buttons: [[
-                { action: { type: "callback", label: "🗑", payload: JSON.stringify({ c: "del:yes", id }) }, color: "secondary" },
-                { action: { type: "callback", label: "❌", payload: JSON.stringify({ c: "del:no", id }) }, color: "secondary" }
-            ]]
-        });
-        // длинный список — голова + ✂️⏳, весь список — одним .txt-вложением
-        // в это же сообщение (как «-+=» и .ged/.pdf), потом ⏳ снят (✂️ остаётся)
-        if ((head + "\n" + list).length >= 4000) {
-            const head0 = (head + "\n" + list).split("\n")[0];
-            if (!await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️⏳", kb, true)) { deletions.consume(peerId, id); return; }
-            await editOriginDoc(o, fileBaseOf(head0) + ".txt",
-                "\uFEFF" + withGraftMark(head + "\n" + list), kb);
-            try { if (!await editOrigin(o, NOT_FOR_GRAFT + "\n" + head0 + "\n✂️", kb, true)) deletions.consume(peerId, id); } catch {}
-            return;
-        }
-        if (!await editOrigin(o, head + "\n" + list, kb, true)) deletions.consume(peerId, id);
-    } else if (payload === "del:yes") {
-        // глобальное удаление: древо чата (персоны/свадьбы/связи/семьи) целиком
-        const n = personRows(peerId).length + weddingRows(peerId).length;
-        const transaction = apply ?? (run => inboxTransaction(sq(), run));
-        transaction(() => {
-            if (!deps.deleteRequests().consume(peerId, p.id)) throw new Error('Delete request superseded');
-            clearChatTree(peerId);
-        });
-        console.log("deleted", n, "records peer", peerId);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено событий: " + n);
-        await editOrigin(o, "Удалено событий: " + n + "\n" + helpText(getSettings(peerId)), deps.helpKeyboard(await peerKeyboard(peerId, o.user_id)));
-    } else if (payload === "del:no") {
-        deps.deleteRequests().consume(peerId, p.id);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "отмена удаления");
-        await editOrigin(o, helpText(getSettings(peerId)), deps.helpKeyboard(await peerKeyboard(peerId, o.user_id)));
-    } else if (payload === "bell") {
-        // список событий (не родословная роспись -+=): всегда рендер по ММ-ДД,
-        // без подписного переключения тапом; список начинается с сегодня —
-        // что не влезает в сообщение, просто отрезаем (целые строки)
-        // «от сегодня» (МСК) — MM-DD
-        const { mo, d: dToday } = mskNowParts();
-        const list = upcomingEvents(peerId, false,
-            String(mo).padStart(2, "0") + "-" + String(dToday).padStart(2, "0"));
-        if (!list) {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, "событий нет");
-            if (!p?.help)
-                await editOrigin(o, "Событий нет", await peerKeyboard(peerId, o.user_id));
-            return;
-        }
-        // снекбар останавливает «вращение» на кнопке
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "список событий");
-        const shownList = cutLines(list, 4000);
-        await editOrigin(o, shownList || "Событий нет", await peerKeyboard(peerId, o.user_id));
-    } else if (payload === "flat") {
-        // «-+=» — родословная роспись -+= древа чата: файлами .ged.txt и .ged.csv (зеркало ТГ:
-        // sendFlatPack key=null) — правка этого сообщения «-+=⏳», вложение
-        // правкой в него же (editOrigin без attachment сбросил бы вложение),
-        // потом держатель → «-+=» (видимая метка — цитата живёт); клавиатура
-        // (kb0) остаётся на сообщении; провал — правка «💥». Метка
-        // NOT_FOR_GRAFT — первой строкой файла
-        const kb0 = await peerKeyboard(peerId, o.user_id);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, "родословная роспись чата");
-        try {
-        const flat = await computeExport(peerId, 'flat', {}, undefined,
-            { cmid: o.conversation_message_id, text: '-+=⏳', keyboard: kb0 });
-        if (!flat) {
-            if (source === 'long_poll') await editOrigin(o, 'Древо пусто', kb0);
-            return;
-        }
-            await editOrigin(o, "-+=⏳", kb0);
-            await sendChatFlatArtifacts(peerId, flat,
-                { conversation_message_id: o.conversation_message_id }, kb0);
-        } catch (e) {
-            console.error("flat doc:", e.message);
-            await editOrigin(o, "💥 Не удалось выложить файл «Древо чата.ged.txt»", kb0);
-        }
-    } else if (payload === "tree") {
-        try { await exportWhole(o, await peerKeyboard(peerId, o.user_id)); }
-        catch (e) {
-            console.error('DNA export:', e);
-            await editOrigin(o, '💥 Не удалось подготовить древо. Попробуйте ещё раз.', await peerKeyboard(peerId, o.user_id));
-        }
-    } else if (payload.startsWith("rel:")) {
+    if (payload.startsWith("rel:")) {
         const key = payload.slice(4);
         if (!Object.hasOwn(REL_DEFS, key)) return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
@@ -487,3 +328,84 @@ module.exports = async (o, { deps, peerId, source, ownerId, groupId, apply }) =>
         }
     }
 };
+
+async function handleTreeDelete(o, deps, peerId, action, id, apply) {
+    const { sq, vkApi, answerEvent, canDeleteChatTree, editOrigin, messagesSend } = deps;
+    const cmid = o.conversation_message_id, userId = o.user_id;
+    const answer = text => answerEvent(o.event_id || o.id, userId, peerId, text);
+    const empty = JSON.stringify({ inline: true, buttons: [] });
+    const strip = async () => {
+        try {
+            // VK has no markup-only edit. Round-trip the original text and attachments.
+            const res = await vkApi('messages.getByConversationMessageId', { peer_id: peerId, conversation_message_ids: cmid });
+            const item = res?.items?.find(message => message.conversation_message_id === cmid);
+            if (!item || typeof item.text !== 'string') return;
+            const attachments = [];
+            for (const { type, ...attachment } of item.attachments ?? []) {
+                if (type === 'link') continue; // keep_snippets retains the existing link preview.
+                const media = attachment[type];
+                if (!media?.owner_id || !media.id) return;
+                attachments.push(`${type}${media.owner_id}_${media.id}${media.access_key ? '_' + media.access_key : ''}`);
+            }
+            await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: cmid, message: item.text,
+                attachment: attachments.join(','), keep_forward_messages: 1, keep_snippets: 1, keyboard: empty });
+        } catch (error) { console.error('delete keyboard:', error.message); }
+    };
+    if (staleDelete.test(action)) {
+        await answer('Устарело');
+        await strip();
+        return;
+    }
+    if (!Number.isSafeInteger(cmid) || cmid <= 0) return answer('Кнопка недоступна');
+    if (action === 'tree:delete') {
+        if (!await canDeleteChatTree(peerId, userId)) return answer('Только владелец чата');
+        await answer('Статистика древа');
+        let rows;
+        try { rows = localDbStats(sq(), peerId); }
+        catch (error) {
+            console.error('delete stats:', error.message);
+            await messagesSend(peerId, 'Не удалось получить статистику БД.', 0, cmid);
+            return;
+        }
+        const hasTree = treeRowCount(rows) > 0;
+        const text = `${presentDbStats(rows)}\n${hasTree ? deleteQuestion : emptyTree}`;
+        if (!hasTree) return editOrigin(o, text, empty);
+        const requests = deps.deleteRequests();
+        const request = requests.offer(peerId, userId, '', '');
+        requests.bind(peerId, request, cmid);
+        const kb = JSON.stringify({ inline: true, buttons: [[['yes', 'Да'], ['no', 'Нет']].map(([key, label]) => ({
+            action: { type: 'callback', label, payload: JSON.stringify({ c: `tree:delete:${key}`, id: request }) }, color: 'secondary',
+        }))] });
+        if (!await editOrigin(o, text, kb, true)) requests.consume(peerId, request);
+        return;
+    }
+
+    const requests = deps.deleteRequests();
+    const match = () => typeof id === 'string' && requests.match(peerId, id, cmid, userId, deps.GED_TTL);
+    const stale = 'Запрос устарел или недоступен';
+    if (!match()) return answer(stale);
+    if (action === 'tree:delete:no') {
+        if (!requests.consume(peerId, id)) return answer(stale);
+        await answer('Отменено');
+        await strip();
+        return;
+    }
+    if (!await canDeleteChatTree(peerId, userId)) return answer('Только владелец чата');
+    const transaction = apply ?? (run => inboxTransaction(sq(), run));
+    let count;
+    try {
+        count = transaction(() => {
+            if (!match() || !requests.consume(peerId, id)) return;
+            const n = localTreeRowCount(sq(), peerId);
+            if (n) deps.clearChatTree(peerId);
+            return n;
+        });
+    } catch (error) {
+        console.error('delete tree:', error.message);
+        await answer('Не удалось удалить древо');
+        return;
+    }
+    if (count == null) return answer(stale);
+    await answer(count ? 'Древо чата удалено' : emptyTree);
+    await editOrigin(o, count ? `Древо чата удалено. Строк древа: ${count}.` : emptyTree, empty);
+}

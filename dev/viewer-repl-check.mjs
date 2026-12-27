@@ -126,7 +126,10 @@ Object.defineProperty(globalThis, '__tgdev', { configurable: true, set(value) {
             await cancel(message, data);
             return original(method, params);
         })();
-        if (doc && fail && doc.filename.endsWith('.' + fail)) throw new Error('injected ' + fail + ' delivery');
+        if (doc && fail && doc.filename.endsWith('.' + fail)) return (async () => {
+            const { BotApiError } = await import(${JSON.stringify(path.join(root, 'node_modules/sdk/index.js'))});
+            throw new BotApiError('injected ' + fail + ' delivery', 400);
+        })();
         const result = original(method, params);
         if (method === 'sendMessage') {
             const data = params.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data;
@@ -151,7 +154,7 @@ globalThis.fetch = async (url, options) => {
 `);
 
 function run(platform, name, commands, failure = '', {
-    database = name, fresh = true, chat, backupFailure = '', vkWait = 6000, tgPrivate = true,
+    database = name, fresh = true, chat, backupFailure = '', vkWait = 0, tgPrivate = true,
 } = {}) {
     const prefix = path.join(tmp, platform + '-' + name);
     const db = path.join(tmp, platform + '-' + database);
@@ -504,12 +507,11 @@ if (process.argv.includes('--hide-only')) {
     process.exit(0);
 }
 
-function checkPayloads(platform, result, focused, radius = 1) {
+function checkPayloads(result, focused, radius = 1) {
     const ged = result.files.find(f => f.name.endsWith('.ged'));
     const pdf = result.files.find(f => f.name.endsWith('.pdf'));
     const books = result.files.filter(f => f.name.endsWith('.epub'));
     assert.ok(ged && pdf && books.length === 1, 'Wrong artifacts: ' + result.files.map(f => f.name));
-    assert.ok(result.files.every(f => !/\.(?:html|zip)$/.test(f.name)));
     assert.match(pdf.bytes.toString('ascii', 0, 8), /^%PDF-/);
     assert.equal(books[0].name, focused ? `${radius} Павел I Петрович Романов 1754-09-20.epub` : 'Древо чата.epub');
     const data = readBook(books[0]);
@@ -578,15 +580,6 @@ function checkPayloads(platform, result, focused, radius = 1) {
     } else {
         assert.equal(count, 57);
         assert.equal(data.heroXref, null);
-    }
-    if (platform === 'tg') {
-        const documents = result.events.filter(e => e.method === 'sendDocument');
-        assert.ok(documents.every(e => e.params.reply_parameters?.message_id && e.params.reply_parameters.allow_sending_without_reply === false));
-        assert.equal(documents.find(e => e.params.document.filename.endsWith('.epub')).params.document.type, 'application/epub+zip');
-    } else {
-        const edits = result.events.filter(e => e.method === 'messages.edit' && e.params.attachment);
-        assert.ok(edits.length >= 3);
-        assert.ok(edits.some(e => e.params.message && !e.params.message.includes('⏳') && e.params.attachment.split(',').length >= 3));
     }
     return data.gedcom;
 }
@@ -668,10 +661,9 @@ if (process.argv.includes('--tg-cancel-only')) {
     console.log('TG: single-attempt document edits, work cancellation, strict flat replies and panel close OK');
     process.exit(0);
 }
-const bundle = ['/gedcom1', '/pdf1', '/epub1'];
 const longFocus = path.join(tmp, 'long-focus.ged');
 fs.writeFileSync(longFocus, fs.readFileSync(path.join(root, 'dev/fixtures/Romanov_family.ged'), 'utf8')
-    .replace(/^(1 NAME [^\r\n]+)(\r?\n)/gm, (_, name, newline) => `${name}${newline}1 NOTE ${'Длинное примечание. '.repeat(60)}${newline}`));
+    .replace(/^(1 NAME [^\r\n]+)(\r?\n)/gm, (_, name, newline) => `${name}${newline}1 NOTE ${'Длинное примечание. '.repeat(240)}${newline}`));
 const legacy = path.join(tmp, 'maps-ansi.ged');
 const coords = 'https://ya.ru/maps/?pt=33.821283,48.466825&z=13';
 fs.writeFileSync(legacy, Buffer.concat([
@@ -729,7 +721,7 @@ for (const platform of ['tg', 'vk']) {
             assert.ok(replies[i + 3].text.includes(key.slice(1)), lookup.log);
             const keyboard = JSON.stringify(replies[i + 3].keyboard);
             assert.doesNotMatch(keyboard, /👀|🌙/);
-            for (const button of ['🔔', '🧬', '-+=', '👎', '❌']) assert.ok(keyboard.includes(button), keyboard);
+            for (const button of ['🔔', '🧬', '🔗', '👎', '❌']) assert.ok(keyboard.includes(button), keyboard);
         }
         assert.equal(replies.at(-1).text, 'Ничего не найдено');
         assert.match(lookup.log, /в радиусе нет событий/);
@@ -783,8 +775,9 @@ for (const platform of ['tg', 'vk']) {
     const messageText = e => e.params?.text || e.params?.message || '';
     const sendMethod = platform === 'tg' ? 'sendMessage' : 'messages.send';
     const editMethod = platform === 'tg' ? 'editMessageText' : 'messages.edit';
-    for (const label of ['🔔', '🖨️', '📖', '🧬', '-+=']) {
-        const hold = waiting.events.findIndex(e => e.method === sendMethod && messageText(e).endsWith(label + '⏳'));
+    for (const label of ['🔔', '🖨️', '📖', '🧬', '🔗']) {
+        const indicator = platform === 'tg' ? ({ '🔔': '🔔', '🖨️': 'pdf⏳', '📖': 'epub⏳', '🧬': 'ged⏳', '🔗': 'ged.txt⏳' })[label] : null;
+        const hold = waiting.events.findIndex(e => e.method === sendMethod && messageText(e).endsWith(indicator ?? label + '⏳'));
         assert.ok(hold >= 0, 'missing progress for ' + label);
         const ext = { '🖨️': '.pdf', '📖': '.epub', '🧬': '.ged' }[label];
         if (ext) {
@@ -793,9 +786,10 @@ for (const platform of ['tg', 'vk']) {
                 : e.method === 'upload' && e.body.includes(ext + '"'));
             assert.ok(file > hold, label + ': show progress before upload');
             if (platform === 'tg') {
-                assert.match(waiting.events[hold].params.reply_markup.inline_keyboard[0][0].callback_data, /^work:cancel:\d+$/);
+                assert.match(waiting.events[hold].params.reply_markup.inline_keyboard[0][0].callback_data, /^xf:/);
                 assert.deepEqual(waiting.events[file].params.reply_markup.inline_keyboard, []);
-            } else assert.ok(waiting.events.some((e, i) => i > file && e.method === 'messages.delete'));
+            } else assert.ok(waiting.events.some((e, i) => i > file && e.method === editMethod
+                && e.params.attachment && !messageText(e).includes('⏳')));
         } else {
             const final = waiting.events.findIndex((e, i) => i > hold && e.method === editMethod
                 && /^\d Павел I[^\n]*\n/.test(messageText(e)) && !messageText(e).includes('⏳'));
@@ -828,7 +822,7 @@ for (const platform of ['tg', 'vk']) {
     const radii = run(platform, 'command-radii', [...commandSetup,
         ...[5, 6, 7, 8, 9].flatMap(r => commands.map(c => `>${r === 6 ? bellAnchor : 4} /${c}${r}`)),
         `>${bellAnchor} /html`, `>${bellAnchor} /bell`, `>${shortAnchor} /bell9`, '>4 /html#1 /fynny0',
-        ...commands.flatMap(c => [`/${c}9`, `>1 /${c}9`, `>4 /${c}10`]), '>1 /html0'], '', { vkWait: 0 });
+        ...commands.flatMap(c => [`/${c}9`, `>1 /${c}9`, `>4 /${c}10`]), '>1 /bell0'], '', { vkWait: 0 });
     const bellTexts = radii.events.filter(e => e.method === editMethod).map(messageText);
     const assertMembers = (text, radius, wholeChat = false) => {
         assert.match(text, /\bRadiusHero\b/);
@@ -910,18 +904,15 @@ for (const platform of ['tg', 'vk']) {
     assert.match(full.log, /✅ древо: персон 57, семей 13, детей 43/);
     assert.match(full.log, /bell chat: 67->67 строк/);
     outputs[platform] = onlyGed(full);
+    const buttonOf = (log, label, panel) => {
+        const found = [...log.matchAll(/\[(\d+)\.(\d+)\] (\S+)/g)]
+            .findLast(match => match[3] === label && (!panel || Number(match[1]) === panel));
+        assert.ok(found, `Missing ${label} button\n${log}`);
+        return `/${found[1]} ${found[2]}`;
+    };
     const menu = run(platform, 'chat-menu', [...setup, '/']);
-    const chatButton = [...menu.log.matchAll(/\[(\d+)\.(\d+)\] 🧬/g)].at(-1);
-    assert.ok(chatButton, menu.log);
-    const tap = `/${chatButton[1]} ${chatButton[2]}`;
-    const chatTap = run(platform, 'chat-button', [...setup, '/', ...bundle, tap]);
-    assert.equal(checkPayloads(platform, chatTap, false), outputs[platform]);
-    if (platform === 'vk') {
-        const progress = chatTap.events.filter(e => e.method === 'messages.edit' && e.params?.attachment && e.params.message?.includes('⏳'));
-        assert.deepEqual(progress.map(e => e.params.attachment.split(',').length), [1, 2, 3, 4]);
-        assert.equal(chatTap.events.filter(e => e.method === 'viewerAnnotations').length, 1);
-    }
-    assert.deepEqual(chatTap.files.map(f => path.extname(f.name)).sort(), ['.epub', '.ged', '.pdf', '.txt']);
+    const chatOpen = platform === 'vk' ? [buttonOf(menu.log, '📤')] : [];
+    const chatMenu = chatOpen.length ? run(platform, 'chat-formats', [...setup, '/', ...chatOpen]) : menu;
     assert.match(outputs[platform], /1 EVEN\n2 TYPE Постриг\n2 DATE 1698\n2 NOTE в монашестве Маргарита/);
     assert.match(outputs[platform], /1 TITL Царь всея Руси\n2 DATE FROM 1682\n2 NOTE соправитель Петра I\n1 TITL Царь всея Руси\n2 DATE TO 1696\n2 NOTE соправитель Петра I/);
     const romanovFlat = run(platform, 'flat-full', ['!txt dev/fixtures/Romanov_family.ged.txt', '/2 2', '/bell', '/gedcom']);
@@ -948,14 +939,9 @@ for (const platform of ['tg', 'vk']) {
         assert.equal(Boolean(payload.heroXref), index > 0);
         if (index > 0) assert.match(payload.annotations[payload.heroXref].find(row => row.hero).text, /Павел I/);
     }
-    const button = [...focus.log.matchAll(/\[4\.(\d+)\] 🧬/g)].at(-1);
-    assert.ok(button, focus.log);
     const radiusButton = [...focus.log.matchAll(/\[4\.(\d+)\] 2(?=\s|$)/g)].at(-1);
     assert.ok(radiusButton, focus.log);
-    const bellButton = [...focus.log.matchAll(/\[4\.(\d+)\] 🔔/g)].at(-1);
-    assert.ok(bellButton, focus.log);
     const select = '/4 ' + radiusButton[1];
-    const focusTap = '/4 ' + button[1];
     const isFocusEdit = e => platform === 'tg'
         ? e.method === 'editMessageText' && e.params.message_id === 4
         : e.method === 'messages.edit' && e.params.conversation_message_id === '12';
@@ -971,78 +957,44 @@ for (const platform of ['tg', 'vk']) {
         && messageText(e) === initialHeader + (platform === 'tg' ? '\n⏳' : '')), switched.log);
     assert.deepEqual(focusEdits(beforeTap), platform === 'tg' ? [initialHeader] : []);
     assert.deepEqual(focusEdits(switched.events.slice(toast + 1)), ['2 Павел I Петрович Романов 1754-09-20 1801-03-11']);
-    const rang = run(platform, 'ring-selected-radius', [...setup, '/Павел I', select, '/4 ' + bellButton[1]]);
-    const bellEdits = focusEdits(rang.events);
-    assert.match(bellEdits.at(-2), /^2 Павел I[^\n]*\n🔔⏳$/);
-    assert.match(bellEdits.at(-1), /^2 Павел I[^\n]*\n[\s\S]+/);
-    assert.doesNotMatch(bellEdits.at(-1), /⏳/);
+    const focusOpen = platform === 'vk' ? [buttonOf(switched.log, '📤', 4)] : [];
+    const focusMenu = focusOpen.length ? run(platform, 'focus-formats', [...setup, '/Павел I', select, ...focusOpen]) : switched;
+    const rang = run(platform, 'ring-selected-radius', [...setup, '/Павел I', select, ...focusOpen, buttonOf(focusMenu.log, '🔔', 4)]);
+    assert.ok(rang.events.some(e => e.method === editMethod && /^2 Павел I[^\n]*\n[\s\S]+/.test(messageText(e))
+        && !messageText(e).includes('⏳')), rang.log);
 
     const filesOf = result => result.files.map(f => f.name.match(/(?:\.ged\.txt|\.[^.]+)$/)[0]);
     const htmlExt = platform === 'tg' ? '.html' : '.zip';
     const chatTitle = 'Древо чата';
     const focusTitle = radius => `${radius} Павел I Петрович Романов 1754-09-20`;
-    const editsFor = (result, tapCommand) => {
-        const n = Number(tapCommand.match(/^\/(\d+)/)[1]);
-        // VK gives bot messages a separate conversation ID sequence starting at 11.
-        const cmid = 10 + [...result.log.matchAll(/^\[(\d+)\] sendMessage:/gm)].filter(match => Number(match[1]) <= n).length;
-        return result.events.filter(e => e.method === editMethod && (platform === 'tg'
-            ? e.params.message_id === n
-            : e.params.conversation_message_id === String(cmid)) && messageText(e) && !messageText(e).includes('⏳'));
-    };
     const checkRegisterFile = file => {
         assert.deepEqual(file.bytes.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
         assert.match(file.bytes.toString(), /Романов/);
     };
-    const short = run(platform, 'register-short', ['Ада Байрон 1815-12-10', '/']);
-    const shortButton = [...short.log.matchAll(/\[(\d+)\.(\d+)\] 🧬/g)].at(-1);
-    assert.ok(shortButton, short.log);
-    const shortTap = `/${shortButton[1]} ${shortButton[2]}`;
-    const register = run(platform, 'register-unlinked', ['Ада Байрон 1815-12-10', '/', shortTap]);
+    const register = run(platform, 'register-unlinked', ['Ада Байрон 1815-12-10', '>2 /links']);
     assert.deepEqual(register.files, []);
-    assert.match(messageText(editsFor(register, shortTap).at(-1) || {}), /Ада Байрон 1815-12-10/);
-    const overflow = run(platform, 'register-focus-overflow', [`!ged ${longFocus}`, '/2 2', '/Павел I', select, focusTap]);
+    assert.ok(register.events.some(e => e.method === editMethod && /^-Ада Байрон 1815-12-10/m.test(messageText(e))));
+    const overflow = run(platform, 'register-focus-overflow', [`!ged ${longFocus}`, '/2 2', '/Павел I', select,
+        ...focusOpen, buttonOf(focusMenu.log, '🔗', 4)]);
     assert.deepEqual(filesOf(overflow), ['.ged.txt'], overflow.log);
     checkRegisterFile(overflow.files[0]);
     const longText = overflow.files[0].bytes.toString();
-    assert.match(longText, /^\uFEFF#not for cut and graft\n/);
-    const preview = messageText(editsFor(overflow, focusTap).at(-1) || {});
-    assert.match(preview, /^2 Павел I[^\n]*\n#not for cut and graft\n[\s\S]*✂️$/);
+    assert.match(longText, /^\uFEFF(?:#not for cut and graft\n)?-Павел I/);
+    const preview = overflow.events.map(e => e.method === 'editMessageMedia' ? e.params.media.caption : messageText(e))
+        .findLast(text => text?.endsWith('✂️'));
+    assert.match(preview, /^\d Павел I[^\n]*\n#not for cut and graft\n[\s\S]*✂️$/);
     assert.ok(preview.length <= 4000 && longText.length > 4000);
 
-    const wait = platform === 'vk' ? ['!wait 3500'] : [];
-    const formats = run(platform, 'live-format-flags', [...setup, '/', tap, ...wait,
-        ...bundle, '/HtMl1@lunarreturns_bot', tap, ...wait,
-        '/gedcom0', '/pdf0', '/epub0', tap, ...wait, '/html0', tap]);
-    const uploadedFormats = filesOf(formats);
-    assert.equal(uploadedFormats.length, 9, formats.log);
-    for (const [start, expected] of [[0, ['.ged.txt']], [1, ['.ged.txt', '.ged', '.pdf', '.epub', htmlExt]],
-        [6, ['.ged.txt', htmlExt]], [8, ['.ged.txt']]]) {
-        assert.deepEqual(uploadedFormats.slice(start, start + expected.length).sort(), expected.sort(), formats.log);
-    }
-    const confirmations = formats.events.filter(e => e.method === sendMethod).map(messageText);
-    for (const key of ['GEDCOM', 'PDF', 'EPUB', 'HTML']) {
-        assert.ok(confirmations.some(text => new RegExp(`^🧬 ${key}: включ[её]н`, 'i').test(text)));
-        assert.ok(confirmations.some(text => new RegExp(`^🧬 ${key}: выключ[её]н`, 'i').test(text)));
-    }
-    const chatFinal = editsFor(formats, tap);
-    assert.equal(chatFinal.length, 4, formats.log);
-    assert.ok(chatFinal.every(e => messageText(e).includes('✂️') && messageText(e).length <= 4000));
-    if (platform === 'vk') {
-        assert.deepEqual(chatFinal.map(e => e.params.attachment?.split(',').length), [1, 5, 2, 1]);
-    }
-    const registers = formats.files.filter(f => f.name.endsWith('.ged.txt'));
-    for (const file of registers) {
-        checkRegisterFile(file);
-        assert.deepEqual(file.bytes, registers[0].bytes);
-    }
-    const htmlFiles = formats.files.filter(f => f.name.endsWith(htmlExt));
-    const mixedHtml = readHtml(platform, htmlFiles[0], chatTitle);
-    const htmlOnly = readHtml(platform, htmlFiles[1], chatTitle);
-    assert.ok(htmlOnly.bytes.equals(mixedHtml.bytes), 'PDF and EPUB flags must not affect standalone HTML');
+    const formats = run(platform, 'direct-format-buttons', [...setup, '/', ...chatOpen,
+        ...['🧬', '🔗', '🧾', '🌐', '📖', '🖨️'].map(label => buttonOf(chatMenu.log, label))]);
+    assert.deepEqual(filesOf(formats).sort(), ['.ged', '.ged.txt', '.csv', htmlExt, '.epub', '.pdf'].sort(), formats.log);
+    assert.equal(checkPayloads(formats, false), outputs[platform]);
+    checkRegisterFile(formats.files.find(f => f.name.endsWith('.ged.txt')));
+    const directHtml = readHtml(platform, formats.files.find(f => f.name.endsWith(htmlExt)), chatTitle);
     const { gedcom, heroXref, annotations, births, keys, xhtml } = readBook(formats.files.find(f => f.name.endsWith('.epub')));
     assert.match(xhtml, /<svg[^>]*\bid="life-chart"/);
     const undatedDeaths = parseGedcom(gedcom).indis.filter(p => p.deat?.yes && !p.deat.date).map(p => p.__xref);
-    assert.deepEqual(mixedHtml.data, { gedcom, heroXref, annotations, births, keys,
+    assert.deepEqual(directHtml.data, { gedcom, heroXref, annotations, births, keys,
         ...(undatedDeaths.length ? { undatedDeaths } : {}) });
     assert.ok(Object.values(births).includes('1754-09-20'));
     assert.equal(gedcom, outputs[platform]);
@@ -1050,18 +1002,10 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(Object.keys(annotations).length > 0);
 
     const replies = run(platform, 'html-reply-and-focus', [...setup, '/Павел I', select,
-        '>4 /html', '>4 /HtMl1@lunarreturns_bot', '>4 /html2', '>1 /html1', focusTap, ...wait,
-        '/html1', '>4 /html0', focusTap, ...wait, '/html0', focusTap, ...wait, '/html']);
+        '>4 /html', '>4 /HtMl1@lunarreturns_bot', '>4 /html2', '>1 /html1', ...focusOpen,
+        buttonOf(focusMenu.log, '🌐', 4), '/html']);
     assert.deepEqual(filesOf(replies), Array(5).fill(htmlExt), replies.log);
     assert.match(replies.log, /Не удалось найти цитируемую запись/);
-    assert.match(replies.log, /Отправьте переключатель без ответа/);
-    const focusFinal = editsFor(replies, focusTap).filter(e => messageText(e).includes('#not for cut and graft'));
-    assert.equal(focusFinal.length, 3, replies.log);
-    assert.ok(focusFinal.every(e => /^2 Павел I.*\n#not for cut and graft\n/.test(messageText(e))));
-    if (platform === 'vk') {
-        assert.equal(focusFinal[1].params.attachment?.split(',').length, 1);
-        assert.equal(focusFinal[2].params.attachment, '', 'The old VK attachment must be cleared explicitly');
-    }
     const replyHtml = replies.files.slice(0, 4).map((f, i) => readHtml(platform, f, focusTitle(i === 1 ? 1 : 2)));
     for (const [i, { data }] of replyHtml.entries()) {
         assert.equal(data.gedcom, i === 1 ? radiusOne : radiusTwo);
@@ -1070,14 +1014,14 @@ for (const platform of ['tg', 'vk']) {
     }
     assert.ok(replyHtml[0].bytes.equals(replyHtml[2].bytes), 'Inherited and explicit radius 2 must match');
     assert.ok(replyHtml[0].bytes.equals(replyHtml[3].bytes), 'The focus button and reply must export the same HTML');
-    assert.ok(readHtml(platform, replies.files.at(-1), chatTitle).bytes.equals(mixedHtml.bytes), 'One-shot HTML ignores flags');
+    assert.ok(readHtml(platform, replies.files.at(-1), chatTitle).bytes.equals(directHtml.bytes));
     if (platform === 'tg') {
         const docs = [...formats.events, ...replies.events].filter(e => e.params.document?.filename.endsWith('.html'));
-        assert.equal(docs.length, 7);
+        assert.equal(docs.length, 6);
         assert.ok(docs.every(e => e.params.document.type === 'text/html' && (e.method === 'editMessageMedia'
             ? e.params.message_id : e.params.reply_parameters?.allow_sending_without_reply === false)));
     }
-    htmlOutputs[platform] = [mixedHtml.bytes, ...replyHtml.slice(0, 2).map(html => html.bytes)];
+    htmlOutputs[platform] = [directHtml.bytes, ...replyHtml.slice(0, 2).map(html => html.bytes)];
 
     const recordReply = run(platform, 'html-and-bell-record-reply', ['Иван 1950-01-02',
         '-Иван 1950-01-02\\n+1973-06-10\\nМария 1952-02-03\\n--Пётр 1975-03-04',
@@ -1091,20 +1035,6 @@ for (const platform of ['tg', 'vk']) {
     assert.match(recordReply.log, /Отправьте переключатель без ответа/);
     assert.match(recordReply.log, /bell text: Иван 1950-01-02 радиус 1/);
     assert.match(recordReply.log, /bell chat: [1-9]\d*->[1-9]\d* строк/);
-
-    const linksButton = [...menu.log.matchAll(/\[(\d+)\.(\d+)\] -\+=/g)].find(match => match[1] === chatButton[1]);
-    assert.ok(linksButton, menu.log);
-    const stored = run(platform, 'store-html-flag', ['/html1']);
-    assert.deepEqual(filesOf(stored), [], 'A format toggle must not export');
-    const persisted = run(platform, 'persisted-html', [...setup, '/', tap], '', { database: 'store-html-flag', fresh: false });
-    assert.deepEqual(filesOf(persisted).sort(), ['.ged.txt', htmlExt].sort(), persisted.log);
-    const otherChat = run(platform, 'isolated-chat', [...setup, '/', tap, ...wait, `/${linksButton[1]} ${linksButton[2]}`],
-        '', { database: 'store-html-flag', fresh: false, chat: 2 });
-    assert.deepEqual(filesOf(otherChat).sort(), ['.csv', '.ged.txt', '.ged.txt'], otherChat.log);
-    const plain = bytes => bytes.toString().replace(/^\uFEFF(?:#not for cut and graft\n)?/, '');
-    for (const file of otherChat.files.filter(f => f.name.endsWith('.ged.txt'))) {
-        assert.equal(plain(file.bytes), plain(registers[0].bytes), 'The full register must match the -+= export');
-    }
 
     const inherited = run(platform, 'export-radius', [...setup, '/Павел I', '/4 ' + radiusButton[1],
         '>4 /epub', '>4 /epub1', '>4 /pdf', '>4 /pdf1', '>4 /gedcom', '!wait 300', '>4 /gedcom1', '!wait 300', '/pdf']);
@@ -1125,7 +1055,7 @@ for (const platform of ['tg', 'vk']) {
         assert.equal(pdfs.length, 1);
         assert.match(compareChart(payload, pdfs[0]), /Павел I/);
     }
-    const limited = run(platform, 'export-limits', [...setup, '/', ...bundle, '/html1', tap], 'limits');
+    const limited = run(platform, 'export-limits', [...setup, '/gedcom', '/html', '/pdf', '/epub'], 'limits');
     assert.doesNotMatch(limited.log, /Unexpected render/);
     assert.ok(limited.files.some(f => f.name.endsWith('.ged')));
     assert.ok(limited.files.every(f => !/\.(?:pdf|epub|html|zip)$/.test(f.name)));
@@ -1133,30 +1063,17 @@ for (const platform of ['tg', 'vk']) {
     assert.match(messages, /PDF: лимит 1000 персон.*1001/);
     assert.match(messages, /EPUB: лимит 10000 персон.*10001/);
     assert.match(messages, /HTML: лимит 10000 персон.*10001/);
-    const notice = limited.events.findIndex(e => (e.params?.message || e.params?.text)?.startsWith('💥 Диаграмма не построена:'));
-    const finished = limited.events.findIndex(e => (e.params?.message || e.params?.text)?.includes('EPUB: лимит'));
-    assert.ok(notice >= 0 && notice < finished, 'PDF failure notice must precede the final export edit');
-    const tapped = run(platform, 'focus-button', [...setup, '/Павел I', ...bundle, '/4 ' + button[1]]);
-    assert.equal(checkPayloads(platform, tapped, true), radiusOne);
-    const finalized = tapped.events.filter(e => ['editMessageText', 'messages.edit'].includes(e.method))
-        .filter(e => platform === 'tg' ? e.params.message_id === 4 : e.params.conversation_message_id === '12');
-    assert.ok(finalized.length);
-    assert.ok(!(finalized.at(-1).params.text || finalized.at(-1).params.message).includes('⏳'));
-    assert.ok(platform === 'tg' ? finalized.at(-1).params.reply_markup : finalized.at(-1).params.keyboard);
     for (const failure of ['epub', 'ged', 'pdf', 'generation']) {
-        const failed = run(platform, 'fail-' + failure, [...setup, '/Павел I', ...bundle, '/4 ' + button[1]], failure);
-        assert.match(failed.log, /injected/);
+        const failed = run(platform, 'fail-' + failure, [...setup, '/Павел I', '>4 /gedcom1', '>4 /epub1', '>4 /pdf1'], failure);
         const missing = failure === 'generation' ? 'epub' : failure;
         const expected = ['ged', 'pdf', 'epub'].filter(e => e !== missing);
         for (const e of expected) assert.ok(failed.files.some(f => f.name.endsWith('.' + e)), e + ' lost after ' + failure);
         assert.ok(!failed.files.some(f => f.name.endsWith('.' + missing)));
-        const edits = failed.events.filter(e => ['editMessageText', 'messages.edit'].includes(e.method));
-        const finalText = edits.at(-1).params.text || edits.at(-1).params.message;
-        assert.ok(failed.events.some(e => /Не удалось выложить файлы|Диаграмма не построена/.test(messageText(e))));
-        assert.ok(!finalText.includes('⏳'));
-        assert.ok(platform === 'tg' ? edits.at(-1).params.reply_markup : edits.at(-1).params.keyboard);
+        const error = failed.events.map(messageText)
+            .find(text => /Не удалось (?:выложить|выгрузить|подготовить|отправить)|Диаграмма не построена/.test(text));
+        assert.ok(error && !error.includes('⏳'), failed.log);
     }
-    console.log(platform + ': Romanov GED/flat import and bell, DNA register and flags, HTML transport/replies, isolated failures OK');
+    console.log(platform + ': Romanov GED/flat import and bell, direct exports, HTML transport/replies, isolated failures OK');
 }
 if (!searchOnly && !metadataOnly && !process.argv.includes('--loading-only')) {
     assert.equal(outputs.tg, outputs.vk, 'Full GED exports must match between platforms');

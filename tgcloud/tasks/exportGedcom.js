@@ -9,18 +9,20 @@ import { withUpdateLog } from '../lib/update-log.js';
 const markup = id => ({ inline_keyboard: [[{ text: '❌', callback_data: `gedexport:stop:${id}` }]] });
 const busy = 'Древо чата занято. Повторите после завершения операции.';
 
-export async function queueGedcomExport(message, journal) {
+export async function queueGedcomExport(message, journal, tap) {
     const chatId = message.chat.id;
-    const id = `ged${message.message_id.toString(36)}`;
+    const id = `ged${message.message_id.toString(36)}${tap ? 'x' + (tap.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-32) || Date.now().toString(36)) : ''}`;
     const target = { chat_id: chatId, ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
         reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
-    let state = { status: 'export', command: message.message_id, fromId: message.from?.id ?? 0, step: 0, started: Date.now() };
+    const onBusy = () => tap ? tap.answer(busy) : api.sendMessage({ ...target, text: busy });
+    let state = { status: 'export', command: message.message_id, fromId: tap?.user ?? message.from?.id ?? 0, step: 0, started: Date.now() };
     let row = await acquireExportGate(chatId, id, state);
-    if (!row) { journal.step('gedcom.busy gate'); return api.sendMessage({ ...target, text: busy }); }
+    if (!row) { journal.step('gedcom.busy gate'); return onBusy(); }
     journal.step(`tree.RO.set operation=gedcom id=${id}`);
     let queued = false, panelId;
     try {
-        if (await importBlocksEdit(chatId)) { journal.step('gedcom.busy import'); return await api.sendMessage({ ...target, text: busy }); }
+        if (await importBlocksEdit(chatId)) { journal.step('gedcom.busy import'); return await onBusy(); }
+        if (tap) await tap.answer('Готовлю выгрузку…');
         journal.step('export.gedcom.command');
         await journal.flush(!await hasOtherReaders(chatId, row));
         ({ message_id: panelId } = await api.sendMessage({ ...target, text: 'ged⏳', reply_markup: markup(id) }));

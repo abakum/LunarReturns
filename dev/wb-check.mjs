@@ -413,7 +413,7 @@ test('human slash and start use shared help; resumes the saved bot cursor', asyn
     const sent = requests.filter(([method]) => method === 'sendMessage').map(([, params]) => params);
     assert.match(sent[0].text, /Отправьте событие/);
     assert.match(sent[0].text, /^Блок «Сейчас» приходит ежедневно/m);
-    assert.match(sent[0].text, /^🧬 Сейчас: роспись без дополнительных файлов\.$/m);
+    assert.match(sent[0].text, /🧬 — GEDCOM, 🔗 — роспись, 🧾 — таблица CSV/);
     assert.equal(sent[0].message_thread_id, 9);
     assert.equal(sent[1].text, sent[0].text);
     assert.deepEqual(await s.cursor(), { botId: 22, offset: 8 });
@@ -966,11 +966,12 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
     finally { database.close(); }
 });
 
-test('WB closes an active DNA export from the next poll and stops publishing files', { timeout: 15000 }, async t => {
+for (const [format, extension] of [['gedcom', 'ged'], ['links', 'ged.txt'], ['csv', 'ged.csv']])
+test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const publishing = Promise.withResolvers();
     const toasts = [], files = [], removed = [];
-    let closed = false, abortedUpload = false;
+    let cancel, abortedUpload = false;
     const closedSignal = Promise.withResolvers();
     const tap = (update_id, data, from = 11, message_id = 90) => ({ update_id, callback_query: {
         id: String(update_id), data, from: { id: from, is_bot: false },
@@ -978,13 +979,13 @@ test('WB closes an active DNA export from the next poll and stops publishing fil
     } });
     await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
-            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/gedcom1'),
-                message(3, '/html1'), tap(4, 'tree')]);
-            if (params.offset === 5) { await publishing.promise; return ok([tap(5, 'close', 11, 91), tap(6, 'close')]); }
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), tap(2, 'export:' + format)]);
+            if (params.offset === 3) { await publishing.promise; return ok([tap(3, cancel, 11, 100)]); }
             await closedSignal.promise;
             stop.abort();
             return ok([]);
         }
+        if (method === 'sendMessage' && params.text === extension + '⏳') cancel = params.reply_markup.inline_keyboard[0][0].callback_data;
         if (method === 'editMessageMedia') {
             files.push(params.get('file').name);
             publishing.resolve();
@@ -996,15 +997,15 @@ test('WB closes an active DNA export from the next poll and stops publishing fil
             signal.throwIfAborted();
         }
         if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
-        if (method === 'deleteMessage') { removed.push(params.message_id); if (params.message_id === 91) { closed = true; closedSignal.resolve(); } }
+        if (method === 'deleteMessage') { removed.push(params.message_id); closedSignal.resolve(); }
         return ok(method === 'deleteMessage' ? true : { message_id: 100 });
     });
     assert.ok(abortedUpload);
     assert.equal(files.length, 1);
-    assert.match(files[0], /\.ged$/);
-    assert.deepEqual(removed.sort((a, b) => a - b), [90, 91, 100]);
-    assert.deepEqual(toasts.slice(-2), [['6', 'Выгрузка отменена'], ['5', 'Закрываю']]);
-    assert.equal((await s.cursor()).offset, 7);
+    assert.equal(files[0], 'Древо чата.' + extension);
+    assert.deepEqual(removed, [100]);
+    assert.deepEqual(toasts.slice(-2), [['2', 'Готовлю выгрузку…'], ['3', 'Выгрузка отменена']]);
+    assert.equal((await s.cursor()).offset, 4);
 });
 
 test('WB interrupts standalone export while retry waits', { timeout: 15000 }, async t => {
@@ -1198,7 +1199,7 @@ for (const progressError of [null, 429, 502]) test(`WB retries standalone GEDCOM
         counts.map(count => [88, 'ged⏳' + '.'.repeat(count), '❌']));
 });
 
-test('WB DNA times building and publishing both overflow GED text and HTML', async t => {
+test('WB publishes one HTML from a button and one full register from /links', async t => {
     const s = await setup(t);
     const log = t.mock.method(console, 'log', () => {});
     const documents = [];
@@ -1206,8 +1207,8 @@ test('WB DNA times building and publishing both overflow GED text and HTML', asy
         `--Длинное тестовое имя для страницы ${i + 1} 2000-01-07`)].join('\n');
     await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
-            if (params.offset === 0) return ok([message(1, tree), message(2, '/html1'), { update_id: 3,
-                callback_query: { id: 'dna-timing', data: 'tree', from: { id: 11 }, message: {
+            if (params.offset === 0) return ok([message(1, tree), message(2, '/links'), { update_id: 3,
+                callback_query: { id: 'dna-timing', data: 'export:html', from: { id: 11 }, message: {
                     message_id: 90, chat: { id: 55, type: 'private' },
                 } } }]);
             stop.abort();
@@ -1225,19 +1226,14 @@ test('WB DNA times building and publishing both overflow GED text and HTML', asy
             assert.match(args[1], /^chat:55 /);
             return JSON.parse(args[1].slice('chat:55 '.length));
         });
-    assert.deepEqual(stages.map(({ stage, status, format }) => [stage, status, format]), [
-        ['total', 'start', undefined], ['snapshot', 'ok', undefined], ['pack', 'ok', undefined],
-        ['progress', 'ok', undefined], ['prepare', 'ok', 'ged.txt'], ['upload_publish', 'ok', 'ged.txt'],
-        ['prepare', 'ok', 'html'], ['upload_publish', 'ok', 'html'], ['report', 'ok', undefined], ['total', 'ok', undefined],
-    ]);
-    assert.ok(stages.every(row => row.callback === 'dna-timing' && row.ms >= 0));
+    assert.ok(stages.every(row => row.ms >= 0));
     assert.deepEqual(s.logs.filter(line => line.startsWith('кнопка: ')),
-        ['кнопка: chat:55 ' + JSON.stringify({ message_id: 90, callback: 'dna-timing', payload: 'tree' })]);
+        ['кнопка: chat:55 ' + JSON.stringify({ message_id: 90, callback: 'dna-timing', payload: 'export:html' })]);
     assert.ok(stages.filter(row => row.bytes !== undefined).every(row => row.bytes > 0));
     assert.doesNotMatch(JSON.stringify(stages), /Анна|Длинное тестовое имя/);
 });
 
-test('WB cancels one DNA attachment during retry without losing the other files', { timeout: 15000 }, async t => {
+test('WB cancels one standalone format during retry without losing the other files', { timeout: 15000 }, async t => {
     const s = await setup(t);
     const retry = Promise.withResolvers(), published = Promise.withResolvers();
     const panels = [], uploads = [], calls = [], waits = [];
@@ -1247,9 +1243,9 @@ test('WB cancels one DNA attachment during retry without losing the other files'
         message: { message_id: panel.id, chat: { id: 55, type: 'private' }, reply_markup: panel.reply_markup } } });
     await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
-            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/gedcom1'),
-                message(3, '/html1'), message(4, '/epub1'), { update_id: 5, callback_query: { id: 'dna-files', data: 'tree', from: { id: 11 },
-                    message: { message_id: 90, message_thread_id: 42, chat: { id: 55, type: 'private' } } } }]);
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), ...['gedcom', 'epub', 'html'].map((format, i) => ({ update_id: 3 + i,
+                callback_query: { id: 'file-' + format, data: 'export:' + format, from: { id: 11 },
+                    message: { message_id: 90, message_thread_id: 42, chat: { id: 55, type: 'private' } } } }))]);
             if (params.offset === 6) {
                 await retry.promise;
                 return ok([tap(6, panels[1], 99), tap(7, panels[1]), tap(8, panels[0])]);
@@ -1298,33 +1294,33 @@ test('WB cancels one DNA attachment during retry without losing the other files'
     assert.ok(!calls.some(([m]) => m === 'sendDocument'));
 });
 
-test('WB /links does not recreate a file panel with an unknown ID', async t => {
+test('WB /links does not recreate a file panel with an unknown ID; /csv is independent', async t => {
     const s = await setup(t);
     let attempts = 0;
     const files = [], statuses = [];
     await s.run(async (method, params, stop) => {
         if (method === 'getUpdates') {
-            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/csv1'), message(3, '/links')]);
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), message(2, '/links'), message(3, '/csv')]);
             stop.abort();
             return ok([]);
         }
         if (method === 'sendMessage' && /^(?:ged\.txt|ged\.csv)⏳$/.test(params.text)) {
             assert.equal(params.text, attempts === 0 ? 'ged.txt⏳' : 'ged.csv⏳');
             if (++attempts === 1) throw new Error('panel creation response lost');
-            assert.equal(params.reply_parameters.message_id, 90);
+            assert.equal(params.reply_parameters.message_id, message(3, '/csv').message.message_id);
             return ok({ message_id: 91 });
         }
         if (method === 'editMessageMedia') {
             files.push(params.get('file').name);
             return ok({ message_id: 91 });
         }
-        if (method === 'editMessageText') statuses.push(params.text);
+        if (method === 'editMessageText' || method === 'sendMessage') statuses.push(params.text);
         assert.notEqual(method, 'sendDocument');
         return ok({ message_id: 90 });
     });
     assert.equal(attempts, 2);
     assert.deepEqual(files, ['Древо чата.ged.csv']);
-    assert.ok(statuses.some(text => text.includes('Не удалось выложить: ged.txt')));
+    assert.ok(statuses.includes('Не удалось подготовить файл.'));
 });
 
 test('groups stay silent until the owner decides in private and decisions survive restart', async t => {

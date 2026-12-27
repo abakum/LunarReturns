@@ -91,9 +91,9 @@ fs.cpSync(path.join(ROOT, 'dev', 'sdk-mock'), path.join(ROOT, 'node_modules', 's
 const TG = await import(path.join(ROOT, 'tgcloud', 'lib', 'bot.js'));
 assert.equal(typeof VK.HELP, 'string');
 assert.equal(VK.HELP, TG.HELP, 'VK and TG HELP must match');
-assert.match(TG.helpText({}), /^🧬 Сейчас: роспись без дополнительных файлов\.$/m);
+assert.match(TG.helpText({}), /🧬 — GEDCOM, 🔗 — роспись, 🧾 — таблица CSV/);
 const currentHelp = TG.helpText({ gedcom: true, html: true, hide: true });
-assert.match(currentHelp, /^🧬 Сейчас: роспись \+ GEDCOM, HTML\.$/m);
+assert.equal(currentHelp, TG.helpText({ hide: true }));
 assert.match(currentHelp, /^Блок «Сейчас» приходит ежедневно/m);
 const cloudHelp = TG.helpText({ html: true }, false);
 assert.doesNotMatch(cloudHelp, /Блок «Сейчас» приходит ежедневно/);
@@ -1157,9 +1157,9 @@ cmp('focusDepth глубины',
 if (JSON.stringify([5, 5, 1]) !== JSON.stringify(depthCases
     .map(c => VK.focusDepth(c[0], c[1], c[2]))))
     { failed++; console.log('✗ focusDepth: неверные глубины'); }
-// цифры радиуса: при depth 1 активная 1 скрыта и 2–5 нет — ряд [💬 цифры]
+// цифры радиуса идут отдельным рядом; при depth 1 ряд не выводится
 const digs = (radius, depth) => TG.focusMarkup('private', 1, {}, radius, depth)
-    .inline_keyboard[0].filter(b => /^\d/.test(b.text)).map(b => b.text).join('');
+    .inline_keyboard.flat().filter(b => /^\d/.test(b.text)).map(b => b.text).join('');
 if (digs(1, 1) !== '') { failed++; console.log('✗ focusMarkup: без дедов цифры не скрыты\n  ' + digs(1, 1)); }
 if (digs(1, 2) !== '2') { failed++; console.log('✗ focusMarkup: с дедом нет 2\n  ' + digs(1, 2)); }
 if (digs(2, 2) !== '1') { failed++; console.log('✗ focusMarkup: радиус 2/деды\n  ' + digs(2, 2)); }
