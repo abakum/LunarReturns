@@ -3,10 +3,19 @@
 Источник: https://core.telegram.org/bots/serverless
 Снято: 2026-10-11 (включает изменения от 2026-10-06: Mini App hosting, endpoints,
 CLI 0.2.0, tgcloud.jsonc, модули в tgcloud/, импорты по относительному пути с .js).
-Ключевой вывод для LunarReturns: планировщика (cron/timer) на платформе НЕТ;
-endpoints вызываются только из Mini App; хендлеры — по одному на тип апдейта
-(message, callback_query, message_reaction, ...); SDK: api/db/fetch; БД SQLite
-через Drizzle-подобный DSL, без foreign keys.
+
+**Локальное дополнение: Bot API 10.4.** [HTML-виджеты](https://core.telegram.org/bots/widgets.md)
+отображаются в сообщении и не требуют хостинга Mini App. Методы вызываются через
+`sdk.api` по имени; входящий `widget_query` относится к `handlers/widget_query.js`,
+а не к `callback_query` или `endpoints/`. Схема вызовов, пример и лимиты есть в
+[справочнике SDK](tgcloud-sdk.md#html-widgets-bot-api-104). В продакшене виджеты
+доступны только в личном чате с ботом; группы, inline mode и пересылка доступны
+на тестовом сервере Telegram.
+
+**Возраст снимка.** Текст ниже отражает платформу на дату копии. В актуальном
+[руководстве Telegram Serverless](https://core.telegram.org/bots/serverless#december-8-2026)
+описаны добавленные позже фоновые задачи и cron-расписания. Они не означают, что
+в изоляте появился `setTimeout`. `endpoints/` остаются интерфейсом Mini App.
 
 ---
 

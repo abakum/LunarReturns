@@ -324,6 +324,109 @@ try {
 }
 ```
 
+## HTML widgets (Bot API 10.4)
+
+[Telegram Widgets](https://core.telegram.org/bots/widgets.md) are interactive HTML
+blocks inside a message bubble, not Mini Apps or `.html` attachments. The client
+runs a restricted DOM/CSS profile and inline JavaScript in a QuickJS sandbox, not
+a WebView. There is no network access: no `fetch`, external scripts, styles,
+fonts or images. Use inline CSS/JS and `data:` images or inline SVG. The widget
+uses `TelegramWidget`, not `Telegram.WebApp` or Mini App endpoints.
+
+**Availability:** production supports only private chats with the bot; widget
+messages are automatically protected against forwarding. Groups, inline results
+and forwarding are [test-server only](https://core.telegram.org/bots/widgets.md#availability).
+`copyMessage`/`copyMessages` do not copy widget messages. Include a useful caption
+as a fallback for clients that do not render widgets.
+
+| Method | What it does |
+|---|---|
+| [`sendWidget`](https://core.telegram.org/bots/api/methods/sendwidget.md) | Sends a new widget with `chat_id` and `html`. Optional: `width`, `height`, `caption`, `public_data`, `chat_data`, `allow_queries`, `is_shared` and other message options. Returns `Message` with [`widget`](https://core.telegram.org/bots/api/types/widget.md). |
+| [`sendSharedWidget`](https://core.telegram.org/bots/api/methods/sendsharedwidget.md) | Sends another message with an existing shared widget. First create it with `sendWidget({ ..., is_shared: true })` and retain the returned `message.widget.id` as a string. Pass that ID as `widget_id`; the new message can have its own `chat_data` and caption. Returns `Message`. |
+| [`answerWidgetQuery`](https://core.telegram.org/bots/api/methods/answerwidgetquery.md) | Answers `widget_query_id` within **15 seconds** with optional `data` (0–1024 UTF-8 bytes). Only the instance that asked receives the answer. Returns `true`; it does not change widget state. |
+| [`editMessageWidgetData`](https://core.telegram.org/bots/api/methods/editmessagewidgetdata.md) | Edits `chat_data` and/or `public_data` by `chat_id` + `message_id`, or by `inline_message_id` for an inline message. Omit a field to keep it; pass `''` to clear it. Returns `true`. |
+| [`editSharedWidgetData`](https://core.telegram.org/bots/api/methods/editsharedwidgetdata.md) | Updates `public_data` for **all** messages using a shared `widget_id`, at most once per second per widget. Optional `cache_time` is 5–3600 seconds, initially 30; omit to preserve it. Returns `true`. |
+
+- `html` is plain UTF-8 source, not an `InputFile`: **1–32768 bytes**, at most
+  **4096 bytes** after zlib compression at level 9, and no NUL. Omit `width` to
+  fill the bubble or `height` for automatic sizing. Fixed width is clamped to
+  200 px through the bubble's maximum; height is clamped to 50–600 px. Overflow
+  is clipped, not scrollable. Caption limit: 1024 characters after entity parsing.
+- **HTML, sizing and query permission are fixed after sending.** Edits change
+  data, not the template; send a new widget to change the layout code. `chat_data`
+  belongs to one message, not one user; `public_data` is visible wherever the widget
+  appears and is shared across messages only for `is_shared` widgets. Each field
+  holds up to 1024 UTF-8 bytes (often a JSON string). Keep secrets out of both fields
+  and the HTML; keep authoritative state on the server.
+- Read `TelegramWidget.chatData` / `.publicData` (`null` if absent) and redraw on
+  `chatDataChanged` / `publicDataChanged`. Already visible instances of a shared
+  widget need `TelegramWidget.watchPublicData()` for polling; a shared edit does
+  not instantly push to every open instance. `cache_time` sets the refresh period.
+- With `allow_queries: true`, `TelegramWidget.request(data)` sends 1–64 UTF-8
+  bytes and resolves to `{ result }`, where `result` is `null` when the answer
+  has no data. Telegram
+  allows 5 queries per 5 seconds per user across the bot's widgets; one request
+  per instance can be in flight. In production, a visible widget in the bot's
+  private chat can also request in the background. Do not treat a query as proof
+  that the user tapped a control. Validate `data` and authorize actions using
+  Telegram's `from.id` and the message or shared widget identity.
+
+In Serverless, `tgcloud/handlers/widget_query.js` receives the unwrapped
+[`WidgetQuery`](https://core.telegram.org/bots/api/types/widgetquery.md), with
+`id`, `from`, `type`, `data` and message coordinates (`chat` + `message_id`, or
+`inline_message_id` for inline mode). `widget_id` is present for a shared widget.
+A forwarded shared widget on the test server sends a separate
+[`SharedWidgetQuery`](https://core.telegram.org/bots/api/types/sharedwidgetquery.md)
+to `tgcloud/handlers/shared_widget_query.js`: it has `widget_id` but no chat or
+message coordinates. Both use `answerWidgetQuery`. If configuring `allowed_updates`
+manually outside Serverless, include the widget update types you handle.
+
+Minimal example: a read-only request that displays the bot's current UTC time.
+
+```js
+// tgcloud/handlers/message.js
+import { api } from 'sdk';
+
+export default async function (message) {
+  if (message.chat.type !== 'private' || message.text !== '/widget') return;
+  await api.sendWidget({
+    chat_id: message.chat.id,
+    ...(message.message_thread_id != null ? { message_thread_id: message.message_thread_id } : {}),
+    caption: 'Button to show the current UTC time',
+    allow_queries: true,
+    html: `<button id="refresh">Show UTC time</button><p id="result"></p>
+      <script>
+        const result = document.getElementById('result');
+        document.getElementById('refresh').addEventListener('click', () => {
+          result.textContent = 'Loading...';
+          TelegramWidget.request('utc').then(
+            ({ result: time }) => { result.textContent = time || 'No answer'; },
+            (error) => { result.textContent = error.code || 'Request failed'; }
+          );
+        });
+      </script>`,
+  });
+}
+```
+
+```js
+// tgcloud/handlers/widget_query.js
+import { api } from 'sdk';
+
+export default async function (query) {
+  const valid = query.type?.type === 'data' && query.chat?.type === 'private' && query.data === 'utc';
+  await api.answerWidgetQuery({
+    widget_query_id: query.id,
+    data: valid ? new Date().toISOString() : 'Unsupported action',
+  });
+}
+```
+
+The backend calls these methods through the existing `api` proxy; no extra SDK
+package or Mini App hosting is needed. For all fields and the widget-side API,
+see the [10.4 changelog](https://core.telegram.org/bots/api-changelog.md#november-9-2026)
+and the [widget guide](https://core.telegram.org/bots/widgets.md#telegramwidget).
+
 ## Files (upload / download)
 
 Move file **bytes**, not just `file_id`s.
