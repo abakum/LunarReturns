@@ -1,6 +1,7 @@
 import { tasks, withTaskQueue } from 'sdk';
 import { setImmediate as yieldIO } from 'node:timers/promises';
-import { getSettings, recOfIndi, sendLong, todayParts } from '../tgcloud/lib/bot.js';
+import { getSettings, recOfIndi, sendLong } from '../tgcloud/lib/bot.js';
+import { todayCalendar } from '../tgcloud/lib/today.cjs';
 import { TZ_MS } from '../tgcloud/lib/astro.cjs';
 import { jubileeText } from '../tgcloud/lib/text.js';
 import { isAnniversary } from '../tgcloud/lib/tree.cjs';
@@ -126,7 +127,7 @@ export async function runCloudTodayStand({ state, call, wait, log, multipart, in
                                 const exact = isAnniversary(event, mmdd);
                                 // A first approximate wedding reserves the same key as on the cloud path.
                                 if (exact || family && isAnniversary({ ...event, mabt: 0 }, mmdd)) parts.push([
-                                    family ? `w:${event.n} ${event.d}` : `p:${event.xref}`, exact ? jubileeText(event, '', false) : '',
+                                    family ? `w:${event.n} ${event.d}` : `p:${event.xref}`, exact ? jubileeText(event, '', false, now.getUTCFullYear()) : '',
                                 ]);
                             }
                             cursor = row.id;
@@ -138,8 +139,8 @@ export async function runCloudTodayStand({ state, call, wait, log, multipart, in
                             rows: processed, sqlMs, matches: parts.filter(([, text]) => text).length, done });
                         await transition(done ? family ? 'summary' : 'fam' : job.phase, done ? 0 : cursor, { parts });
                     } else if (job.phase === 'summary') {
-                        const { parts: [summary] } = await todayParts(chat, now, { includeTree: false });
-                        await transition('publish', 0, { parts: [[summary.key, summary.render()]] });
+                        const summary = todayCalendar(now, await getSettings(chat));
+                        await transition('publish', 0, { parts: [['z:summary', summary.render()]] });
                     } else if (job.phase === 'publish') {
                         const part = await sql(db => db.prepare("SELECT id,text FROM lr_ctoday_part WHERE operation=? AND id>? AND text<>'' ORDER BY id LIMIT 1").get(operation, job.cursor));
                         if (!part) { await finish('done'); outcome = 'done'; continue; }

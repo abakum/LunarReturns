@@ -109,8 +109,8 @@ const CHAT_SWITCH_COMMAND = /^\/(bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
 function addressedExport(text) {
-    const m = /^\/(?:(gedcom|html|epub|pdf)([1-9])|(bell)([1-9])?|(links|csv))(?:@(\w+))?[ \t]+([^\r\n\u2028\u2029]+)$/i.exec(text);
-    return m && { format: (m[1] ?? m[3] ?? m[5]).toLowerCase(), radius: Number(m[2] ?? m[4] ?? 1), bot: m[6], target: m[7].trim() };
+    const m = /^\/(?:(bell|gedcom|html|epub|pdf)([1-9])?|(links|csv))(?:@(\w+))?[ \t]+([^\r\n\u2028\u2029]+)$/i.exec(text);
+    return m && { format: (m[1] ?? m[3]).toLowerCase(), radius: Number(m[2] ?? 1), bot: m[4], target: m[5].trim() };
 }
 
 function chatPersonKey(name, date, abt) {

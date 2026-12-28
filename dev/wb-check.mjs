@@ -27,6 +27,8 @@ import parse from '../tgcloud/lib/parse.cjs';
 import localSqlite from '../tgcloud/lib/local-sqlite.cjs';
 import localState from '../tgcloud/lib/local-state.cjs';
 import exportPool from '../tgcloud/lib/export-pool.cjs';
+import { addressedEvents, focusBell } from '../tgcloud/lib/local-focus.cjs';
+import { focusEventPrefix, focusListKeys, focusListMessage, focusListText } from '../tgcloud/lib/tree.cjs';
 
 async function setup(t) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-wb-'));
@@ -81,6 +83,198 @@ async function setup(t) {
         } });
     } };
 }
+
+test('WB addressed commands resolve in SQL, retain reply behavior and export a wedding branch', async t => {
+    const s = await setup(t);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    localSqlite.ensureSchema(db, 'polling');
+    localState.initState(db, 22);
+    db.exec(`INSERT INTO indi(chat,xref,name,birt_d,sex) VALUES
+        (55,'I1','Анна','1970-01-07','F'),(55,'I2','Борис','1972-02-08','M'),
+        (55,'I3','Вера','2000-03-09','F'),(55,'I4','Галина','2002-04-10','F'),(55,'I5','Дальняя','2010-02-07','F'),
+        (55,'I6','Тёзка','1991-01-01','F'),(55,'I7','Тёзка','1991-01-01','M'),(55,'I8','БезДата',NULL,'M'),
+        (56,'I1','Анна','1970-01-07','F'),(55,'I9','Старый','1900-01-01','M'),(55,'I10','Л+Р','1988-11-01','M');
+        INSERT INTO fam (chat,xref,husb,wife,marr_d) VALUES
+        (55,'F1','I2','I1','1995-05-01'),(55,'F2','I2',NULL,NULL),(55,'F3','I8',NULL,NULL);
+        INSERT INTO chil (chat,fam,indi) VALUES (55,'F1','I3'),(55,'F2','I4'),(55,'F3','I3');
+        INSERT INTO links (chat,p,c) VALUES
+        (55,'Анна 1970-01-07','Вера 2000-03-09'),(55,'Борис 1972-02-08','Вера 2000-03-09'),(55,'Борис 1972-02-08','Галина 2002-04-10');
+        INSERT INTO settings (chat,config) VALUES (55,'{"bell":false}');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2100)
+        INSERT INTO indi (chat,xref,name,birt_d) SELECT 55,'Z'||i,'Noise '||i,'2000-05-11' FROM n;`);
+    assert.deepEqual(addressedEvents(db, 55, 'Старый 1900_01_13').map(r => r.xref), ['I9']);
+    assert.deepEqual(addressedEvents(db, 55, 'Л+Р 1988-11-01').map(r => r.xref), ['I10']);
+    assert.deepEqual(addressedEvents(db, 55, 'Борис+Анна 1995-05-01').map(r => r.fx), ['F1']);
+    assert.deepEqual(addressedEvents(db, 55, 'Борис+Анна 1995-05').map(r => r.fx), ['F1']);
+    assert.deepEqual(addressedEvents(db, 55, 'Тёзка 1991').map(r => r.xref), ['I6', 'I7']);
+    assert.deepEqual(addressedEvents(db, 55, 'Старый 1900-01').map(r => r.xref), ['I9']);
+    const root = 'Анна 1970-01-07', spouse = 'Борис 1972-02-08', child = 'Вера 2000-03-09';
+    const pairs = [[root, child], [spouse, child], [spouse, 'Галина 2002-04-10']];
+    const spouses = [[spouse, root]], mmdd = '01-01', sexOf = k => k === spouse ? 'M' : 'F';
+    const events = [{ n: 'Анна', d: '1970-01-07' }, { n: 'Борис', d: '1972-02-08' }, { n: 'Вера', d: '2000-03-09' },
+        { n: 'Галина', d: '2002-04-10' }, { n: 'Борис+Анна', d: '1995-05-01' }];
+    for (const want of [1, 2, 5]) for (const chain of [false, true]) {
+        const streamed = focusBell(db, 55, root, want, { mmdd, chain, heading: { key: root } });
+        const { head, radius, body, timing } = streamed;
+        const keys = focusListKeys(pairs, spouses, root, radius, sexOf, true);
+        assert.equal(focusListMessage(head, body), focusListMessage(head,
+            focusListText(events, keys, root, pairs, spouses, sexOf, false, mmdd, radius, chain)));
+        assert.ok(timing.read <= 5, 'No irrelevant event rows arrive from SQLite');
+    }
+
+    const card = (n, d, xref) => ({ text: `${n} ${d}`, from: { id: 22, is_bot: true }, chat: { id: 55, type: 'private' }, message_id: 39,
+        reply_markup: cards.pollingMarkup({ inline_keyboard: [[{ text: '🔔', callback_data: 'focbell' }]] }, cards.cardRecord(55, { n, d, xref }, 1)) });
+    const dated = card('Анна', '1970-01-07', 'I1');
+    const dateless = cards.pollingMarkup({ inline_keyboard: [[{ text: '🔔', callback_data: 'dateless:bell' }]] },
+        cards.cardRecord(55, { n: 'БезДата', d: null, xref: 'I8' }, 1));
+    const seq = [message(1, '/bell@test_bot Анна 1970-01-07'), message(2, '/bell1'), message(3, '/Тёзка 1991-01-01'),
+        message(4, '/csv Тёзка 1991-01-01'), message(5, '/links Анна 1970-01-07'), message(6, '/links Борис+Анна 1995-05-01'),
+        message(7, '/csv Борис+Анна 1995-05-01'), message(8, '/gedcom1 Борис+Анна 1995-05-01'), message(9, '/bell2@other_bot Анна 1970-01-07'),
+        message(10, '/bell2 Нет 1970-01-07'), message(11, '/csv2 Борис+Анна 1995-05-01'),
+        message(12, '/pdf2 Борис+Анна 1995-05-01'), message(13, '/html2 Борис+Анна 1995-05-01'),
+        message(14, '/epub2 Борис+Анна 1995-05-01'), message(15, '/bell2 Борис+Анна 1995-05-01'),
+        message(16, '/bell2'), message(17, '/csv Анна 1970-01-07'), message(18, '/bell1 Тёзка ~p:I7 1991-01-01'),
+        message(21, '/bell Анна 1970-01'), message(22, '/bell Борис+Анна 1995-05-01')];
+    seq.forEach(row => { row.message.message_id = row.update_id; row.message.message_thread_id = 42; });
+    seq[0].message.reply_to_message = card('Галина', '2002-04-10', 'I4');
+    seq[1].message.reply_to_message = dated;
+    const wedding = { text: 'Борис+Анна 1995-05-01', from: { id: 22, is_bot: true }, chat: dated.chat, message_id: 41,
+        reply_markup: cards.pollingMarkup({ inline_keyboard: [[{ text: '👀', callback_data: 'det:F1' }]] },
+            cards.cardRecord(55, { n: 'Борис+Анна', d: '1995-05-01', fx: 'F1' }, 1)) };
+    seq[15].message.reply_to_message = wedding;
+    seq.splice(18, 0, { update_id: 19, callback_query: { id: 'dated', from: { id: 11 }, message: dated, data: dated.reply_markup.inline_keyboard[0][0].callback_data } },
+        { update_id: 20, callback_query: { id: 'dateless', from: { id: 11 }, message: { ...dated, message_id: 40 }, data: dateless.inline_keyboard[0][0].callback_data } });
+    const sent = [], edited = [], files = [], answers = [], targets = new Map();
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok(seq);
+            await stop.abort();
+            return ok([]);
+        }
+        if (method === 'sendMessage') {
+            sent.push(params);
+            const id = 100 + sent.length;
+            targets.set(id, params.reply_parameters?.message_id);
+            return ok({ message_id: id });
+        }
+        if (method === 'editMessageText') edited.push(params);
+        if (method === 'answerCallbackQuery') answers.push(params);
+        if (method === 'editMessageMedia') {
+            const file = params.get('file');
+            files.push([file.name, await file.text(), targets.get(Number(params.get('message_id')))]);
+            return ok({ message_id: Number(params.get('message_id')) });
+        }
+        return ok({ message_id: 999 });
+    });
+    const editedFor = id => edited.findLast(p => targets.get(p.message_id) === id)?.text;
+    assert.match(editedFor(1), /^1 Анна 1970-01-07/);
+    assert.equal(editedFor(1), editedFor(2));
+    assert.match(editedFor(15), /Борис\+Анна 1995-05-01/);
+    assert.equal(editedFor(15), editedFor(16));
+    assert.equal(editedFor(15), editedFor(22));
+    assert.match(editedFor(18), /^1 Тёзка 1991-01-01/);
+    assert.equal(edited.findLast(p => p.message_id === 39)?.text, editedFor(1));
+    assert.match(edited.findLast(p => p.message_id === 40)?.text, /БезДата[\s\S]*Вера/);
+    assert.ok(answers.every(p => p.text?.trim()));
+    assert.equal(JSON.parse(db.prepare('SELECT config FROM settings WHERE chat=55').get().config).bell, false);
+    const replies = id => sent.find(p => p.reply_parameters?.message_id === id);
+    assert.equal(replies(3)?.text, replies(4)?.text);
+    assert.match(replies(4)?.text, /Найдено несколько/);
+    assert.match(editedFor(5), /Вера/);
+    assert.match(editedFor(6), /Вера/);
+    assert.doesNotMatch(editedFor(6), /Галина/);
+    assert.match(files.find(([name]) => name.endsWith('.ged.csv'))?.[1], /Вера/);
+    assert.doesNotMatch(files.find(([name]) => name.endsWith('.ged.csv'))?.[1], /Галина/);
+    assert.match(files.find(([name, , source]) => source === 17 && name.endsWith('.ged.csv'))?.[1], /Вера/);
+    assert.match(files.find(([name]) => name.endsWith('.ged'))?.[1], /0 @I3@ INDI/);
+    for (const [id, extension] of [[12, '.pdf'], [13, '.html'], [14, '.epub']])
+        assert.ok(files.some(([name, content, source]) => source === id && name.endsWith(extension) && content.length));
+    assert.equal(replies(9), undefined);
+    assert.match(replies(10)?.text, /Ничего не найдено/);
+    assert.equal(editedFor(21), editedFor(1));
+    assert.ok(!files.some(([, , id]) => id === 11));
+    assert.equal(replies(1)?.message_thread_id, 42);
+    assert.ok(s.logs.some(line => line.startsWith('WB Chat: focus.bell ') && /"read":\d+,"retained":\d+/.test(line)));
+});
+
+test('focused Bell prefix keeps the late nearest event and respects the whole-line budget', () => {
+    const root = 'Hero 1900-12-26';
+    const rows = Array.from({ length: 128 }, (_, i) => ({ n: `Person ${i}`, d: '1990-08-01' }));
+    rows.push({ n: 'Same', d: '1990-08-01', h: 1, m: 0 }, { n: 'Same', d: '1990-08-01', h: 2, m: 0 },
+        { n: 'Approximate', d: '1990-01-07', abt: 3 }, { n: 'Nearest', d: '1990-01-07' });
+    const keys = rows.map(r => r.n + ' ' + r.d), sex = () => null, mmdd = '01-07';
+    const full = focusListText(rows, keys, root, [], [], sex, false, mmdd, 1, false);
+    const line = full.split('\n')[0];
+    assert.match(line, /^Nearest /);
+    for (const width of [1, 4000 - line.length - 1, 4000 - line.length, 4000]) {
+        const head = 'h'.repeat(width);
+        const prefix = focusEventPrefix(keys, root, [], [], sex, mmdd, 1, false, 4000 - head.length - 1);
+        for (const r of rows) if (prefix.contains(r)) prefix.add(r);
+        assert.equal(focusListMessage(head, prefix.text()), focusListMessage(head, full));
+    }
+});
+
+test('WB updates focused Bell dots and can cancel while the worker is busy', { timeout: 16000 }, async t => {
+    const s = await setup(t);
+    const running = new Int32Array(new SharedArrayBuffer(4));
+    const hook = 'data:text/javascript,' + encodeURIComponent(`
+        import { parentPort, workerData } from 'node:worker_threads';
+        const on = parentPort.on.bind(parentPort);
+        parentPort.on = (type, cb) => on(type, type !== 'message' ? cb : message => {
+            if (message.op === 'local_focus_bell') {
+                const state = new Int32Array(workerData);
+                Atomics.store(state, 0, 1);
+                Atomics.wait(state, 0, 1, 12000);
+            }
+            cb(message);
+        });
+    `);
+    const pool = createExportPool(undefined, { execArgv: ['--import', hook], workerData: running.buffer });
+    t.after(() => pool.close());
+    const dots = Promise.withResolvers(), replied = Promise.withResolvers(), removed = Promise.withResolvers();
+    let panel, otherChat = false, cancelled = false;
+    await s.run(async (method, p, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (p.offset === 0) return ok([message(1, 'Анна 1970-01-07'), message(2, '/bell5 Анна 1970-01')]);
+            if (p.offset === 3) {
+                await dots.promise;
+                signal.throwIfAborted();
+                const other = message(3, '/');
+                other.message.chat.id = 56;
+                return ok([other]);
+            }
+            if (p.offset === 4) {
+                await replied.promise;
+                signal.throwIfAborted();
+                return ok([{ update_id: 4, callback_query: { id: 'cancel-bell', from: { id: 11 },
+                    data: panel.reply_markup.inline_keyboard[0][0].callback_data,
+                    message: { message_id: 88, chat: { id: 55, type: 'private' } } } }]);
+            }
+            await removed.promise;
+            stop.abort();
+            return ok([]);
+        }
+        if (method === 'sendMessage' && p.text === '🔔⏳') panel = p;
+        if (method === 'sendMessage' && p.chat_id === 56) {
+            assert.equal(Atomics.load(running, 0), 1);
+            otherChat = true;
+            replied.resolve();
+        }
+        if (method === 'editMessageText' && p.message_id === 88) {
+            assert.match(p.text, /^🔔⏳\.+$/u, 'Cancelled Bell must not publish its list');
+            assert.equal(Atomics.load(running, 0), 1);
+            assert.deepEqual(p.reply_markup, panel.reply_markup);
+            dots.resolve();
+        }
+        if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === 'Выгрузка отменена';
+        if (method === 'deleteMessage' && p.message_id === 88) { removed.resolve(); return ok(true); }
+        return ok({ message_id: panel && p.text === '🔔⏳' ? 88 : 89 });
+    }, { pool });
+    assert.ok(cancelled);
+    assert.ok(otherChat);
+    assert.equal((await s.cursor()).offset, 5);
+});
 
 test('WB /ctoday hands off paged reads and publications with SQLite marks and no blind replay', async t => {
     const s = await setup(t);

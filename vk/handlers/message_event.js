@@ -12,21 +12,25 @@ const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 const { inboxTransaction } = require('../../runtime/sqlite-inbox.cjs');
 const legacyExports = new Map([['bell', 'bell'], ['tree', 'gedcom'], ['flat', 'links']]);
 
-module.exports = async (o, { deps, peerId, ownerId, apply }) => {
+module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     const {
         GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, parseImport,
         clearChatTree, deleteByCmid, deleteEventCascade, editOrigin,
         focusHead, focusKeyboard, focusLabel, focusSpousePairs,
         gedImports, getSettings, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend, sq,
-        mskNowParts, peerKeyboard, pkey, relKeyboard, replaceWithGedcom,
+        peerKeyboard, pkey, relKeyboard, replaceWithGedcom,
         runVkExport, vkExportLabel, sendTreeBackup, setChatSetting,
         splitText, unpay, vkApi, vkUploadDoc,
     } = deps;
     let p = unpay(o.payload);
     const card = cards.decodeCard(p?.card);
     const answer = text => answerEvent(o.event_id || o.id, o.user_id, peerId, text);
+    const legacyBell = p?.card === undefined && p?.c === 'foc:bell';
     let selected;
-    if (p?.card !== undefined || ['dateless', 'foc', 'foc:bell', 'foc:tree', 'foc:flat', 'foc:export', 'foc:formats', 'foc:main', 'del1', 'det', 'mon'].includes(p?.c)) {
+    if (legacyBell) {
+        selected = await deps.legacyBellReply(peerId, o.conversation_message_id, p).catch(() => null);
+        if (!selected) return answer(cards.STALE);
+    } else if (p?.card !== undefined || ['dateless', 'foc', 'foc:tree', 'foc:flat', 'foc:export', 'foc:formats', 'foc:main', 'del1', 'det', 'mon'].includes(p?.c)) {
         const closeOnly = cards.isCardClose(card, peerId) || p?.c === 'dateless' && p.a === 'close';
         if (!closeOnly) {
             if (!card || card.chat !== peerId) return answerEvent(o.event_id || o.id, o.user_id, peerId, cards.STALE);
@@ -55,7 +59,7 @@ module.exports = async (o, { deps, peerId, ownerId, apply }) => {
     if (action === 'work:cancel') return deps.cancelWorkerIndicator(o, p.id);
     if (action === 'dateless') {
         const cmid = o.conversation_message_id;
-        const panel = card ? { xref: card.xref, name: selected.n, line: deps.datelessCardLine(peerId, selected), radius: card.radius } : deps.datelessPanel(peerId, cmid, p.id);
+        const panel = card ? { xref: card.xref, name: selected.n, radius: card.radius } : deps.datelessPanel(peerId, cmid, p.id);
         const current = () => {
             if (!card) return !!panel && deps.datelessPanel(peerId, cmid, panel.id) === panel;
             const rec = deps.cardRecordByXref(peerId, card.kind, card.xref);
@@ -86,8 +90,18 @@ module.exports = async (o, { deps, peerId, ownerId, apply }) => {
             await edit('🗑 Персона удалена: ' + panel.name, JSON.stringify({ inline: true, buttons: [] }));
             return;
         }
+        if (p.a === 'bell') {
+            await answer('список ' + focusLabel(panel.radius));
+            await job?.progressTail;
+            if (!current()) return;
+            const keyboard = deps.datelessKeyboard(peerId, panel, panel.radius, panel.radius);
+            return runVkExport(peerId, 'bell', { hero: selected ?? { n: panel.name, d: null, xref: panel.xref },
+                radius: panel.radius, cmid, keyboard, current,
+                bellView: result => deps.datelessKeyboard(peerId, panel, result.radius, result.depth) });
+        }
+        panel.line ??= deps.datelessCardLine(peerId, selected);
         const { head, kb, scope, radius } = deps.datelessView(peerId, panel, p.a === 'radius' ? p.r : panel.radius);
-        const label = { radius: '', bell: 'список ', tree: 'древо ', branch: 'роспись ветви ' }[p.a];
+        const label = { radius: '', tree: 'древо ', branch: 'роспись ветви ' }[p.a];
         await answer(label + focusLabel(radius));
         await job?.progressTail;
         if (!current()) return;
@@ -104,15 +118,8 @@ module.exports = async (o, { deps, peerId, ownerId, apply }) => {
                     { heroXref: panel.xref, keys: { xrefs }, title: panel.name, current });
                 return;
             }
-            const loading = head + '\n' + (p.a === 'bell' ? '🔔' : '🔗') + '⏳';
+            const loading = head + '\n🔗⏳';
             const indicator = { cmid, text: loading, keyboard: kb };
-            if (p.a === 'bell') {
-                const { mo, d } = mskNowParts();
-                const mmdd = String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0');
-                const text = await computeExport(peerId, 'dateless_bell', { head, heroXref: panel.xref, radius }, { mmdd }, indicator);
-                if (current()) await edit(text, kb);
-                return;
-            }
             const pack = await computeExport(peerId, 'branch', {}, { xref: panel.xref }, indicator);
             if (!current()) return;
             if (!pack) { await edit(head + '\n(ветвь пуста)', kb); return; }
@@ -169,17 +176,25 @@ module.exports = async (o, { deps, peerId, ownerId, apply }) => {
             return;
         }
         const key = pkey(rec);
+        const detail = action === 'det' || action !== 'mon' && card?.detail === true;
+        const formats = action === 'foc:formats' || action !== 'foc:main' && card?.formats === true;
+        const makeKeyboard = (radius, depth) => card?.focus
+            ? focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats)
+            : jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes('+'), rec, radius);
+        if (focusFormat === 'bell') {
+            await answer(vkExportLabel.bell + ' Готовлю');
+            const radius = normalizeFocusRadius(p.r, 5, 5);
+            return runVkExport(peerId, 'bell', { hero: rec, radius, cmid, keyboard: await makeKeyboard(radius, radius),
+                bellView: result => makeKeyboard(result.radius, result.depth) });
+        }
         const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
         // Радиус не глубже имеющейся родни.
         const radius = normalizeFocusRadius(p.r, depth);
-        const detail = action === 'det' || action !== 'mon' && card?.detail === true;
-        const formats = action === 'foc:formats' || action !== 'foc:main' && card?.formats === true;
         if (focusFormat || action === 'foc:export') {
             if (typeof focusFormat !== 'string' || !Object.hasOwn(vkExportLabel, focusFormat))
                 return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
             await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[focusFormat] + ' Готовлю');
-            const keyboard = card.focus ? await focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats)
-                : await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes('+'), rec, radius);
+            const keyboard = await makeKeyboard(radius, depth);
             return runVkExport(peerId, focusFormat, { hero: rec, radius, cmid, keyboard });
         }
         const job = cancelDnaExport(peerId, cmid);

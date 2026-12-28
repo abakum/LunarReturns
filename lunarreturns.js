@@ -36,7 +36,7 @@ const { kinLabel } = reqLib("kinship");
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys,
-    focusListText, eventListText, normalizeFocusRadius } = reqLib("tree");
+    focusListText, focusListMessage, eventListText, normalizeFocusRadius, COMMAND_MAX_RADIUS } = reqLib("tree");
 
 
 // ============================== ГЕДКОМ → PDF (общий модуль) ==============================
@@ -65,13 +65,13 @@ const {
 // Канон — tgcloud/lib/astro.cjs (план .kilo/plans/20261107-shared-modules-plan.md): его же импортирует
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 let replDate, replHour;
-const { TZ_MS, nowText } = reqLib("astro");
+const { TZ_MS } = reqLib("astro");
 
 // ============================== TEXT (общий модуль) ==============================
 // Канон примерных дат — tgcloud/lib/text.cjs (approxOut): его же импортирует
 // ТГ-копия через ESM-шим; юбилейные тексты (jubileeText) платформенные —
 // остаются в копиях (ТГ: tg-spoiler/htmlEsc, ВК: plain).
-const { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, resolveReplyRecord } = reqLib("text");
+const { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, approxOut, eventDate, jubileeText, findShownRecord, resolveReplyRecord, replyHeader } = reqLib("text");
 const { normalizeSettings, settingPatch } = reqLib("settings");
 const { graftError } = reqLib("flat");
 
@@ -110,14 +110,12 @@ const pkey = r => r.n + " " + r.d;
 const cards = reqLib('card-buttons');
 const { mainLayout, focusLayout } = reqLib('menu-layout');
 const eventConflicts = reqLib('event-conflicts');
+const localFocus = reqLib('local-focus');
+const addressedEvents = (peer, target) => localFocus.addressedEvents(sq(), peer, target);
 const eventRows = peer => [...personRows(peer), ...weddingRows(peer, false, null, true)];
 
 function cardRecordByXref(peer, kind, xref) {
-    if (kind === 'family') return weddingRows(peer, false, xref)[0];
-    const row = indiOf(peer, xref);
-    if (!row) return;
-    if (kind === 'dateless') return row.birt_d == null ? { n: row.name, d: null, xref } : undefined;
-    if (row.birt_d != null) return { ...personFromRow(row), xref };
+    return localFocus.eventAt(sq(), peer, xref, kind) ?? undefined;
 }
 
 function cardKeyboard(peer, rec, radius, keyboard, state) {
@@ -1196,14 +1194,15 @@ function prepareChart(peerId, keys, title, heroKey, range, diagnose = false, fyn
 
 const vkExportLabel = Object.freeze({ gedcom: '🧬', html: '🌐', epub: '📖', pdf: '🖨️', links: '🔗', csv: '🧾', bell: '🔔' });
 
-async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId, cmid, keyboard } = {}) {
+async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId, cmid, keyboard, bellView, current } = {}) {
     const heroKey = hero?.d == null ? null : pkey(hero);
-    const heroXref = hero?.xref;
+    const heroXref = hero?.fx ?? hero?.xref;
     const flat = format === 'links' || format === 'csv';
     const links = format === 'links', bell = format === 'bell';
     const head = heroKey ? focusHead(heroKey, flat && !cmid ? 1 : radius, hero.dd, hero.dabt) : hero?.n ?? 'Древо чата';
+    const branch = flat && hero ? (hero.fx ? { familyXref: hero.fx } : { xref: heroXref }) : undefined;
     const empty = hero ? 'Ветвь пуста' : 'Связей пока нет';
-    if (hero && (!heroKey || !heroXref && !(hero.fx && bell))) {
+    if (hero && (!heroXref || !heroKey && !bell)) {
         if (cmid) await editOrigin({ peer_id: peerId, conversation_message_id: cmid }, REPLY_TARGET_ERROR, keyboard);
         else await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
         return;
@@ -1213,17 +1212,23 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
         scope: cmid ? (hero ? 'focus' : 'chat') : 'command', command: '/' + format });
     let status = 'error';
     try { return await withWorkerIndicator(peerId, async (signal, progress, finish) => {
-        let text, attachment;
+        let text, attachment, finalKeyboard = keyboard;
         try {
             let file;
             await timing.measure('prepare', async () => {
                 if (bell) {
-                    const { mo, d } = mskNowParts();
-                    const mmdd = String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0');
-                    if (heroKey) {
-                        text = await runExportStep(peerId, 'bell', { heroKey, radius, head },
-                            { weddings: weddingRows(peerId), mmdd, byFull: false }, signal, progress);
-                        console.log('bell text:', heroKey, 'радиус', radius, 'chat', peerId);
+                    const mmdd = mskNow().toISOString().slice(5, 10);
+                    if (hero) {
+                        const dateless = hero.d == null;
+                        const options = { mmdd, chain: getSettings(peerId).fynny, maxRadius: cmid ? 5 : Math.min(radius, COMMAND_MAX_RADIUS),
+                            heading: { key: heroKey ?? hero.n, tail: focusHead('', 1, hero.dd, hero.dabt).slice(2) },
+                            dateless: dateless ? {} : undefined };
+                        if (dateless && cmid) options.heading = { prefix: NOT_FOR_GRAFT,
+                            rangeLabels: Array.from({ length: 6 }, (_, r) => r > 1 ? '\n' + focusLabel(r) : '') };
+                        const result = await runFocusBell(peerId, heroKey ?? heroXref, radius, options, signal, progress);
+                        if (!result) { text = REPLY_TARGET_ERROR; return; }
+                        text = focusListMessage(result.head, result.hasEvents ? result.body : '(в радиусе нет событий)');
+                        if (bellView) finalKeyboard = await bellView(result);
                     } else {
                         const list = localBellText(sq(), peerId, mmdd);
                         const shown = cutLines(list, 4000);
@@ -1231,7 +1236,7 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                         console.log('bell chat:', (list ? list.split('\n').length : 0) + '->' + (shown ? shown.split('\n').length : 0), 'строк, chat', peerId);
                     }
                 } else if (links) {
-                    const pack = await runExportStep(peerId, hero ? 'branch' : 'flat', {}, hero && { xref: heroXref }, signal, progress);
+                    const pack = await runExportStep(peerId, hero ? 'branch' : 'flat', {}, branch, signal, progress);
                     if (!pack) text = empty;
                     else if (hero && head.length + 1 + pack.length <= 4000) text = head + '\n' + pack;
                     else {
@@ -1241,9 +1246,12 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                     }
                 } else if (!flat && !hero && !hasTree(peerId)) text = empty;
                 else {
-                    const scoped = !!heroKey && ['gedcom', 'html', 'epub'].includes(format);
+                    const keys = !flat && hero?.fx ? localFocus.familyFocusSelection(sq(), peerId, hero.fx, radius) : undefined;
+                    if (keys === null) { text = REPLY_TARGET_ERROR; return; }
+                    const titleHead = keys ? focusHead(heroKey, keys.radius, hero.dd, hero.dabt) : head;
+                    const scoped = !!heroKey && !keys && ['gedcom', 'html', 'epub'].includes(format);
                     const { title, file: content } = await runExportStep(peerId, format,
-                        { head, heroKey, heroXref, radius, scoped, publicExport: true }, flat && hero ? { xref: heroXref } : undefined, signal, progress);
+                        { head: titleHead, heroKey, heroXref, radius: keys?.radius ?? radius, keys, scoped, publicExport: true }, branch, signal, progress);
                     text = title;
                     if (format === 'csv') {
                         if (content) file = [fileBaseOf(title) + '.ged.csv', '\uFEFF' + content];
@@ -1264,10 +1272,11 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                     : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
                         : 'Не удалось выгрузить ' + name + '.';
         }
+        if (current && !current()) { status = 'closed'; return; }
         signal?.throwIfAborted();
-        if (finish && await timing.measure('publish', () => finish(text, attachment), Boolean)) return;
+        if (finish && await timing.measure('publish', () => finish(text, attachment, finalKeyboard), Boolean)) return;
         signal?.throwIfAborted();
-        await timing.measure('publish', () => messagesSend(peerId, text, msgId, convMsgId ?? cmid, keyboard, attachment));
+        await timing.measure('publish', () => messagesSend(peerId, text, msgId, convMsgId ?? cmid, finalKeyboard, attachment));
     }, { msgId, convMsgId, cmid, keyboard, editExport: true, text: (hero && cmid ? head + '\n' : '') + label }); }
     catch (err) {
         if (isWorkerCancelled(err)) status = 'closed';
@@ -1338,6 +1347,22 @@ async function computeExport(peerId, op, input = {}, payload, indicator) {
     return withWorkerIndicator(peerId, (signal, progress) => runExportStep(peerId, op, input, payload, signal, progress), indicator);
 }
 
+async function runFocusBell(peerId, key, radius, options, signal, progress) {
+    let result;
+    const db = sq(), file = db.location();
+    if (file) {
+        exportPool ??= createExportPool(LOG_VK_TIMINGS ? vkTiming : undefined, workerTestOptions);
+        const timer = progress && setInterval(progress, 5000);
+        try {
+            const lease = await exportPool.open({ manualCancel: !!signal }, { peer: peerId }, signal);
+            try { result = await lease.step('local_focus_bell', { file, chat: peerId, key, radius, options }); }
+            finally { lease.release(); }
+        } finally { clearInterval(timer); }
+    } else result = localFocus.focusBell(db, peerId, key, radius, options);
+    if (result) console.log('VK: focus.bell', JSON.stringify({ chat: peerId, radius: result.radius, ...result.timing }));
+    return result;
+}
+
 async function runExportStep(peerId, op, input, payload, signal, progress) {
     const lease = await openExport(peerId, undefined, { ...input, manualCancel: !!signal }, { peer: peerId }, signal, progress);
     try {
@@ -1395,9 +1420,9 @@ async function withWorkerIndicator(peerId, run, indicator) {
                 control.progressTail = control.progressTail.then(() => {
                     if (!control.signal.aborted && !dotsDisabled) return edit();
                 });
-            }, indicator.editExport && (async (message, attachment) => {
+            }, indicator.editExport && (async (message, attachment, keyboard = indicator.keyboard) => {
                 await control.progressTail;
-                const params = { peer_id: peerId, conversation_message_id: original, message, attachment, keyboard: indicator.keyboard };
+                const params = { peer_id: peerId, conversation_message_id: original, message, attachment: attachment ?? '', keyboard };
                 for (let attempt = 0; attempt < 2; attempt++) {
                     control.signal.throwIfAborted();
                     try {
@@ -2432,15 +2457,19 @@ function datelessView(peerId, panel, requested = panel.radius) {
     const scope = createFlatAnnotationScope(data.flatRows(), data.pairsOf(), data.spousesOf());
     const depth = scope.depthOf(panel.xref);
     const radius = normalizeFocusRadius(requested, depth);
+    const kb = datelessKeyboard(peerId, panel, radius, depth);
+    const head = NOT_FOR_GRAFT + '\n' + panel.line + (radius === 1 ? '' : '\n' + focusLabel(radius));
+    return { radius, head: cardText(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, head, kb), kb, scope };
+}
+
+function datelessKeyboard(peerId, panel, radius, depth) {
     const mk = (label, a, r) => ({ action: { type: 'callback', label,
         payload: JSON.stringify({ c: 'dateless', id: panel.id, a, r }) }, color: 'secondary' });
     const digits = [1, 2, 3, 4, 5].filter(n => n !== radius && n <= depth).map(n => mk(String(n), 'radius', n));
-    const head = NOT_FOR_GRAFT + '\n' + panel.line + (radius === 1 ? '' : '\n' + focusLabel(radius));
-    const kb = cardKeyboard(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, JSON.stringify({ inline: true, buttons: [
+    return cardKeyboard(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, JSON.stringify({ inline: true, buttons: [
         [...digits, mk('👎', 'delete')],
         [mk('🔔', 'bell'), mk('🧬', 'tree'), mk('🔗', 'branch'), mk('❌', 'close')],
     ] }));
-    return { radius, head: cardText(peerId, { n: panel.name, d: null, xref: panel.xref }, radius, head, kb), kb, scope };
 }
 
 async function sendExactSearchResult(peerId, hit, line, msgId, convMsgId, fromId) {
@@ -2548,7 +2577,7 @@ async function sendJubileeMsg(peerId, rec, note, msgId, convMsgId, fromId = 0) {
 
 // ответ на «/» или «Начать»: справка + клавиатура по чату/роли;
 // replyMsg — msg.reply_message (ответ триггером на триггер = связь)
-function resolveReply(peerId, reply, withWeddingCompleteness = false, exactCard = false) {
+function resolveReply(peerId, reply, withWeddingCompleteness = false, exactCard = false, compact = false) {
     if (!reply || !Number.isInteger(reply.from_id) || reply.from_id === 0
         || (reply.peer_id != null && reply.peer_id !== peerId)) return null;
     const bot = reply.from_id < 0;
@@ -2570,11 +2599,26 @@ function resolveReply(peerId, reply, withWeddingCompleteness = false, exactCard 
         const rows = qa('SELECT name AS n, xref, birt_d AS d FROM indi WHERE chat=? AND name=? AND birt_d IS NULL', peerId, dateless[1]);
         return rows.length === 1 ? { ...rows[0], cardHash: cards.fingerprint(rows[0]) } : null;
     }
-    const rows = [...personRows(peerId), ...weddingRows(peerId, withWeddingCompleteness, null, true)];
+    const key = compact && replyHeader(reply.text, bot);
+    const rows = compact ? (key ? addressedEvents(peerId, key) : [])
+        : [...personRows(peerId), ...weddingRows(peerId, withWeddingCompleteness, null, true)];
     const hits = eventConflicts.replyCandidates(rows, reply.text, bot);
     if (hits.length > 1) return { conflicts: hits };
     const rec = hits[0] ?? (/ ~(?:p|f):/.test(reply.text ?? '') ? null : resolveReplyRecord(rows, reply.text, bot, null, bot));
     return rec && bot ? { ...rec, cardHash: cards.fingerprint(rec) } : rec;
+}
+
+async function legacyBellReply(peerId, cmid, payload) {
+    if (!Number.isSafeInteger(cmid) || cmid <= 0 || typeof payload.k !== 'string') return null;
+    const res = await vkApi('messages.getByConversationMessageId', { peer_id: peerId, conversation_message_ids: cmid }, AbortSignal.timeout(2500));
+    const msg = res.items?.find(row => row.conversation_message_id === cmid && row.peer_id === peerId && row.from_id === -groupId);
+    const registered = (unpay(msg?.keyboard)?.buttons ?? []).flat().some(button => {
+        const p = unpay(button.action?.payload);
+        return p?.c === 'foc:bell' && p.k === payload.k && p.r === payload.r;
+    });
+    if (!registered) return null;
+    const rec = resolveReply(peerId, msg, false, true, true);
+    return rec?.d && pkey(rec) === payload.k ? rec : null;
 }
 
 async function removeQuotedCard(peer, message, apply) {
@@ -2796,21 +2840,20 @@ function mskNowParts(t = mskNow()) {
 
 const { sendDaily, untilNextDaily } = reqLib('local-daily');
 const { localAnniversaries, localBellText } = reqLib('local-events');
+const { todayCalendar } = reqLib('today');
 
 function todayMessages(peerId) {
     const now = mskNow();
-    const { y, mo, d } = mskNowParts(now);
     const settings = getSettings(peerId);
     const anniversaries = [];
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
         for (const { event: r, shared } of localAnniversaries(sq(), mmdd, { chat: peerId, mode: 'vk', findConflicts: true })) {
-            anniversaries.push({ text: jubileeText(shared ? { ...r, n: eventConflicts.label(r).slice(0, -11) } : r, ''),
+            anniversaries.push({ text: jubileeText(shared ? { ...r, n: eventConflicts.label(r).slice(0, -11) } : r, '', false, now.getUTCFullYear()),
                 giftKey: r.partialWedding || shared ? null : pkey(r) });
         }
     }
-    const digest = religiousDigest(settings, [y, mo, d]);
-    return { day: now.toISOString().slice(0, 10), anniversaries, summary: nowText(now) + (digest ? "\n\n" + digest : "") };
+    return { day: now.toISOString().slice(0, 10), anniversaries, summary: todayCalendar(now, settings).render() };
 }
 
 function dailyCheck() {
@@ -3001,7 +3044,7 @@ const updateRouter = createUpdateRouter({
     focusSpousePairs, gedImports, deleteRequests: () => reqLib('local-state').importStore(sq(), true),
     getSettings, handleGedDrop, handleTxtDrop, hasTree, sq,
     holdAttach, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend,
-    mskNowParts, ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
+    ownerKeyboard, peerKeyboard, personRows, pkey, recordOf, relKeyboard,
     replaceWithGedcom, resolveReply, removeQuotedCard, runVkExport, vkExportLabel, sendFocus,
     sendJubileeMsg, sendTailDoc, sendTreeBackup, setChatSetting, splitText, todayMessages,
     unpay, upcomingEvents, upsertPerson, vkApi, vkUploadDoc, voiceLibrary, weddingRows,
@@ -3009,7 +3052,8 @@ const updateRouter = createUpdateRouter({
     hasDnaExport: (peer, cmid) => activeDnaExports.has(peer + ':' + cmid),
     cancelWorkerIndicator, isWorkerCancelled,
     datelessPanel, datelessView, closeDatelessPanel, deleteDatelessPerson, sendExactSearchResult,
-    sendDatelessCard, datelessCardLine, cardRecordByXref, eventRows,
+    sendDatelessCard, datelessCardLine, datelessKeyboard, cardRecordByXref, eventRows, addressedEvents, legacyBellReply,
+    matchesBot: username => [groupScreenName, groupId > 0 && 'club' + groupId].some(name => name && name.toLowerCase() === username.toLowerCase()),
     withWorkerUpdate: (peerId, run) => workerUpdates.run({ peerId }, run),
     get groupId() { return groupId; }, get ownerId() { return ownerId; },
 }, byPeer);

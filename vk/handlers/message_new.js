@@ -3,7 +3,7 @@ const conflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
 const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
-const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, chatSwitchText, eventDate, exportReplyRadius, helpText, weddingSearchKey, findWeddingSearch } = require('../../tgcloud/lib/text.cjs');
+const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, addressedExport, chatSwitchText, eventDate, exportReplyRadius, helpText, weddingSearchKey, findWeddingSearch } = require('../../tgcloud/lib/text.cjs');
 const { COMMAND_MAX_RADIUS, focusDepth, isExactEvent, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
 
 // «Начать» (payload {"command":"start"}) работает как «/»
@@ -107,19 +107,24 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
     return handleMessage(peerId, String(msg.text || ""), msg.id, msg.conversation_message_id, msg.from_id, unpay(msg.payload || ""), msg.reply_message || null);
 
     async function handleMessage(peerId, text, msgId, convMsgId, fromId = 0, payload = "", replyMsg = null) {
-        const resolved = resolveReply(peerId, replyMsg);
-        const originalReply = replyMsg;
-        const searchInput = /^\//.test(String(text).trim().split(/\r?\n/).find(l => l.trim() && !l.trimStart().startsWith('#')) || "");
-        const anchorInput = !searchInput && (String(text).split(/\r?\n/).some(l => /^\s*[-+=]/.test(l))
-            || (String(text).split(/\r?\n/).length === 1 && parseTrigger(text)));
+        const command = text.trim();
+        const address = addressedExport(command);
+        if (address?.bot && !deps.matchesBot(address.bot)) return;
+        const originalReply = address ? null : replyMsg;
+        const resolved = originalReply && resolveReply(peerId, originalReply, false, false, BELL_COMMAND.test(command));
         if (process.env.LOG_UPDATES) console.log("msg from", peerId, ":", text);
-        if (text.trim().startsWith("/")) console.log("команда:", JSON.stringify(text.trim()), "peer", peerId);
-        const listConflicts = async rows => {
-            for (const part of splitText(conflicts.report(rows))) await messagesSend(peerId, part, msgId, convMsgId);
-        };
+        if (!address && command.startsWith("/")) console.log("команда:", JSON.stringify(command), "peer", peerId);
+        async function listConflicts(rows, query) {
+            const report = conflicts.report(rows);
+            if (query && report.length >= 4000) return sendSearchFile(query, rows.length, report);
+            for (const part of splitText(report)) await messagesSend(peerId, part, msgId, convMsgId);
+        }
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
-        if (deps.eventRows && !originalReply && /^\/.*\d{4}(?:[-_]\d{2}){0,2}[?=<>~]?$/.test(text.trim())) {
-            const rows = deps.eventRows(peerId), key = text.trim().slice(1).trim();
+        const search = address ? '/' + address.target : command;
+        if (deps.addressedEvents && !originalReply && search.startsWith('/')) {
+            const key = search.slice(1).trim(), rows = deps.addressedEvents(peerId, key);
+            if (rows.length > 1) return listConflicts(rows, search);
+            if (address && rows.length === 1) return exportAction(address.format, rows[0], address.radius);
             const exact = conflicts.explicit(rows, key);
             if (exact !== undefined) {
                 if (!exact) await messagesSend(peerId, 'Карточка устарела', msgId, convMsgId);
@@ -127,9 +132,11 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
                     { ...exact, repairLabel: conflicts.label(exact) });
                 return;
             }
-            const hits = conflicts.matches(rows, key);
-            if (hits.length > 1) return listConflicts(hits);
         }
+        if (address) return runSearch();
+        const searchInput = /^\//.test(command.split(/\r?\n/).find(l => l.trim() && !l.trimStart().startsWith('#')) || '');
+        const anchorInput = !searchInput && (text.split(/\r?\n/).some(l => /^\s*[-+=]/.test(l))
+            || (text.split(/\r?\n/).length === 1 && parseTrigger(text)));
         if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text.trim())) {
             const { day, anniversaries, summary } = todayMessages(peerId);
             const gifts = source !== 'catch_up' && (peerId > 2000000000 || (peerId > 0 && fromId === peerId));
@@ -194,7 +201,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
         let ged;
         const getGed = async () => ged === undefined ? (ged = await parseImport(peerId, 'parse_gedcom', text)) : ged;
         if (originalReply && (scopedCommand || anchorInput) && !await getGed()) {
-            if (!resolved || resolved.d == null && format) {
+            if (!resolved || resolved.d == null && format && format !== 'bell') {
                 await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
                 return;
             }
@@ -231,15 +238,20 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             const suffix = exportCommand?.[2] ?? bm?.[1];
             const requested = bm ? Number(suffix) || 1 : (!suffix && resolved?.cardRadius)
                 || exportReplyRadius(suffix, replyMsg?.from_id < 0 ? replyMsg.text : null);
-            const radius = resolved && format !== 'links' && format !== 'csv'
-                ? normalizeFocusRadius(requested, focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(resolved), requested), COMMAND_MAX_RADIUS) : 1;
-            return runVkExport(peerId, format, { hero: resolved, radius, msgId, convMsgId });
+            return exportAction(format, resolved, requested);
+        }
+        function exportAction(format, hero, requested) {
+            const radius = hero && format !== 'links' && format !== 'csv'
+                ? (format === 'bell' || hero.fx ? requested
+                    : normalizeFocusRadius(requested, focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(hero), requested), COMMAND_MAX_RADIUS)) : 1;
+            return runVkExport(peerId, format, { hero, radius, msgId, convMsgId });
         }
         // /Иван — префиксный поиск по родословной росписи -+= (/-Пётр — только
         // мужчины глубины 0, /--Иван — глубины 1, /=… — женщины); "/ текст" —
         // подстрока. В reply — события родни героя, включая неточные даты.
-        if (searchInput) {
-            const q = text.trim();
+        if (searchInput) return runSearch();
+        async function runSearch() {
+            const q = search;
             let parsed;
             try { parsed = parseSearchQuery(q); }
             catch (e) {
@@ -297,7 +309,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             }
             let hits, hit, line;
             try {
-                if (!msg.reply_message && !/[\r\n\u2028\u2029]/.test(text)) {
+                if (!originalReply && !/[\r\n\u2028\u2029]/.test(q)) {
                     const exactWedding = weddingSearchKey(q, parsed);
                     if (exactWedding) {
                         const rec = findWeddingSearch(weddingRows(peerId), exactWedding);
@@ -334,21 +346,11 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
                 // частые имена (Андрей) длиннее лимита ВК — файлом, как /links
                 // (ТГ: sendLong делает то же)
                 const found = hits.join("\n");
-                if (found.length >= 4000) {
+                if (NOT_FOR_GRAFT.length + 1 + found.length > 4000) {
                     // заголовок + ✂️⏳, ВЕСЬ список — файлом асинхронно (upload
                     // долгий, ответ — сразу); файл правкой в то же сообщение
                     // (⏳ снят, ✂️ остаётся)
-                    const head = searchHead(q, hits.length);
-                    // целые строки до ~4000 знака — в текст (как у 🧬-перелива),
-                    // остальное — в файл; текст — только метка (без «Найдено…»),
-                    // имя файла — из head; ✂️⏳ → после прицепа ✂️ (⏳ снят)
-                    const inner = cutLines(found, 4000, NOT_FOR_GRAFT.length + 1);
-                    const holdTxt = NOT_FOR_GRAFT + (inner ? "\n" + inner : "") + "\n✂️⏳";
-                    const finalTxt = NOT_FOR_GRAFT + (inner ? "\n" + inner : "") + "\n✂️";
-                    const sent = await messagesSend(peerId, holdTxt, msgId, convMsgId);
-                    holdAttach(peerId, "search", sent, holdTxt, finalTxt,
-                        fileBaseOf(head) + ".txt", "\uFEFF" + withGraftMark(found),
-                        null, head, msgId, convMsgId);
+                    return sendSearchFile(q, hits.length, found);
                 } else {
                     await messagesSend(peerId, NOT_FOR_GRAFT + "\n" + found, msgId, convMsgId);
                 }
@@ -356,6 +358,15 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             }
             await messagesSend(peerId, "Ничего не найдено", msgId, convMsgId);
             return;
+        }
+        async function sendSearchFile(query, count, found) {
+            const head = searchHead(query, count);
+            const inner = cutLines(found, 4000, NOT_FOR_GRAFT.length + '\n\n✂️⏳'.length, false);
+            const finalTxt = NOT_FOR_GRAFT + (inner ? '\n' + inner : '') + '\n✂️';
+            const holdTxt = finalTxt + '⏳';
+            const sent = await messagesSend(peerId, holdTxt, msgId, convMsgId);
+            void holdAttach(peerId, 'search', sent, holdTxt, finalTxt,
+                fileBaseOf(head) + '.txt', '\uFEFF' + withGraftMark(found), null, head, msgId, convMsgId);
         }
         // цитата для родословной росписи -+=: ветвь цитируемого срезана, роспись привита
         const replyHead = resolved;

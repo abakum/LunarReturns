@@ -25,6 +25,16 @@ parentPort.on('message', async ({ op, input }) => {
         const getChart = () => job.chart ??= data.exportChart(job.keys, head, heroKey, radius, settings.fynny, heroXref);
         let result;
         switch (op) {
+        case 'local_focus_bell': {
+            const { DatabaseSync } = require('node:sqlite');
+            const { focusBell } = require('./local-focus.cjs');
+            const db = new DatabaseSync(input.file, { readOnly: true });
+            try {
+                db.exec('PRAGMA busy_timeout=3000; BEGIN');
+                result = focusBell(db, input.chat, input.key, input.radius, input.options);
+            } finally { db.close(); }
+            break;
+        }
         case 'focus': {
             const sex = new Map(data.personsOf().map(r => [r.n + ' ' + r.d, r.sex ?? null]));
             job.keys = focusListKeys(data.pairsOf(), data.spousesOf(), heroKey, radius, k => sex.get(k) ?? null);
@@ -79,7 +89,7 @@ parentPort.on('message', async ({ op, input }) => {
             const ged = getGed();
             progress?.('gedcom', ged.length, ged.length);
             checkEpubLimit(ged, op.toUpperCase());
-            job.viewer ??= data.exportViewer(ged, heroKey, heroXref, radius, settings, await getChart(), progress, job.rawHtml);
+            job.viewer ??= data.exportViewer(ged, heroKey, heroXref, radius, settings, await getChart(), progress, job.rawHtml, job.keys?.heroXref);
             result = job.viewer(op);
             break;
         }

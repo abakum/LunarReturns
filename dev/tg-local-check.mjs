@@ -216,4 +216,18 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     assert.match(annual.text, /#2026г[^\n]*\n<tg-spoiler>#2028г[^\n]*<\/tg-spoiler>$/);
     assert.equal(today.parse_mode, undefined);
     assert.match(today.text, /^Сейчас 2026-12-28 09:00/);
+
+    const beforeFocus = replies.length;
+    const focused = message(1000, 44, '/bell@test_bot Юбиляр <&> 1980-12');
+    focused.message.message_thread_id = 42;
+    await run({ updates: [focused, message(1001, 44, '/csv Юбиляр <&> 1980-12-28'),
+        message(1002, 44, '/bell@another_bot Юбиляр <&> 1980-12-28')] });
+    const checks = replies.slice(beforeFocus);
+    const loading = checks.findIndex(([method, args]) => method === 'sendMessage' && args.text === '🔔⏳');
+    assert.equal(checks[loading][1].message_thread_id, 42);
+    const focus = checks.find(([method, args]) => method === 'editMessageText' && args.message_id === 101 + beforeFocus + loading);
+    assert.match(focus?.[1].text, /^1 Юбиляр <&> 1980-12-28/);
+    const csv = checks.find(([method]) => method === 'editMessageMedia');
+    assert.match(csv?.[1].file.name, /\.ged\.csv$/);
+    assert.doesNotMatch(checks.map(([, args]) => args.reply_parameters?.message_id).join(','), /1002/);
 });

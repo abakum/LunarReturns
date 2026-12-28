@@ -237,6 +237,13 @@ if (process.argv[2] === '--run-bundle') {
             await drain();
             assert.match(media.at(-1).name, /\.ged$/);
             assert.match(new TextDecoder().decode(media.at(-1).bytes), /1 NAME Анна/);
+            for (const [format, ext] of [['gedcom', 'ged'], ['html', 'html'], ['epub', 'epub'], ['pdf', 'pdf']]) {
+                const files = media.length;
+                await submit(`/${format} Анна 1970-01-07`);
+                await drain();
+                assert.equal(media.length, files + 1, `Upload addressed ${format} without a radius`);
+                assert.ok(media.at(-1).name.endsWith('.' + ext));
+            }
             const unknown = media.length;
             await submit('/csv Нет 2000-01-07');
             await drain();

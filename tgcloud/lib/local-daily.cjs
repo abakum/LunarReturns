@@ -1,7 +1,8 @@
 'use strict';
 
 const { TZ_MS, nowText } = require('./astro.cjs');
-const { REL_ORDER, religiousDigest } = require('./religion.cjs');
+const { REL_ORDER } = require('./religion.cjs');
+const { todayCalendar } = require('./today.cjs');
 const { localAnniversaries } = require('./local-events.cjs');
 const { label, annualKey } = require('./event-conflicts.cjs');
 const { jubileeText } = require('./text.cjs');
@@ -18,7 +19,6 @@ function untilNextDaily(now = mskNow()) {
 async function sendDaily({ db, now = mskNow(), allowed, send, gift, htmlJubileeText,
     serial = (_chat, action) => action(), isolated = run => run(), log = console, signal }) {
     const today = now.toISOString().slice(0, 10), mmdd = today.slice(5), y = now.getUTCFullYear();
-    const date = [y, now.getUTCMonth() + 1, now.getUTCDate()];
     const getMeta = db.prepare('SELECT v FROM meta WHERE k=?');
     const setMeta = db.prepare('INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)');
     if (await isolated(() => getMeta.get('checkedDate')?.v) === today) return;
@@ -47,7 +47,7 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, htmlJubileeT
             try {
                 const event = shared ? { ...rec, n: label(rec).slice(0, -11) } : rec;
                 confirmed = htmlJubileeText ? await send(chat, htmlJubileeText(event, '', false, y), { parse_mode: 'HTML' })
-                    : await send(chat, jubileeText(event, ''));
+                    : await send(chat, jubileeText(event, '', false, y));
                 log.log('annual:', chat);
             } catch (err) {
                 await isolated(() => setSent.run(chat, key, previous));
@@ -60,7 +60,7 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, htmlJubileeT
             }
         });
     }
-    const summary = nowText(now);
+    let summary;
     const peers = new Set([...await isolated(() => db.prepare('SELECT chat FROM settings UNION SELECT chat FROM indi').all().map(row => row.chat)), ...anniversaryPeers]);
     for (const peer of peers) {
         if (signal?.aborted) return;
@@ -70,10 +70,9 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, htmlJubileeT
             if (!settings.bell && !REL_ORDER.some(key => settings[key])) return;
             const digestKey = 'digest:' + peer;
             if (await isolated(() => getMeta.get(digestKey)?.v) === today) return;
-            const digest = religiousDigest(settings, date);
             let confirmed;
             try {
-                confirmed = await send(peer, digest ? summary + '\n\n' + digest : summary);
+                confirmed = await send(peer, todayCalendar(now, settings, () => summary ??= nowText(now)).render());
                 await isolated(() => setMeta.run(digestKey, today));
                 log.log('digest:', peer);
             } catch (err) { log.error('digest send failed:', err.message); return; }

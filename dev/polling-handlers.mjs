@@ -12,7 +12,8 @@ import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.cjs';
-import { TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
+import { addressedEvents, eventAt, focusBell, familyFocusSelection } from '../tgcloud/lib/local-focus.cjs';
+import { addressedExport, TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
@@ -22,10 +23,10 @@ const fileProgress = format => `${format === 'gedcom' ? 'ged' : format}⏳`;
 export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool, log }) {
     const { openState } = await import('sdk/db');
     const state = openState(file, bot.id, loadSnapshot);
-    return { dispatch: createPollingDispatch({ bot, call, download, state, platform, wait, pool, log }), state };
+    return { dispatch: createPollingDispatch({ bot, call, download, state, file, platform, wait, pool, log }), state };
 }
 
-export function createPollingDispatch({ bot, call, download, state, platform = 'tg', wait = delay, pool = exportPool, log = console }) {
+export function createPollingDispatch({ bot, call, download, state, file, platform = 'tg', wait = delay, pool = exportPool, log = console }) {
     const backups = new Map();
     const exports = new Map();
     const standalone = new Map();
@@ -90,6 +91,25 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             for (const { event } of localAnniversaries(state.connection, mmdd, { chat })) visit(event);
         })),
         bellText: state && ((chat, mmdd) => state.isolated(() => localBellText(state.connection, chat, mmdd))),
+        ...(state && {
+            addressedEvents: (chat, target) => state.isolated(() => addressedEvents(state.connection, chat, target)),
+            focusEventAt: (chat, xref, kind) => state.isolated(() => eventAt(state.connection, chat, xref, kind)),
+            familyFocusSelection: (chat, fx, radius) => state.isolated(() => familyFocusSelection(state.connection, chat, fx, radius)),
+            focusBell: async (chat, key, radius, options) => {
+                const { signal = state.pollSignal, ...input } = options;
+                signal?.throwIfAborted();
+                let result;
+                if (file && file !== ':memory:') {
+                    await state.quiet();
+                    const lease = await pool.open({ manualCancel: true }, { platform, chat }, signal);
+                    try { result = await lease.step('local_focus_bell', { file, chat, key, radius, options: input }); }
+                    finally { lease.release(); }
+                } else result = await state.isolated(() => focusBell(state.connection, chat, key, radius, input));
+                if (result) log.log((platform === 'wb' ? 'WB Chat' : 'Telegram') + ': focus.bell '
+                    + JSON.stringify({ chatId: chat, radius: result.radius, ...result.timing }));
+                return result;
+            },
+        }),
         importLog: (stage, fields) => log.log('WB Chat: import ' + JSON.stringify({ stage, ...fields })),
         importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
@@ -395,6 +415,15 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         let dnaProgress;
         const exportSignal = dna && (state.pollSignal ? AbortSignal.any([dna.controller.signal, state.pollSignal]) : dna.controller.signal);
         let exportWork;
+        async function focusWithProgress(chat, key, radius, options) {
+            const work = exportWork;
+            const timer = work && setInterval(() => { void work.progress.show(true); }, 5000);
+            try { return await local.focusBell(chat, key, radius, { ...options, signal: work?.signal }); }
+            finally {
+                if (timer) clearInterval(timer);
+                await work?.progress.flush();
+            }
+        }
         let importWork, importDots, stopImport;
         function startImport(text) {
             const chat = incoming.chat.id, user = cq.from?.id;
@@ -539,16 +568,17 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             const selection = keys?.xrefs ? { xrefs: keys.xrefs, heroXref: keys.heroXref } : keys;
             const lease = await openExport(chat, {}, { keys: selection, publicExport }, signal,
                 progress ?? (() => (dnaProgress || exportWork?.progress)?.show()));
-            try { return await lease.step(branch ? 'branch' : publicExport ? 'export_flat' : 'flat', branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
+            try { return await lease.step(branch ? 'branch' : publicExport ? 'export_flat' : 'flat',
+                branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
             finally { lease.release(); }
         };
         const buildCsv = async (chat, key, head, settings, fileSignal, progress) => {
             const signal = fileSignal || exportWork?.signal || state.pollSignal || new AbortController().signal;
-            const heroKey = typeof key === 'string' ? key : null, heroXref = key?.xref;
+            const heroKey = typeof key === 'string' ? key : key?.heroKey ?? null, heroXref = key?.xref ?? key?.familyXref;
             const lease = await openExport(chat, settings, { head, heroKey, heroXref, publicExport: true }, signal,
                 progress ?? (() => exportWork?.progress.show()));
             try {
-                const csv = await lease.step('csv', heroXref ? { xref: heroXref } : heroKey || undefined);
+                const csv = await lease.step('csv', key?.familyXref ? { familyXref: key.familyXref } : heroXref ? { xref: heroXref } : heroKey || undefined);
                 if (!csv) return null;
                 const title = key ? await lease.step('public_head') : 'Древо чата';
                 return { content: '\uFEFF' + csv, name: fileBaseOf(title) + '.ged.csv', type: 'text/csv', title };
@@ -623,6 +653,7 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         } : undefined, buildExport, openExport: dna ? (chat, settings, input, signal = exportSignal, onProgress = () => dnaProgress?.show()) =>
             openExport(chat, settings, input, signal, onProgress) : undefined }
             : { ...local, buildExport, parseImport, buildFlat, buildCsv, publishAttachment };
+        if (local.focusBell) context.focusBell = focusWithProgress;
         let answered = false;
         const acknowledge = (text, params = {}) => {
             if (answered) return Promise.resolve();
@@ -642,7 +673,8 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
             const isExportPanel = state && (update.message || tappedFormat) && method === 'sendMessage' && /^(?:🧬|🖨️|📖|🌐|🔗|🧾|🔔)⏳$/m.test(args.text ?? '')
                 && args.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === `work:cancel:${(cq?.from ?? incoming.from)?.id}`;
             if (isExportPanel && !args.text.endsWith('🔔⏳')) {
-                const format = platform === 'wb' && (tappedFormat ?? TREE_EXPORT_COMMAND.exec(incoming.text?.trim() ?? '')?.[1].toLowerCase());
+                const command = incoming.text?.trim() ?? '';
+                const format = platform === 'wb' && (tappedFormat ?? addressedExport(command)?.format ?? TREE_EXPORT_COMMAND.exec(command)?.[1].toLowerCase());
                 args.text = format ? fileProgress(format) : '⏳';
             }
             if (['sendMessage', 'sendDocument'].includes(method) && args.chat_id === incoming?.chat?.id
