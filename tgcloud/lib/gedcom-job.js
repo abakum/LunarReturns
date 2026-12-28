@@ -6,7 +6,7 @@ import { fileBaseOf } from './chart.cjs';
 import { GEDCOM_BACKUP_NAME } from './text.cjs';
 
 export const gedcomBudget = 9000;
-const treeReadPageRows = 8000;
+const treeReadPageRows = 4056;
 export const emptyButtons = { inline_keyboard: [] };
 export const exportBufferKey = (chatId, panelId) => `output:${chatId}:${panelId}`;
 export const reserveBufferKey = (chatId, panelId, attempt) => `output:${chatId}:${panelId}:${attempt}`;
