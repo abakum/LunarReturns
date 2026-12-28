@@ -412,6 +412,31 @@ function eventListText(rows, byFullDate = false, mmddNow = "") {
     return sortEvents(eventRows(rows, byFullDate), byFullDate, mmddNow).map(eventListLine).join("\n");
 }
 
+function eventListPrefix(mmdd, budget = 4000) {
+    const keyOf = eventSortKey(false, mmdd), prefix = [];
+    let length = 0;
+    return {
+        add(event) {
+            if (!isExactEvent(event)) return;
+            const key = keyOf(event);
+            if (length > budget && key >= prefix.at(-1).key) return;
+            const text = eventListLine(event).slice(0, budget + 1);
+            let low = 0, high = prefix.length;
+            // Preserve the stable order of ties and the first line that cannot fit.
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (prefix[mid].key <= key) low = mid + 1;
+                else high = mid;
+            }
+            prefix.splice(low, 0, { key, text });
+            length += text.length + 1;
+            while (length - prefix.at(-1).text.length - 1 > budget) length -= prefix.pop().text.length + 1;
+        },
+        get size() { return prefix.length; },
+        text: () => prefix.map(row => row.text).join('\n'),
+    };
+}
+
 // GEDCOM 5.5.1 по чату — выгрузка древа: INDI из персон (плюс заглушки-
 // супруги без даты — без BIRT), FAM из семей (усекаются до выбранных
 // персон; каждая запись семьи сохраняется отдельно).
@@ -487,4 +512,4 @@ function gedcomBacklinks(fams, adoptedOf) {
     return { personLinks, stubLinks };
 }
 
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListLine, eventSortKey, famsByGenerations, gedcomBacklinks };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };

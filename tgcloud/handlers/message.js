@@ -584,7 +584,8 @@ export async function handleMessage(message, ctx, journal) {
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
     if (todayCommand.test(text)) {
         if (local || !journal) {
-            for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
+            const readEvents = local?.readAnniversaries && ((mmdd, visit) => local.readAnniversaries(chatId, mmdd, visit));
+            for (const part of await todayMessages(chatId, { readEvents })) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
             return;
         }
         const threadId = message.message_thread_id;
@@ -670,7 +671,8 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         // как у 🔔 чата: список «от сегодня» одним сообщением — что не
         // влезает, отрезаем (целые строки)
         const mmdd = mmddToday();
-        const list = fileExport ? await fileExport.bellText(mmdd) : await upcomingText(chatId, false, mmdd);
+        const list = fileExport ? await fileExport.bellText(mmdd)
+            : local?.bellText ? await local.bellText(chatId, mmdd) : await upcomingText(chatId, false, mmdd);
         fileExport?.bellCheck();
         const shownList = cutLines(list || "", 4000);
         await finish(shownList || "Событий нет");

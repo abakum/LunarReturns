@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 
-test('installed Telegram handlers persist chat data and cursor in SQLite', async t => {
+test('installed Telegram handlers persist chat data and cursor in SQLite', { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const app = join(dir, 'app'), sdk = join(app, 'node_modules/sdk');
@@ -31,7 +31,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
     const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
         message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
-    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document } = {}) => {
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false } = {}) => {
         const stop = new AbortController();
         let batch = updates;
         const mock = async (url, options) => {
@@ -65,7 +65,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
-            await poll({ token, signal: stop.signal, fetchApi: mock, daily: false, loadHandlers: id => loadLocalHandlers(id, database),
+            await poll({ token, signal: stop.signal, fetchApi: mock, daily, loadHandlers: id => loadLocalHandlers(id, database),
                 log: { log: line => logs.push(line), warn: line => warnings.push(line) } });
         } finally { globalThis.fetch.mock.restore(); }
     };
@@ -200,4 +200,20 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', async
     });
     await run(scenario);
     await scenario.verify();
+
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-28T06:00:00Z') });
+    const db = new DatabaseSync(file);
+    try { db.exec("INSERT INTO indi (chat,xref,name,birt_d) VALUES (44,'P1','Юбиляр <&>','1980-12-28')"); }
+    finally { db.close(); }
+    const summary = Promise.withResolvers();
+    const count = replies.length;
+    await run({ daily: true, next: () => summary.promise, onReply(method, args) {
+        if (method === 'sendMessage' && args.chat_id === 44 && args.text.startsWith('Сейчас ')) summary.resolve();
+    } });
+    const [annual, today] = replies.slice(count).filter(([method, args]) => method === 'sendMessage' && args.chat_id === 44).map(([, args]) => args);
+    assert.equal(annual.parse_mode, 'HTML');
+    assert.match(annual.text, /^Юбиляр &lt;&amp;&gt; 1980-12-28/);
+    assert.match(annual.text, /#2026г[^\n]*\n<tg-spoiler>#2028г[^\n]*<\/tg-spoiler>$/);
+    assert.equal(today.parse_mode, undefined);
+    assert.match(today.text, /^Сейчас 2026-12-28 09:00/);
 });

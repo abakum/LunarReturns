@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { createPollingGroupApproval } from '../tgcloud/lib/group-approval.cjs';
 import { logPollingCallback } from '../tgcloud/lib/callback-log.cjs';
 import { startPollingDaily } from '../tgcloud/lib/local-daily.cjs';
+import { jubileeText } from '../tgcloud/lib/text.js';
 import { reportStartup } from '../tgcloud/lib/event-conflicts.cjs';
 import { runLocalPolling } from '../runtime/polling-inbox.cjs';
 import { runRuntime, validateUpdates, startProcess } from '../runtime/local-bot.cjs';
@@ -103,7 +104,7 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
         }
         const invalidResponse = 'Invalid Telegram getUpdates response';
         if (state) return await runLocalPolling({ state, call, timeout: 25, invalidResponse, signal, logCancel: query => logPollingCallback(log, 'tg', query),
-            dispatch: dispatchUpdate, startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial }) : null,
+            dispatch: dispatchUpdate, startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial, htmlJubileeText: jubileeText }) : null,
         });
         while (!signal.aborted) {
             const updates = validateUpdates(await call('getUpdates', { offset, timeout: 25, allowed_updates: ['message', 'callback_query'] }), invalidResponse);

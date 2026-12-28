@@ -11,6 +11,7 @@ import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import { createEventRouter, pollingEvent } from '../runtime/event-router.cjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
+import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.cjs';
 import { TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
 
 const exportPool = createExportPool();
@@ -85,6 +86,10 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         return true;
     };
     const local = { ...state, platform, cards, eventConflicts,
+        readAnniversaries: state && ((chat, mmdd, visit) => state.isolated(() => {
+            for (const { event } of localAnniversaries(state.connection, mmdd, { chat })) visit(event);
+        })),
+        bellText: state && ((chat, mmdd) => state.isolated(() => localBellText(state.connection, chat, mmdd))),
         importLog: (stage, fields) => log.log('WB Chat: import ' + JSON.stringify({ stage, ...fields })),
         importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
@@ -359,6 +364,19 @@ export function createPollingDispatch({ bot, call, download, state, platform = '
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
+            const today = /^\/ctoday(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');
+            if (today) {
+                if (today[1] && today[1].toLowerCase() !== bot.username?.toLowerCase()) return;
+                const budget = today[2] ?? '9';
+                if (!/^\d+$/.test(budget) || !Number.isSafeInteger(+budget * 2000) || +budget < 1 || +budget * 1000 > 2147483647)
+                    return call('sendMessage', { chat_id: incoming.chat.id, text: 'Укажите положительное целое число секунд: /ctoday 3',
+                        ...(thread > 0 ? { message_thread_id: thread } : {}),
+                        reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } });
+                const updateId = update.update_id ?? incoming.message_id;
+                if (!Number.isSafeInteger(updateId) || !Number.isSafeInteger(incoming.message_id)) return;
+                return import('../runtime/wb-ctoday.mjs').then(({ runCloudTodayStand }) => runCloudTodayStand({ state, call, wait, log,
+                    multipart, incoming, updateId, budgetMs: +budget * 1000 }));
+            }
             const command = /^\/cgedcom(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');
             if (command && (!command[1] || command[1].toLowerCase() === bot.username?.toLowerCase())) {
                 const budget = command[2] ?? '9';

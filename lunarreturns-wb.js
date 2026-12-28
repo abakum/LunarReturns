@@ -156,10 +156,11 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
                     log.warn(`WB Chat: handler failed for update ${update_id}${Number.isInteger(err.code) ? ` (${err.code})` : ''}`);
                 }
         }
+        const htmlJubileeText = daily ? (await import('./tgcloud/lib/text.js')).jubileeText : undefined;
         await runLocalPolling({ state, call, timeout: pollTimeout, invalidResponse: 'WB Chat: invalid getUpdates result',
             allowedUpdates: ['message', 'my_chat_member', 'callback_query'],
             signal, logCancel: query => logPollingCallback(log, 'wb', query), dispatch: dispatchUpdate,
-            startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial }) : null });
+            startDaily: daily ? (serial, signal) => startPollingDaily({ state, call, signal, log, serial, htmlJubileeText }) : null });
     }
     try {
         await runRuntime({ run, stop: () => handlers?.state.close() });

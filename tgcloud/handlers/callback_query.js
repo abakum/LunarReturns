@@ -458,7 +458,8 @@ export async function handleCallback(cq, ctx, journal) {
         // в сообщение, просто отрезаем
         // список событий: круговой порядок «от сегодня» (как religiousYear)
         const mmdd = mmddToday();
-        const list = fileExport ? await fileExport.bellText(mmdd) : await upcomingText(chatId, false, mmdd);
+        const list = fileExport ? await fileExport.bellText(mmdd)
+            : ctx?.local?.bellText ? await ctx.local.bellText(chatId, mmdd) : await upcomingText(chatId, false, mmdd);
         fileExport?.bellCheck();
         const showBell = (text, markup) => fileExport
             ? fileExport.publishText(cq.message.message_id, editWorkText, chatId, cq.message.message_id, text, markup)

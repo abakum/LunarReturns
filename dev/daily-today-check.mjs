@@ -60,6 +60,12 @@ test('daily Today: nominal MSK time, paging, subscriptions, recovery, safe publi
         birthday(10, 'I1', '1980-01-07', 'Locked'), birthday(11, 'I1', '1980-01-07', 'UnverifiedTree'), birthday(12),
         birthday(13, 'I1', '1980-01-07', '<&>'.repeat(1500))]).run();
     await db.insert(fam).values({ chatId: 1, xref: 'F1', husb: 'I1', wife: 'I2', marrD: '2010-01-07' }).run();
+    const all = db.all.bind(db), scans = [];
+    t.mock.method(db, 'all', async (sql, args) => {
+        const rows = await all(sql, args);
+        if (args?.[':mmdd'] && args[':chat'] === 1) scans.push({ sql, mmdd: args[':mmdd'], rows: rows.length });
+        return rows;
+    });
     await db.insert(settings).values([
         { chatId: 2, config: '{"bell":false,"orth":true}' }, { chatId: 6, config: '{"bell":false}' },
         { chatId: 10, config: '{"orth":true}' },
@@ -89,6 +95,8 @@ test('daily Today: nominal MSK time, paging, subscriptions, recovery, safe publi
         const forChat = chat => seen.filter(send => send.chat === chat).map(send => send.text);
         assert.equal(forChat(-100).length, 2, 'negative group id included');
         assert.equal(forChat(1).length, 8, 'six birthdays, one wedding and one summary across multiple steps');
+        assert.ok(scans.some(scan => scan.sql.includes('substr(birt_d,6,5)=:mmdd') && scan.mmdd === '01-07' && scan.rows === 6));
+        assert.ok(scans.some(scan => scan.sql.includes('substr(fam.marr_d,6,5)=:mmdd') && scan.mmdd === '01-07' && scan.rows === 1));
         assert.match(forChat(1)[0], /Birthday 1980-01-07 50/);
         assert.match(forChat(1).at(-1), /Сейчас 2030-01-07 09:00/);
         assert.equal(forChat(2).length, 1);

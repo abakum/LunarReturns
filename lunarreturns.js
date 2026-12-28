@@ -36,7 +36,7 @@ const { kinLabel } = reqLib("kinship");
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
     familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys,
-    focusListText, eventListText, isAnniversary, normalizeFocusRadius } = reqLib("tree");
+    focusListText, eventListText, normalizeFocusRadius } = reqLib("tree");
 
 
 // ============================== ГЕДКОМ → PDF (общий модуль) ==============================
@@ -1225,7 +1225,7 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                             { weddings: weddingRows(peerId), mmdd, byFull: false }, signal, progress);
                         console.log('bell text:', heroKey, 'радиус', radius, 'chat', peerId);
                     } else {
-                        const list = upcomingEvents(peerId, false, mmdd) || '';
+                        const list = localBellText(sq(), peerId, mmdd);
                         const shown = cutLines(list, 4000);
                         text = shown || 'Событий нет';
                         console.log('bell chat:', (list ? list.split('\n').length : 0) + '->' + (shown ? shown.split('\n').length : 0), 'строк, chat', peerId);
@@ -2795,6 +2795,7 @@ function mskNowParts(t = mskNow()) {
 }
 
 const { sendDaily, untilNextDaily } = reqLib('local-daily');
+const { localAnniversaries, localBellText } = reqLib('local-events');
 
 function todayMessages(peerId) {
     const now = mskNow();
@@ -2803,14 +2804,9 @@ function todayMessages(peerId) {
     const anniversaries = [];
     if (settings.bell) {
         const mmdd = now.toISOString().slice(5, 10);
-        const rows = [...personRows(peerId), ...weddingRows(peerId, true, null, true)];
-        const ambiguous = new Set(eventConflicts.conflicts(rows));
-        for (const r of rows) {
-            if (isAnniversary(r, mmdd)) {
-                const shared = ambiguous.has(r);
-                anniversaries.push({ text: jubileeText(shared ? { ...r, n: eventConflicts.label(r).slice(0, -11) } : r, ''),
-                    giftKey: r.partialWedding || shared ? null : pkey(r) });
-            }
+        for (const { event: r, shared } of localAnniversaries(sq(), mmdd, { chat: peerId, mode: 'vk', findConflicts: true })) {
+            anniversaries.push({ text: jubileeText(shared ? { ...r, n: eventConflicts.label(r).slice(0, -11) } : r, ''),
+                giftKey: r.partialWedding || shared ? null : pkey(r) });
         }
     }
     const digest = religiousDigest(settings, [y, mo, d]);

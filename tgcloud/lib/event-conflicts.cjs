@@ -89,4 +89,4 @@ async function reportStartup(db, allowed, send, log = console) {
     } catch { log.warn('event conflicts: startup scan failed'); }
 }
 
-module.exports = { explicit, label, matches, replyCandidates, conflicts, report, reportParts, reportStartup, annualKey, keyTaken };
+module.exports = { explicit, label, matches, replyCandidates, conflicts, report, reportParts, reportStartup, annualKey, keyTaken, keysOf };

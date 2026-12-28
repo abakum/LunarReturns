@@ -12,6 +12,7 @@ import { jubileeText, approxOut } from './text.js';
 import { findShownRecord, GEDCOM_BACKUP_NAME, REPLY_TARGET_ERROR } from './text.cjs';
 import { graftError } from './flat.cjs';
 import { localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } from './event-time.cjs';
+import { weddingEvent } from './event-query.cjs';
 import { viewerAnnotations } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
 import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
@@ -138,17 +139,6 @@ export async function personRows(chatId, source) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в БД нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
-export function weddingEvent(f, hn, wn) {
-    if (f.marrD == null || !hn && !wn) return null;
-    const o = { n: (hn || "Муж") + "+" + (wn || "Жена"), d: f.marrD };
-    if (f.marrAbt) o.mabt = f.marrAbt;
-    if (f.marrPlac) o.plac = f.marrPlac;
-    if (f.note) o.note = f.note;
-    if (f.divD) { o.dd = f.divD; if (f.divAbt) o.dabt = f.divAbt; if (f.divPlac) o.plac2 = f.divPlac; }
-    o.fx = f.xref;
-    return o;
-}
-
 export async function weddingRows(chatId, includeDuplicates = false, source) {
     const fs = [...(source?.families ?? await famRowsOf(chatId))].sort((a, b) => a.id - b.id);
     const nameOf = new Map((source?.people ?? await indiRows(chatId)).map(r => [r.xref, r.name]));

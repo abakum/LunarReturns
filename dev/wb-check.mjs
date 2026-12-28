@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
+import { treeReadPageRows } from '../tgcloud/lib/tree-read-page.js';
 import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -80,6 +81,92 @@ async function setup(t) {
         } });
     } };
 }
+
+test('WB /ctoday hands off paged reads and publications with SQLite marks and no blind replay', async t => {
+    const s = await setup(t);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    localSqlite.ensureSchema(db, 'polling');
+    localState.initState(db, 22);
+    const mmdd = new Date(Date.now() + 3 * 3600000).toISOString().slice(5, 10);
+    const count = 2 * treeReadPageRows + 5, spouse = 'spouse', birthday = `I${count}`;
+    const oldDate = mmdd === '01-13' ? '1900-01-02' : '1900-01-01';
+    const otherDay = mmdd === '01-01' ? '01-02' : '01-01';
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<${count - 1})
+        INSERT INTO indi (chat,xref,name,birt_d) SELECT 55, 'I'||i, 'Historical', '${oldDate}' FROM n;
+        INSERT INTO indi (chat,xref,name) VALUES (55,'${spouse}','PRIVATE_SPOUSE'),(56,'${spouse}','OTHER_CHAT');
+        INSERT INTO indi (chat,xref,name,birt_d) VALUES (55,'offdate','OTHER_DAY','1980-${otherDay}');`);
+    db.prepare('INSERT INTO indi (chat,xref,name,birt_d) VALUES (55,?,?,?)').run(birthday, 'PRIVATE_BIRTHDAY', `1980-${mmdd}`);
+    const insert = db.prepare('INSERT INTO fam (chat,xref,husb,wife,marr_d) VALUES (55,?,?,?,?)');
+    insert.run('F1', birthday, spouse, `2010-${mmdd}`);
+    insert.run('F2', birthday, spouse, `2010-${mmdd}`);
+    insert.run('approx', birthday, spouse, `2012-${mmdd}`);
+    insert.run('exact-after-approx', birthday, spouse, `2012-${mmdd}`);
+    db.exec("UPDATE fam SET marr_abt=3 WHERE chat=55 AND xref='approx'");
+    const input = (id, text) => ({ update_id: id, message: { ...message(id, text).message, message_id: 70 + id, message_thread_id: 42 } });
+    const sequence = [input(1, '/ctoday@other_bot'), input(2, '/ctoday 0'), input(3, '/ctoday@test_bot 1'), input(4, '/today'),
+        input(5, '/bell0'), input(6, '/ctoday'), input(7, '/ctoday 1')];
+    const reads = [], sends = [];
+    const readJob = source => db.prepare('SELECT * FROM lr_ctoday_job WHERE source=?').get(source);
+    let retried = false, unknown = false;
+    await s.run(async (method, p, stop, signal) => {
+        if (method === 'getUpdates') {
+            if (p.offset === 0) return ok(sequence);
+            await stop.abort();
+            return ok([]);
+        }
+        assert.equal(method, 'sendMessage');
+        sends.push(p);
+        const source = p.reply_parameters?.message_id;
+        if ([73, 76, 77].includes(source)) {
+            const row = readJob(source);
+            assert.equal(row.status, 'running');
+            assert.equal(row.publication, 'sending');
+            assert.equal(row.thread, 42);
+            assert.equal(p.message_thread_id, 42);
+            reads.push(row);
+            if (source === 73 && !retried) { retried = true; return error(429, { retry_after: 1 }); }
+            if (source === 77 && !unknown) {
+                unknown = true;
+                await delay(2000, undefined, { signal });
+            }
+        }
+        return ok({ message_id: sends.length + 100 });
+    });
+    assert.ok(retried && unknown);
+    assert.equal(sends.filter(p => p.text.includes('положительное целое')).length, 1);
+    const cToday = sends.filter(p => p.reply_parameters?.message_id === 73).map(p => p.text);
+    const today = sends.filter(p => !p.reply_parameters && (/^PRIVATE_BIRTHDAY|^Сейчас /.test(p.text))).map(p => p.text);
+    assert.equal(cToday.length, 4);
+    assert.deepEqual(cToday.slice(1).map(text => text.replace(/Сейчас \S+ \S+/, 'Сейчас')), today.map(text => text.replace(/Сейчас \S+ \S+/, 'Сейчас')));
+    assert.match(cToday[2], /PRIVATE_BIRTHDAY\+PRIVATE_SPOUSE/);
+    assert.ok(!cToday.some(text => text.includes(`2012-${mmdd}`)));
+    assert.equal(sends.filter(p => p.reply_parameters?.message_id === 76).length, 1);
+    assert.equal(sends.filter(p => p.reply_parameters?.message_id === 77).length, 1);
+    assert.equal(reads[0].part, reads[1].part);
+    assert.equal(reads[1].attempts, 2);
+    assert.ok(reads[1].step > reads[0].step && reads[1].not_before >= reads[0].not_before);
+    assert.equal(readJob(73).status, 'done');
+    assert.equal(readJob(73).confirmed, 3);
+    assert.equal(readJob(76).confirmed, 1);
+    assert.equal(readJob(77).status, 'unconfirmed');
+    assert.equal(readJob(77).publication, 'unknown');
+    assert.equal(db.prepare('SELECT count(*) AS total FROM lr_ctoday_part').get().total, 0);
+    const logs = s.logs.filter(line => line.startsWith('WB Chat: ctoday '));
+    assert.doesNotMatch(logs.join('\n'), /PRIVATE_BIRTHDAY|PRIVATE_SPOUSE|PRIVATE_NETWORK_ERROR|OTHER_CHAT|test:secret/);
+    const marks = logs.map(line => JSON.parse(line.slice('WB Chat: ctoday '.length)));
+    const pages = marks.filter(mark => mark.stage === 'today.page' && mark.phase === 'indi');
+    assert.deepEqual(pages.map(mark => mark.rows), [treeReadPageRows, treeReadPageRows, 5]);
+    assert.deepEqual(pages.map(mark => mark.matches), [0, 0, 1]);
+    assert.ok(pages.every(mark => mark.budgetMs === 1000 && mark.limit === treeReadPageRows && mark.fetched === mark.rows && Number.isInteger(mark.sqlMs)));
+    const readsBefore = marks.filter(mark => mark.stage === 'today.read' && mark.phase === 'indi');
+    assert.deepEqual(readsBefore.map(mark => mark.cursor), pages.map(mark => mark.after));
+    assert.equal(marks.filter(mark => mark.stage === 'today.start').length, 3);
+    assert.equal(marks.filter(mark => mark.stage === 'today.end').length, 3);
+    assert.ok(!marks.some(mark => ['today.enqueue', 'today.send'].includes(mark.stage)));
+    assert.ok(marks.some(mark => mark.stage === 'today.retry' && mark.part === reads[0].part));
+    assert.ok(marks.some(mark => mark.stage === 'today.end' && mark.outcome === 'unconfirmed' && mark.overBudget));
+});
 
 test('WB /cgedcom replays the stored line prefix and resumes across task calls', async t => {
     const s = await setup(t);

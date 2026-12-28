@@ -2,8 +2,8 @@
 
 const { TZ_MS, nowText } = require('./astro.cjs');
 const { REL_ORDER, religiousDigest } = require('./religion.cjs');
-const { isAnniversary } = require('./tree.cjs');
-const { conflicts, label, annualKey } = require('./event-conflicts.cjs');
+const { localAnniversaries } = require('./local-events.cjs');
+const { label, annualKey } = require('./event-conflicts.cjs');
 const { jubileeText } = require('./text.cjs');
 const { normalizeSettings } = require('./settings.cjs');
 
@@ -15,7 +15,8 @@ function untilNextDaily(now = mskNow()) {
     return delay > 0 ? delay : delay + dayMs;
 }
 
-async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_chat, action) => action(), isolated = run => run(), log = console, signal }) {
+async function sendDaily({ db, now = mskNow(), allowed, send, gift, htmlJubileeText,
+    serial = (_chat, action) => action(), isolated = run => run(), log = console, signal }) {
     const today = now.toISOString().slice(0, 10), mmdd = today.slice(5), y = now.getUTCFullYear();
     const date = [y, now.getUTCMonth() + 1, now.getUTCDate()];
     const getMeta = db.prepare('SELECT v FROM meta WHERE k=?');
@@ -25,22 +26,14 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_c
     const settingsOf = chat => normalizeSettings(getConfig.get(chat)?.config);
     const getSent = db.prepare('SELECT last_year FROM sent WHERE chat=? AND key=?');
     const setSent = db.prepare('INSERT OR REPLACE INTO sent(chat,key,last_year) VALUES(?,?,?)');
-    const jobs = await isolated(() => [
-        ...db.prepare(`SELECT chat,xref,name AS n,birt_d AS d,birt_h AS h,birt_m AS m,deat_d AS dd,
-            birt_abt AS abt,deat_abt AS dabt FROM indi WHERE birt_d IS NOT NULL`).all(),
-        ...db.prepare(`SELECT f.chat,f.xref AS fx,h.name||'+'||w.name AS n,f.marr_d AS d,f.marr_abt AS mabt,f.div_d AS dd,f.div_abt AS dabt
-            FROM fam f JOIN indi h ON h.chat=f.chat AND h.xref=f.husb
-            JOIN indi w ON w.chat=f.chat AND w.xref=f.wife WHERE f.marr_d IS NOT NULL AND h.name<>'' AND w.name<>''`).all(),
-    ]);
-    const ambiguous = new Set([...Map.groupBy(jobs, row => row.chat).values()].flatMap(conflicts));
+    const jobs = await isolated(() => localAnniversaries(db, mmdd, { mode: 'daily', findConflicts: true }));
     const anniversaryPeers = new Set();
-    for (const row of jobs.filter(row => isAnniversary(row, mmdd))) {
+    for (const { event: row, shared } of jobs) {
         const { chat, ...rec } = row;
         if (signal?.aborted) return;
         await serial(chat, async () => {
             if (signal?.aborted || !await allowed(chat) || !await isolated(() => settingsOf(chat).bell)) return;
             const textKey = rec.n + ' ' + rec.d;
-            const shared = ambiguous.has(row);
             const { key, previous } = await isolated(() => {
                 const key = shared || getSent.get(chat, annualKey(rec)) ? annualKey(rec) : textKey;
                 // An old ambiguous send cannot be assigned to a specific record safely.
@@ -52,7 +45,9 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_c
             if (rec.h === null) { delete rec.h; delete rec.m; }
             let confirmed;
             try {
-                confirmed = await send(chat, jubileeText(shared ? { ...rec, n: label(rec).slice(0, -11) } : rec, ''));
+                const event = shared ? { ...rec, n: label(rec).slice(0, -11) } : rec;
+                confirmed = htmlJubileeText ? await send(chat, htmlJubileeText(event, '', false, y), { parse_mode: 'HTML' })
+                    : await send(chat, jubileeText(event, ''));
                 log.log('annual:', chat);
             } catch (err) {
                 await isolated(() => setSent.run(chat, key, previous));
@@ -89,13 +84,13 @@ async function sendDaily({ db, now = mskNow(), allowed, send, gift, serial = (_c
 }
 
 // Polling services keep this timer separate from their HTTP long poll.
-function startPollingDaily({ state, call, signal, log = console, now = mskNow, serial }) {
+function startPollingDaily({ state, call, signal, log = console, now = mskNow, serial, htmlJubileeText }) {
     const allowed = async chat => {
         const group = await state.get(chat);
         return group ? group.status === 'approved' : chat > 0;
     };
-    const send = async (chat_id, text) => {
-        const result = await call('sendMessage', { chat_id, text }, stopped);
+    const send = async (chat_id, text, options) => {
+        const result = await call('sendMessage', { chat_id, text, ...options }, stopped);
         if (!Number.isSafeInteger(result?.message_id) || result.message_id <= 0) throw new Error('Delivery not confirmed');
         return true;
     };
@@ -105,7 +100,7 @@ function startPollingDaily({ state, call, signal, log = console, now = mskNow, s
     function schedule() { if (!stopped.aborted) timer = setTimeout(run, untilNextDaily(now())); }
     function run() {
         if (stopped.aborted) return;
-        running = sendDaily({ db: state.connection, now: now(), allowed, send, signal: stopped, log, serial, isolated: state.isolated })
+        running = sendDaily({ db: state.connection, now: now(), allowed, send, signal: stopped, log, serial, isolated: state.isolated, htmlJubileeText })
             .catch(() => { if (!stopped.aborted) log.warn('Daily delivery failed'); }).finally(schedule);
     }
     stopped.addEventListener('abort', () => clearTimeout(timer), { once: true });
