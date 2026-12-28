@@ -150,3 +150,26 @@ export const focusView = table('focus_view', {
 }, (t) => ({
   uq: uniqueIndex('uq_focus_msg').on(t.chatId, t.messageId),
 }));
+
+export const dailyTodayWork = table('daily_today_work', {
+  day: text('day').notNull(),
+  chatId: integer('chat_id').notNull(), // 0 is the day-wide scan
+  step: integer('step').notNull(),
+  wakeAt: integer('wake_at'), // null means complete
+  cursor: text('cursor'),
+}, t => ({
+  uq: uniqueIndex('uq_daily_today_work').on(t.day, t.chatId),
+  wake: uniqueIndex('uq_daily_today_wake').on(t.wakeAt, t.day, t.chatId),
+}));
+
+export const dailyTodayDelivery = table('daily_today_delivery', {
+  day: text('day').notNull(),
+  chatId: integer('chat_id').notNull(),
+  part: text('part').notNull(),
+  attempt: integer('attempt').notNull(),
+  status: text('status').notNull(),
+  retryAt: integer('retry_at'),
+  messageId: integer('message_id'),
+}, t => ({
+  uq: uniqueIndex('uq_daily_today_delivery').on(t.day, t.chatId, t.part),
+}));

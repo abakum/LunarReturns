@@ -131,7 +131,7 @@ function nowText(mskDate) {
     return "Сейчас " + mskDate.toISOString().slice(0, 16).replace("T", " ") + "\n" + legend(mskDate);
 }
 
-function la(birth, detail = false) {
+function la(birth, detail = false, year = new Date().getFullYear()) {
     const mMid = moonNew(birth);
     const n0 = tithiInt(mMid);
     const p0 = phaseName(n0, false);
@@ -143,7 +143,7 @@ function la(birth, detail = false) {
     // титхи рождения цифрой вместо знака луны: ①… — светлая половина, ❶… — тёмная
     const t0 = tithiDigit(n0);
     const yl = "г";
-    const f = new Date().getFullYear() - birth.getUTCFullYear();
+    const f = year - birth.getUTCFullYear();
     const years = [legend(birth) + "\n#" + birth.getUTCFullYear() + yl + " " + v0 + w0 + z0 + sq + p0 + t0];
     let fc = 0;
     for (let i = 1; fc < 1; i++) {
@@ -189,8 +189,8 @@ function fullYears(d1, d2) {
     return a;
 }
 
-function ageSuffix(n, d, dd) {
-    const age = mskToday()[0] - Number(d.slice(0, 4));
+function ageSuffix(n, d, dd, year = mskToday()[0]) {
+    const age = year - Number(d.slice(0, 4));
     if (age < 1) return "";
     if (dd) return " " + age + " " + fullYears(d, dd); // умер/развод — тип годовщины не пишем
     return " " + age + (n.includes("+") && WED[age] ? " " + WED[age] : "");

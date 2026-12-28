@@ -41,23 +41,24 @@ const match = cs => r => cs.every(c => cond(c)(r));
 // ---- schema DSL ----
 class Col {
     constructor(name, opts) { this.__col = name; this.__opts = opts || {}; }
-    primaryKey() { return this; }
+    primaryKey(options) { this.__primary = true; this.__auto = options?.autoIncrement; return this; }
     notNull() { return this; }
     unique() { return this; }
-    default() { return this; }
+    default(value) { this.__default = value; return this; }
     deprecated() { return this; }
     generatedAlwaysAs() { return this; }
 }
 class Idx {
-    on() { return this; }
+    constructor(name, unique) { this.name = name; this.unique = unique; }
+    on(...cols) { this.cols = cols; return this; }
     where() { return this; }
 }
 const integer = (n, o) => new Col(n, o);
 const text = (n, o) => new Col(n, o);
 const boolean = (n, o) => new Col(n, o);
 const json = (n, o) => new Col(n, o);
-const index = () => new Idx();
-const uniqueIndex = () => new Idx();
+const index = name => new Idx(name, false);
+const uniqueIndex = name => new Idx(name, true);
 const check = () => new Idx();
 const sql = (strings, ...vals) => {
     let text = strings[0];
@@ -78,8 +79,9 @@ function table(name, cols, extras) {
         c.__prop = k;
         t[k] = c;
     }
-    if (extras) { try { extras(t); } catch { /* индексы моку не нужны */ } }
-    definitions.set(name, cols);
+    let indexes;
+    if (extras) { try { indexes = extras(t); } catch { /* optional DSL metadata */ } }
+    definitions.set(name, { cols, indexes });
     return t;
 }
 
@@ -191,36 +193,33 @@ const eq = (col, val) => ({ __cond: true, prop: col.__prop, val });
 function withSqlMirror(run, only) {
     const mirror = new DatabaseSync(':memory:');
     try {
-        for (const [table, cols] of definitions) {
+        for (const [table, { cols, indexes }] of definitions) {
             if (only && !only.includes(table)) continue;
             const properties = Object.keys(cols), names = Object.values(cols).map(col => col.__col);
-            mirror.exec(`CREATE TABLE ${table} (${names.join(',')})`);
-            if (table === 'ged_export_job') mirror.exec('CREATE UNIQUE INDEX gate_key ON ged_export_job(job_key)');
+            const sqlValue = value => typeof value === 'string' ? `'${value.replace(/'/g, "''")}'` : Number(value);
+            const decl = Object.entries(cols).map(([key, col]) => `${col.__col}${col.__primary ?
+                (key === 'id' || key === 'chatId' ? ' INTEGER' : '') + ' PRIMARY KEY' + (col.__auto ? ' AUTOINCREMENT' : '') : ''}`
+                + (col.__default == null ? '' : ` DEFAULT ${sqlValue(col.__default)}`));
+            mirror.exec(`CREATE TABLE ${table} (${decl.join(',')})`);
+            for (const idx of Object.values(indexes ?? {})) if (idx.unique)
+                mirror.exec(`CREATE UNIQUE INDEX ${idx.name} ON ${table}(${idx.cols.map(c => c.__col).join(',')})`);
             const insert = mirror.prepare(`INSERT INTO ${table} VALUES (${names.map(() => '?').join(',')})`);
             for (const row of state.tables[table] ?? []) insert.run(...properties.map(key => typeof row[key] === 'boolean' ? Number(row[key]) : row[key] ?? null));
         }
         return run(mirror);
     } finally { mirror.close(); }
 }
+const sqlTables = query => [...new Set([...query.matchAll(/\b(?:FROM|JOIN|UPDATE|INTO)\s+([a-z_][\w]*)/gi)]
+    .map(([, table]) => table).filter(table => definitions.has(table)))];
 const db = {
     select, insert, update,
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
     async all(query, params) {
-        if (query.startsWith('SELECT job_key AS key, progress, expires FROM ged_export_job'))
-            return withSqlMirror(mirror => mirror.prepare(query).all(params), ['ged_export_job']);
-        const tree = / FROM (indi|chil|fam|edges) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(query)?.[1];
-        if (!query.includes(' AS text_bytes') && !tree) throw new Error('Unsupported SQL in SDK mock');
-        if (tree) return withSqlMirror(mirror => mirror.prepare(query).all(params), [tree]);
-        return withSqlMirror(mirror => mirror.prepare(query).all(params));
+        return withSqlMirror(mirror => params ? mirror.prepare(query).all(params) : mirror.prepare(query).all(), sqlTables(query));
     },
+    async get(query, params) { return (await this.all(query, params))[0] ?? null; },
     async run(query, params) {
-        if (query.startsWith('INSERT INTO ged_export_job (job_key,progress,expires)')) return withSqlMirror(mirror => {
-            const result = mirror.prepare(query).run(params);
-            state.tables.ged_export_job = mirror.prepare('SELECT job_key AS key, progress, expires FROM ged_export_job').all();
-            if (result.changes) save();
-            return { rowsAffected: result.changes };
-        }, ['ged_export_job']);
         if (query.startsWith('INSERT INTO runtime_journal (chat_id, content)')) {
             patchDb ??= new DatabaseSync(':memory:');
             patchDb.exec(`CREATE TABLE IF NOT EXISTS runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT); DELETE FROM runtime_journal`);
@@ -239,14 +238,25 @@ const db = {
             }
             return { rowsAffected: result.changes };
         }
-        if (!/^DELETE FROM ged_drops WHERE chat_id=:chat AND ts=:ts AND file_name=:name\s+AND NOT EXISTS \(SELECT 1 FROM ged_import_panel WHERE chat_id=:chat\)$/.test(query))
-            throw new Error('Unsupported SQL in SDK mock');
-        const chatId = params[':chat'];
-        if (state.tables.ged_import_panel?.some(row => row.chatId === chatId)) return { rowsAffected: 0 };
-        const before = state.tables.ged_drops ?? [];
-        state.tables.ged_drops = before.filter(row => row.chatId !== chatId || row.ts !== params[':ts'] || row.fileName !== params[':name']);
-        save();
-        return { rowsAffected: before.length - state.tables.ged_drops.length };
+        const table = /^(?:INSERT(?: OR \w+)? INTO|DELETE FROM|UPDATE)\s+([a-z_][\w]*)/i.exec(query)?.[1];
+        if (!definitions.has(table)) throw new Error('Unsupported SQL in SDK mock');
+        return withSqlMirror(mirror => {
+            const statement = mirror.prepare(query);
+            const result = params ? statement.run(params) : statement.run();
+            if (result.changes) {
+                const cols = Object.entries(definitions.get(table).cols);
+                const fields = cols.map(([key, col]) => `${col.__col} AS "${key}"`).join(',');
+                state.tables[table] = mirror.prepare(`SELECT ${fields} FROM ${table}`).all().map(row => {
+                    for (const [key, col] of cols) {
+                        if (col.__opts.mode === 'boolean' && row[key] != null) row[key] = Boolean(row[key]);
+                        else if (row[key] == null) delete row[key];
+                    }
+                    return row;
+                });
+                save();
+            }
+            return { rowsAffected: result.changes, lastInsertRowid: result.lastInsertRowid };
+        }, sqlTables(query));
     },
 };
 

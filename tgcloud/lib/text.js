@@ -6,7 +6,7 @@ import { approxOut, eventDate } from './text.cjs';
 
 const htmlEsc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-function jubileeText(rec, note, detail = false) {
+function jubileeText(rec, note, detail = false, year) {
     const hasTime = rec.h !== undefined && rec.m !== undefined;
     // дата — по новому стилю с суффиксом (приблизительные — через approxOut);
     // хранение и экспорт остаются старым стилем (см. newStyleDate). Даты, где
@@ -18,13 +18,13 @@ function jubileeText(rec, note, detail = false) {
     const t = new Date(Date.UTC(y, mo - 1, d, rec.h !== undefined ? rec.h : 12, rec.m !== undefined ? rec.m : 0, 0));
     const head = rec.n + " " + eventDate(rec.d, rec.abt || rec.mabt || 0) + (hasTime ? " " + String(rec.h).padStart(2, "0") + ":" + String(rec.m).padStart(2, "0") : "")
         + (sdd ? " " + eventDate(rec.dd, rec.dabt || 0) : "")
-        + ageSuffix(rec.n, sd, sdd)
+        + ageSuffix(rec.n, sd, sdd, year)
         + (note ? "\n" + note : "");
     // годы до текущего включительно видны; сжатый вид — будущие юбилеи под
     // спойлером, детальный — всё открыто (по наличию спойлера callback и
     // различает сжатое/детальное)
-    const years = la(t, detail);
-    const thisYear = new Date().getFullYear();
+    const years = la(t, detail, year);
+    const thisYear = year ?? new Date().getFullYear();
     const parts = [];
     let future = [];
     const futureBlock = () => {

@@ -2,11 +2,12 @@ import { api, db, tasks } from 'sdk';
 import { eq } from 'sdk/db';
 import { indi, fam, chil, edges } from '../schema.js';
 import { parseTree, parseGedcom, trimImport } from './parse.cjs';
-import { applyTree, clearChatTree, importGedcom, splitText, treeReport } from './bot.js';
+import { applyTree, importGedcom, splitText, treeReport } from './bot.js';
 import { appendGedcom, deleteGedcomBuffer, GedcomDeadline, gedcomBudget, gedcomRetryAt, guardGedcom,
     readGedcom, reserveBufferKey, sendGedcomBuffer } from './gedcom-job.js';
 import { cloudImportPanels } from './import-panel.js';
-import { advanceImportTask, importActionMarkup, importFormats, importProgressText, importRecoveryMarkup, logImportWriteEnd, readImportTask } from './import-task-state.js';
+import { advanceImportTask, importActionMarkup, importFormats, importOwner, importProgressText, importQueued,
+    importRecoveryMarkup, importRunLimit, importUnconfirmed, importWritten, logImportWriteEnd, readImportTask } from './import-task-state.js';
 import { downloadDoc } from '../handlers/message.js';
 
 const names = new Map([[indi, 'indi'], [fam, 'fam'], [chil, 'chil'], [edges, 'edges']]);
@@ -14,6 +15,48 @@ const keys = new Map([[indi, ['xref']], [fam, ['xref']], [chil, ['fam', 'indi']]
 const budgetReached = Symbol('import budget reached');
 const stopped = Symbol('import stopped');
 const now = () => Date.now();
+
+export async function clearOwnedImportTree(job, deadline, journal) {
+    const { sql, args } = importOwner(job);
+    const tables = ['focus_view', 'edges', 'chil', 'fam', 'indi'];
+    const scope = table => `chat_id=:chat${table === 'focus_view' ? " AND substr(pkey,1,10)='dateless:[' AND substr(pkey,-1)=']'" : ''}`;
+    await journal.checkpoint?.('import.clear.start');
+    for (const table of tables) {
+        guardGedcom(deadline);
+        await db.run(`DELETE FROM ${table} WHERE ${scope(table)} AND ${sql}`, { ...args, ':chat': job.chatId });
+    }
+    guardGedcom(deadline);
+    const [verified] = await db.all(`SELECT (${sql}) AS owned, (${tables.map(table =>
+        `EXISTS (SELECT 1 FROM ${table} WHERE ${scope(table)})`).join(' OR ')}) AS remaining`, { ...args, ':chat': job.chatId });
+    if (!verified?.owned) throw stopped;
+    if (verified.remaining) throw new Error('Import cleanup not confirmed');
+    await journal.checkpoint?.('import.clear.done');
+}
+
+function guardedInsert(job, table, rows, ignoreDuplicate = false) {
+    const { sql, args } = importOwner(job);
+    const fields = Object.keys(rows[0]);
+    const column = field => field.replace(/[A-Z]/g, c => '_' + c.toLowerCase());
+    const toSql = value => typeof value === 'boolean' ? Number(value) : value ?? null;
+    const tuples = rows.map((row, r) => '(' + fields.map((field, i) => {
+        const name = `:v${r}_${i}`;
+        args[name] = toSql(row[field]);
+        return name;
+    }).join(',') + ')');
+    return db.run(`INSERT INTO ${names.get(table)} (${fields.map(column).join(',')})
+        SELECT * FROM (VALUES ${tuples.join(',')}) WHERE ${sql}${ignoreDuplicate ?
+        ` ON CONFLICT(chat_id,${keys.get(table).join(',')}) DO NOTHING` : ''}`, args);
+}
+
+function guardedUpdate(job, table, row, fields) {
+    const { sql, args } = importOwner(job);
+    const setters = Object.entries(fields).map(([key, value], i) => {
+        args[`:field${i}`] = typeof value === 'boolean' ? Number(value) : value ?? null;
+        return `${key.replace(/[A-Z]/g, c => '_' + c.toLowerCase())}=:field${i}`;
+    });
+    const identity = keys.get(table).map((key, i) => { args[`:k${i}`] = row[key]; return `${key}=:k${i}`; });
+    return db.run(`UPDATE ${names.get(table)} SET ${setters.join(',')} WHERE chat_id=:ownerChat AND ${identity.join(' AND ')} AND ${sql}`, args);
+}
 
 export default async function runImportContinuation(input, journal) {
     const { chatId, panelId, sourceId, threadId, noticeId, attempt, step } = input;
@@ -31,11 +74,14 @@ export default async function runImportContinuation(input, journal) {
         await api.editMessageText({ chat_id: chatId, message_id: panelId, text: 'Предыдущий импорт не завершён. Перешлите файл.', reply_markup });
         return;
     }
-    if (!importFormats.includes(state.v) || now() - Math.max(state.started, state.reserveRetryAt ?? 0) >= 60000) return;
+    if (!importFormats.includes(state.v) || (state.watchdog === 1
+        ? now() < state.notBefore || now() >= state.deadline
+        : now() - Math.max(state.started, state.reserveRetryAt ?? 0) >= 60000)) return;
     const phase = state.phase ?? 'prepare';
     if (!['prepare', 'backup', 'clear', 'write'].includes(phase)) throw new Error('Unknown import phase');
     const running = phase === 'prepare' || phase === 'backup' ? 'preparing' : 'applying';
-    const claimed = { ...state, started: now(), reserveRetryAt: null };
+    const claimed = { ...state, started: now(), reserveRetryAt: null,
+        ...(state.watchdog === 1 ? { deadline: now() + importRunLimit } : {}) };
     if (!await advanceImportTask(job, running, claimed)) return;
     job.status = running;
     job.progress = JSON.stringify(claimed);
@@ -80,17 +126,18 @@ export default async function runImportContinuation(input, journal) {
         await stopOrFail('cancelled', (params.cleared ?? progress.cleared) ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.', params);
         if (phase === 'backup') {
             await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-            if (progress.backupPanel && !progress.backup && !params.backup)
+            if (progress.backupPanel && !progress.reserveSending && !progress.backup && !params.backup)
                 await api.deleteMessage({ chat_id: chatId, message_id: progress.backupPanel }).catch(error => journal.error('import.backup.panel', error));
         }
         throw stopped;
     }
     async function stopOrFail(status, text, params = {}) {
-        if (!await patch({ ...indicatorState(), input, ...params }, status)) return;
+        if (!await patch({ ...indicatorState(), input: state.replacement ? null : input, ...params },
+            state.replacement ? 'needs_replacement' : status)) return;
         finished = true;
         const progress = JSON.parse(job.progress);
         logImportWriteEnd(journal, status, progress);
-        try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text,
+        try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text: state.replacement ? importUnconfirmed : text,
             reply_markup: progress.invalid ? empty : importRecoveryMarkup(panelId, progress) }); }
         catch (error) { journal.error('import.panel.edit', error); }
     }
@@ -119,8 +166,9 @@ export default async function runImportContinuation(input, journal) {
     async function next(params, delay) {
         await settlePoint();
         await checkStop(params);
-        const progress = { ...JSON.parse(job.progress), ...indicatorState(),
+        let progress = { ...JSON.parse(job.progress), ...indicatorState(),
             ...params, input, step: step + 1, started: now() };
+        if (state.watchdog === 1) progress = importQueued(progress, { ...input, step: progress.step }, delay ? now() + delay * 1000 : 0);
         journal.step(`import.continue step=${progress.step} phase=${progress.phase} cursor=${progress.cursor ?? 0}`);
         await journal.flush();
         if (!await advanceImportTask(job, 'queued', progress)) { await checkStop(params); return; }
@@ -170,7 +218,16 @@ export default async function runImportContinuation(input, journal) {
             if (!row && !state.cleared) return;
             const source = state.source;
             if (!source || row && row.fileId !== source.fileId) throw new Error('Import source changed');
-            if (await parseSource(source)) { point(); await next({ phase: 'backup', source }); }
+            if (state.previousCleanup) {
+                for (const [i, { panelId: oldPanel, attempt: oldAttempt, panels }] of state.previousCleanup.entries()) {
+                    guardReserve();
+                    await deleteGedcomBuffer(reserveBufferKey(chatId, oldPanel, oldAttempt));
+                    for (const id of panels) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: id, reply_markup: empty })
+                        .catch(error => journal.error('import.previous.markup', error));
+                    if (!await patch({ previousCleanup: state.previousCleanup.slice(i + 1) })) { await checkStop(); return; }
+                }
+            }
+            if (await parseSource(source)) { point(); await next({ phase: state.replacement ? 'clear' : 'backup', source }); }
         } else if (phase === 'backup') {
             const key = reserveBufferKey(chatId, panelId, attempt);
             const row = await cloudImportPanels.match(chatId, panelId, sourceId);
@@ -195,8 +252,7 @@ export default async function runImportContinuation(input, journal) {
                 }
                 guardReserve();
                 const sent = await api.sendMessage({ ...target, text: '🧬 Резерв прежнего древа ⏳',
-                    reply_parameters: { message_id: panelId, allow_sending_without_reply: false },
-                    reply_markup: importActionMarkup(panelId, attempt, true) });
+                    reply_parameters: { message_id: panelId, allow_sending_without_reply: false } });
                 const backupPanel = sent?.message_id;
                 if (!(backupPanel > 0)) throw new Error('GEDCOM reserve panel not confirmed');
                 if (!await patch({ backupPanel, reservePhase: 'build' })) {
@@ -204,6 +260,11 @@ export default async function runImportContinuation(input, journal) {
                     await checkStop();
                     return;
                 }
+                try {
+                    await api.editMessageReplyMarkup({ chat_id: chatId, message_id: backupPanel,
+                        reply_markup: importActionMarkup(panelId, attempt, true) });
+                    if (!await current()) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: backupPanel, reply_markup: empty });
+                } catch (error) { journal.error('import.backup.markup', error); }
                 point();
                 return await next({});
             }
@@ -213,27 +274,33 @@ export default async function runImportContinuation(input, journal) {
                     const rows = await readGedcom(chatId, deadline, journal);
                     if (!rows.people.length) throw new Error('GEDCOM reserve source disappeared');
                     const result = await appendGedcom({ key, rows, chatId, cursor: state.reserveCursor,
-                        deadline, journal, beforeWrite: () => checkStop() });
+                        deadline, journal, beforeWrite: () => checkStop(), owner: importOwner(job) });
                     return await next({ reserveCursor: result.cursor, reservePhase: result.done ? 'publish' : 'build' });
                 }
                 messageId = await sendGedcomBuffer({ key, cursor: state.reserveCursor, chatId, panelId: state.backupPanel, reserve: true,
-                    deadline, journal, beforeSend: async () => { await checkStop(); sending = true; } });
+                    deadline, journal, beforeSend: async () => {
+                        await checkStop();
+                        if (!await patch({ reserveSending: true })) throw stopped;
+                        sending = true;
+                    } });
             } catch (error) {
                 if (error === stopped) throw error;
                 await checkStop();
                 const timedOut = error instanceof GedcomDeadline;
-                const reserveRetryAt = sending && !timedOut ? gedcomRetryAt(error) : 0;
+                const reserveRetryAt = sending && !timedOut && error?.code === 429 ? gedcomRetryAt(error) : 0;
                 journal.error('import.backup.upload', error);
-                if (reserveRetryAt) return await next({ reserveRetryAt }, Math.max(1, Math.ceil((reserveRetryAt - now()) / 1000)));
+                if (reserveRetryAt) return await next({ reserveRetryAt, reserveSending: false }, Math.max(1, Math.ceil((reserveRetryAt - now()) / 1000)));
                 await deleteGedcomBuffer(key);
-                await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+                if (sending) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: state.backupPanel, reply_markup: empty })
+                    .catch(error => journal.error('import.backup.markup', error));
+                else await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
                 return await stopOrFail('failed', timedOut ? '💥 Не удалось выложить резерв за 9 секунд. Прежнее древо цело.'
                     : '💥 Не удалось выложить резерв. Прежнее древо цело.',
                 { backupPanel: null, reservePhase: null, reserveRetryAt: null, reserveCursor: null });
             }
             return await ready({ messageId });
         } else if (phase === 'clear') {
-            if (!(state.backup?.messageId > 0 || state.backup?.empty === true)) {
+            if (!state.replacement && !(state.backup?.messageId > 0 || state.backup?.empty === true)) {
                 await stopOrFail('failed', '💥 Резерв не подтверждён. Прежнее древо цело.', { phase: 'backup' });
                 return;
             }
@@ -241,8 +308,8 @@ export default async function runImportContinuation(input, journal) {
             if (!row && !state.cleared) throw new Error('Missing import panel');
             journal.step('import.panel.consumed');
             await checkStop();
-            if (!await patch({ clearing: true })) { await checkStop(); return; }
-            await clearChatTree(chatId, journal);
+            if (!await patch({ clearing: true, mutated: true, text: importUnconfirmed })) { await checkStop(); return; }
+            await clearOwnedImportTree(job, deadline, journal);
             claimed.cleared = true;
             claimed.clearing = false;
             point();
@@ -300,7 +367,7 @@ export default async function runImportContinuation(input, journal) {
                     }
                     if (now() >= deadline) throw budgetReached;
                     if (missing.length) {
-                        const result = await db.insert(table).values(missing).run();
+                        const result = await guardedInsert(job, table, missing);
                         if (result.rowsAffected !== missing.length) throw new Error('Unconfirmed import batch');
                     }
                 } catch (error) {
@@ -359,13 +426,12 @@ export default async function runImportContinuation(input, journal) {
                     if (actual && matches(actual, values)) { /* SQL succeeded before the checkpoint. */ }
                     else if (noChange && kind === 'insert') {
                         if (isRetry && !actual) throw new Error('Missing import duplicate');
-                        const result = await db.insert(table).values(row).onConflictDoNothing({ target: [table.chatId, ...keys.get(table).map(key => table[key])] }).run();
+                        const result = await guardedInsert(job, table, [row], true);
                         if (result.rowsAffected !== 0) throw new Error('Unexpected import duplicate insertion');
                     } else {
                         if (isRetry && (kind === 'insert' ? actual : actual ? !matches(actual, row, Object.keys(fields)) : !noChange))
                             throw new Error('Uncertain import row state');
-                        const result = kind === 'insert' ? await db.insert(table).values(row).run()
-                            : await db.update(table).set(fields).where(...where).run();
+                        const result = kind === 'insert' ? await guardedInsert(job, table, [row]) : await guardedUpdate(job, table, row, fields);
                         if (result.rowsAffected !== (noChange ? 0 : 1)) throw new Error('Unconfirmed import row');
                     }
                 } catch (error) {
@@ -396,7 +462,7 @@ export default async function runImportContinuation(input, journal) {
             }
             if (ordinal !== cursor) throw new Error('Import cursor does not match the input');
             await settlePoint();
-            if (!await patch({ phase: 'report', cursor, pending: null, input: null })) {
+            if (!await patch({ phase: 'report', cursor, pending: null, input: null, text: importWritten })) {
                 await checkStop({ cursor, pending: null });
                 return;
             }
@@ -406,8 +472,8 @@ export default async function runImportContinuation(input, journal) {
                 await journal.checkpoint(`import.write.done cursor=${cursor}`);
                 await journal.checkpoint('import.report');
                 const [first, ...rest] = splitText(treeReport(report));
-                await show(first);
-                for (const text of rest) await api.sendMessage({ ...target, text });
+                if (await current()) await show(first);
+                for (const text of rest) if (await current()) await api.sendMessage({ ...target, text });
                 journal.step('import.done');
             } finally { if (await patch({}, 'done')) logImportWriteEnd(journal, 'done', claimed); }
         }
@@ -416,6 +482,11 @@ export default async function runImportContinuation(input, journal) {
         journal.error(null, error);
         await journal.flush();
         await settlePoint();
+        // A failed DELETE may also have committed. Leave an unsafe clear to the watchdog.
+        if (state.watchdog === 1 && JSON.parse(job.progress).clearing) {
+            uncertain = true;
+            throw error;
+        }
         if (!completed && !uncertain) {
             try { await checkStop(); }
             catch (stop) { if (stop === stopped) return; throw stop; }

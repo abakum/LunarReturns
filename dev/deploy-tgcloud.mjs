@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { normalizeSchedules, stripJsonc } from '../node_modules/@tgcloud/cli/src/core/project-config.js';
 
 const project = fileURLToPath(new URL('../.tgcloud/build', import.meta.url));
 const cli = fileURLToPath(new URL('../node_modules/@tgcloud/cli/bin/tgcloud.js', import.meta.url));
 const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/templates/schema.js', import.meta.url), 'utf8');
+const expectedSchedules = {
+    'tree-watchdog': { task: 'treeWatchdog', cron: '* * * * *' },
+    'daily-today': { task: 'dailyToday', cron: '0 6 * * *' },
+};
 
 // Explicitly reviewed additions to an existing database, including interrupted schema pushes.
 const approvedAdditions = [
@@ -17,6 +23,11 @@ const approvedAdditions = [
     'ged_export_job:new table',
     'ged_export_part:new table',
     '*.uq_ged_export_part:new index',
+    'daily_today_work:new table',
+    'daily_today_delivery:new table',
+    'daily_today_work.uq_daily_today_work:new index',
+    'daily_today_work.uq_daily_today_wake:new index',
+    'daily_today_delivery.uq_daily_today_delivery:new index',
 ];
 const approvedDrops = [
     'import_task_part:drop table', 'ged_drops:drop table',
@@ -32,6 +43,18 @@ export function checkSnapshot(remote, local, count, exact = false) {
     assert.equal(remote.size, count, 'Unresolved or incomplete cloud snapshot; refusing to deploy');
     if (exact) assert.ok(remote.size === local.size && [...remote].every(([name, text]) => local.get(name) === text),
         'Published cloud modules do not match the build');
+}
+
+function checkSchedules(schedules, exact = false) {
+    assert.ok(schedules && typeof schedules === 'object' && !Array.isArray(schedules), 'Missing or invalid cloud schedule snapshot');
+    const normalized = normalizeSchedules(schedules);
+    for (const [name, schedule] of Object.entries(schedules)) {
+        assert.ok(Object.hasOwn(expectedSchedules, name), 'Unexpected schedule; refusing to replace cloud schedules');
+        assert.ok(schedule && typeof schedule === 'object' && !Array.isArray(schedule)
+            && isDeepStrictEqual(normalized[name], { input: {}, enabled: true, ...expectedSchedules[name] }),
+        'Unexpected schedule definition; refusing to replace cloud schedules');
+    }
+    if (exact) assert.equal(Object.keys(schedules).length, Object.keys(expectedSchedules).length, 'Schedule set does not match the expected schedules');
 }
 
 export function checkMigration(output, schema, local = false, preview = local, initial = false) {
@@ -101,14 +124,25 @@ export function deploy(root = project) {
     const local = modules(join(root, 'tgcloud'));
     const schema = local.get('schema.js');
     assert.ok(typeof schema === 'string', 'Missing built schema');
+    assert.ok(!existsSync(join(root, 'tgcloud.json')), 'Unexpected tgcloud.json alongside the built tgcloud.jsonc');
+    const config = JSON.parse(stripJsonc(readFileSync(join(root, 'tgcloud.jsonc'), 'utf8')));
+    assert.ok(config && !Object.hasOwn(config, 'static'), 'Unexpected Mini App config');
+    checkSchedules(config.schedules, true);
+    for (const { task } of Object.values(expectedSchedules)) assert.ok(local.has(`tasks/${task}.js`), `Missing built task ${task}`);
     const state = join(root, '.tgcloud');
+    const schedules = join(state, 'schedules.json');
+    const checkScheduleSnapshot = exact => {
+        assert.ok(existsSync(schedules), 'Missing cloud schedule snapshot; refusing to deploy without schedule support');
+        checkSchedules(JSON.parse(readFileSync(schedules, 'utf8')), exact);
+    };
     const fetchSnapshot = exact => {
+        // CLI fetch leaves the previous file untouched if the server omits schedules.
+        rmSync(schedules, { force: true });
         const fetched = run('fetch');
         const match = fetched.match(/^Snapshot updated .+ (\d+) modules? \(revision (\d+)\)$/m);
         assert.ok(match && !fetched.includes('the server sent no source for'), 'Could not verify the cloud snapshot and revision');
         assert.ok(!existsSync(join(state, 'static.json')), 'Unexpected cloud Mini App');
-        if (existsSync(join(state, 'schedules.json')))
-            assert.equal(Object.keys(JSON.parse(readFileSync(join(state, 'schedules.json'), 'utf8'))).length, 0, 'Unexpected cloud schedules');
+        checkScheduleSnapshot(exact);
         const remote = modules(join(state, 'remote'));
         checkSnapshot(remote, local, Number(match[1]), exact);
         return { revision: match[2], remote };
@@ -131,11 +165,12 @@ export function deploy(root = project) {
         assert.notEqual(checkMigration(run('migrate', '--dry-run'), schema, false, true, initial), 'drop', 'Unexpected destructive migration');
         run('migrate', '--local', '--safe');
         checkMigration(run('migrate', '--dry-run'));
+        checkScheduleSnapshot(false);
         run('push');
     }
     const { revision } = fetchSnapshot(true);
     checkWebhook(run('webhook'));
-    console.log(`tgcloud deployed: checkout ${sha ?? 'unknown'}, cloud revision ${revision}; schema and webhook in sync`);
+    console.log(`tgcloud deployed: checkout ${sha ?? 'unknown'}, cloud revision ${revision}; schema, schedules and webhook in sync`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) deploy();

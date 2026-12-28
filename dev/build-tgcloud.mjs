@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -13,7 +13,11 @@ const externalSchema = '__tgcloud_schema__';
 const sdk = ['sdk', 'sdk/db'];
 const posix = name => name.split(sep).join('/');
 const modulePath = /^(?:schema\.js|(?:handlers|tasks|lib)\/(?:[\w-]+\/)*[\w-]+\.js)$/;
-const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js', 'tasks/exportGedcom.js', 'tasks/exportFiles.js'];
+const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js', 'tasks/exportGedcom.js',
+    'tasks/exportFiles.js', 'tasks/treeWatchdog.js', 'tasks/dailyToday.js'];
+const configName = 'tgcloud.jsonc';
+const configPath = join(project, configName);
+const config = await readFile(join(root, configName), 'utf8');
 
 const result = await build({
     absWorkingDir: root, outbase: source, outdir: output, format: 'esm', platform: 'neutral', target: 'es2025',
@@ -64,12 +68,16 @@ const previous = await readFile(manifest, 'utf8').then(JSON.parse, err => {
     if (err.code === 'ENOENT') return [];
     throw err;
 });
-assert.ok(Array.isArray(previous) && previous.every(name => typeof name === 'string' && modulePath.test(name)));
+assert.ok(Array.isArray(previous) && previous.every(name => name === configName || typeof name === 'string' && modulePath.test(name)));
 const existing = await readdir(output, { recursive: true, withFileTypes: true }).catch(err => {
     if (err.code === 'ENOENT') return [];
     throw err;
 });
 const previousNames = new Set(previous);
+const existingConfig = await lstat(configPath).catch(err => {
+    if (err.code !== 'ENOENT') throw err;
+});
+assert.ok(!existingConfig || existingConfig.isFile() && previousNames.has(configName), `Refusing to overwrite foreign file: ${configName}`);
 for (const entry of existing) {
     if (entry.isDirectory()) continue;
     const name = posix(relative(output, join(entry.parentPath, entry.name)));
@@ -85,6 +93,7 @@ for (const [name, text] of files) {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, text);
 }
-for (const name of previous) if (!files.has(name)) await rm(join(output, name), { force: true });
-await writeFile(manifest, JSON.stringify([...files.keys()].sort(), null, 2) + '\n');
+for (const name of previous) if (name !== configName && !files.has(name)) await rm(join(output, name), { force: true });
+await writeFile(configPath, config);
+await writeFile(manifest, JSON.stringify([...files.keys(), configName].sort(), null, 2) + '\n');
 console.log(`Built ${files.size} tgcloud modules in ${relative(root, output)}`);

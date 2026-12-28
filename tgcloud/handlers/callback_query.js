@@ -28,7 +28,7 @@ import { queueGedcomExport, stopGedcomExport } from '../tasks/exportGedcom.js';
 import { cancelFileExport, queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { deleteGedcomBuffer, reserveBufferKey } from '../lib/gedcom-job.js';
-import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importRecoveryMarkup,
+import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importQueued, importRecoveryMarkup, importUnconfirmed,
     importNeedsRecovery, importTaskStatus, logImportWriteEnd, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 
 const exportTap = /^(foc:)?export:(gedcom|html|epub|pdf|links|csv|bell)$/;
@@ -200,7 +200,7 @@ export async function handleCallback(cq, ctx, journal) {
             try { await updateImportPanel(panelId, importProgressText + '.'.repeat(state.dots ?? 0), importActionMarkup(panelId, attempt, true)); }
             catch (error) { if (!/not modified/i.test(error?.description ?? error?.message ?? '')) throw error; }
             journal.step('import.task.enqueue');
-            await journal.flush(reset);
+            await journal.flush(reset && !state.replacement);
             await tasks.enqueue('importTree', input);
             journal.step('import.task.queued');
         } catch (error) {
@@ -209,9 +209,11 @@ export async function handleCallback(cq, ctx, journal) {
             if (!job || job.status !== 'queued') return;
             const saved = JSON.parse(job.progress);
             if (saved.attempt !== attempt || saved.step !== input.step) return;
-            if (!await advanceImportTask(job, 'failed', { ...saved, input })) return;
-            logImportWriteEnd(journal, 'failed', saved);
-            await updateImportPanel(panelId, '💥 Не удалось поставить импорт в очередь.', importRecoveryMarkup(panelId, { ...saved, input }));
+            const status = saved.replacement ? 'needs_replacement' : 'failed';
+            if (!await advanceImportTask(job, status, { ...saved, input: saved.replacement ? null : input })) return;
+            logImportWriteEnd(journal, status, saved);
+            await updateImportPanel(panelId, saved.replacement ? importUnconfirmed : '💥 Не удалось поставить импорт в очередь.',
+                importRecoveryMarkup(panelId, { ...saved, input }));
         }
     }
     if (panelAction) {
@@ -231,9 +233,9 @@ export async function handleCallback(cq, ctx, journal) {
                 logImportWriteEnd(journal, 'cancelled', state);
                 if (state.reservePhase && !state.backup) {
                     await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-                    if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+                    if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
                 }
-                await updateImportPanel(panelId, state.cleared ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.',
+                await updateImportPanel(panelId, state.replacement ? importUnconfirmed : state.cleared ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.',
                     importRecoveryMarkup(panelId, { ...state, stop: true }));
             }
             return;
@@ -250,7 +252,7 @@ export async function handleCallback(cq, ctx, journal) {
             await answer('не добавлено');
             if (state.reservePhase && !state.backup) {
                 await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-                if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+                if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
             }
             await updateImportPanel(panelId, 'Импорт закрыт.', { inline_keyboard: [] });
             return;
@@ -264,16 +266,17 @@ export async function handleCallback(cq, ctx, journal) {
             await answer(`Повторите через ${Math.ceil((state.reserveRetryAt - Date.now()) / 1000)} с`);
             return;
         }
-        const progress = { ...state, attempt: input.attempt, input, step: input.step, started: Date.now(), stop: false,
+        let progress = { ...state, attempt: input.attempt, input, step: input.step, started: Date.now(), stop: false,
             ...(action === 'yes' ? { phase: 'prepare', cursor: 0, dots: 0, lastDot: 0, noDots: false,
                 backup: state.cleared ? state.backup : undefined, backupPanel: undefined, reservePhase: undefined,
-                 reserveRetryAt: undefined, reserveCursor: undefined, input } : {}) };
+                 reserveRetryAt: undefined, reserveCursor: undefined, reserveSending: undefined, input } : {}) };
+        if (state.watchdog === 1) progress = importQueued(progress, input);
         if (!await advanceImportTask(job, 'queued', progress)) { await answer('запрос устарел или недоступен'); return; }
         journal.step(`tree.WO.set operation=import attempt=${input.attempt}`);
         await answer(action === 'yes' ? 'идёт замена древа…' : 'продолжаю импорт…');
         if (action === 'yes' && state.reservePhase && !state.backup) {
             await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-            if (state.backupPanel) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
+            if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
         }
         await queueImport(input, progress, action === 'yes');
         return;
@@ -454,8 +457,11 @@ export async function handleCallback(cq, ctx, journal) {
         if (source) await journal.checkpoint('export.bell.render');
         const list = await upcomingText(chatId, false, mmddToday(), source);
         fileExport?.bellCheck();
+        const showBell = (text, markup) => fileExport
+            ? fileExport.publishText(cq.message.message_id, editWorkText, chatId, cq.message.message_id, text, markup)
+            : editText(text, markup);
         if (!list) {
-            if (!isHelp) await editText("Событий нет", cq.message.reply_markup);
+            if (!isHelp) await showBell("Событий нет", cq.message.reply_markup);
             await answer("Событий нет");
             return;
         }
@@ -465,7 +471,7 @@ export async function handleCallback(cq, ctx, journal) {
             chatId, await getSettings(chatId));
         // целые строки, суммарно не превышающие лимит сообщения
         const shownList = cutLines(list, 4000);
-        await editText(shownList || "Событий нет", markup);
+        await showBell(shownList || "Событий нет", markup);
         return;
     }
 
@@ -727,7 +733,7 @@ export async function handleCallback(cq, ctx, journal) {
         if (data === "focbell") {
             let kb = cq.message.reply_markup;
             // Не создаём отдельное сообщение с вечными часами, если правка недоступна.
-            if (!(await editWorkText(chatId, cq.message.message_id, head + "\n" + loading, kb))) return;
+            if (!fileExport && !(await editWorkText(chatId, cq.message.message_id, head + "\n" + loading, kb))) return;
             let text;
             try {
                 const sexMap = people && new Map(people.map(r => [r.n + ' ' + r.d, r.sex]));
@@ -745,7 +751,8 @@ export async function handleCallback(cq, ctx, journal) {
                 console.error("focus list:", e);
                 text = head + "\nНе удалось подготовить список. Попробуйте ещё раз.";
             }
-            await editWorkText(chatId, cq.message.message_id, text, kb);
+            if (fileExport) await fileExport.publishText(cq.message.message_id, editWorkText, chatId, cq.message.message_id, text, kb);
+            else await editWorkText(chatId, cq.message.message_id, text, kb);
             return;
         }
         // 🧬 в радиусе: полная роспись выбранной родни и включённые файлы.
@@ -888,7 +895,8 @@ export async function handleCallback(cq, ctx, journal) {
             journal.step(`tree.WO.set operation=import attempt=${attempt}`);
             journal.step('import.confirmed');
             await answer('идёт замена древа…');
-            await queueImport({ ...input, attempt }, {}, true);
+            const saved = JSON.parse((await readImportTask(chatId, message.message_id))?.progress ?? '{}');
+            await queueImport({ ...input, attempt }, saved, true);
             await journal.flush();
             return;
         }

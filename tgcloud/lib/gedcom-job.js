@@ -11,6 +11,13 @@ export const exportBufferKey = (chatId, panelId) => `output:${chatId}:${panelId}
 export const reserveBufferKey = (chatId, panelId, attempt) => `output:${chatId}:${panelId}:${attempt}`;
 export const deleteGedcomBuffer = key => db.delete(gedExportPart).where(eq(gedExportPart.key, key)).run();
 
+export function writeExportPart({ key, kind, seq, content, owner }) {
+    return db.run(`INSERT INTO ged_export_part (job_key,kind,seq,content,expires)
+        SELECT :partKey,:partKind,:partSeq,:partContent,:partExpires WHERE (${owner.sql})
+        ON CONFLICT(job_key,kind,seq) DO UPDATE SET content=excluded.content,expires=excluded.expires`,
+    { ...owner.args, ':partKey': key, ':partKind': kind, ':partSeq': seq, ':partContent': content, ':partExpires': Date.now() + 3600000 });
+}
+
 const sources = {
     people: ['indi', 'id xref name birtD birtH birtM srcH srcM birtAbt deatAbt deatD deatH deatM dsrcH dsrcM sex plac deatPlac note'],
     children: ['chil', 'id fam indi adopted'],
@@ -50,7 +57,7 @@ export function appendGedcom({ rows, chatId, hide, ...options }) {
     return appendExportRecords({ ...options, records: snapshotGedcomRecords(chatId, rows, hide) });
 }
 
-export async function appendExportRecords({ key, cursor = 0, records, deadline, beforeWrite, journal, stage = 'gedcom' }) {
+export async function appendExportRecords({ key, cursor = 0, records, deadline, beforeWrite, owner, journal, stage = 'gedcom' }) {
     guardGedcom(deadline);
     await journal.checkpoint(`${stage}.build`);
     const encoder = new TextEncoder();
@@ -61,8 +68,13 @@ export async function appendExportRecords({ key, cursor = 0, records, deadline, 
         await beforeWrite();
         guardGedcom(deadline);
         const content = block.join('\n');
-        await db.insert(gedExportPart).values({ key, kind: 'output', seq: end, content, expires: Date.now() + 3600000 })
-            .onConflictDoUpdate({ target: [gedExportPart.key, gedExportPart.kind, gedExportPart.seq], set: { content } }).run();
+        if (owner) {
+            const result = await writeExportPart({ key, kind: 'output', seq: end, content, owner: typeof owner === 'function' ? owner() : owner });
+            if (result.rowsAffected !== 1) throw new Error('Export superseded');
+        } else {
+            await db.insert(gedExportPart).values({ key, kind: 'output', seq: end, content, expires: Date.now() + 3600000 })
+                .onConflictDoUpdate({ target: [gedExportPart.key, gedExportPart.kind, gedExportPart.seq], set: { content } }).run();
+        }
         end += block.length;
         block = [];
         bytes = 0;
@@ -140,4 +152,12 @@ export function gedcomRetryAt(error) {
         return Date.now() + Math.min(86400, Math.max(10, Number(error?.parameters?.retry_after) || 0)) * 1000;
     }
     return 0;
+}
+
+export function exportPublicationRetryAt(error) {
+    return error?.code === 429 ? gedcomRetryAt(error) : 0;
+}
+
+export function ambiguousExportPublication(error) {
+    return !error?.code || error.code === 408 || error.code >= 500 || /message is not modified/i.test(error?.description ?? '');
 }

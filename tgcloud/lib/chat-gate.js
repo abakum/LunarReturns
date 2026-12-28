@@ -55,11 +55,11 @@ export async function withChatReader(chatId, identity, busy, run, journal) {
     }
 }
 
-export const acquireExportGate = (chatId, id, state) => admit(chatId, state, id);
+export const acquireExportGate = (chatId, id, state, expiresAt) => admit(chatId, state, id, expiresAt);
 
-async function admit(chatId, state, id) {
+async function admit(chatId, state, id, expiresAt) {
     const writer = keyOf(chatId);
-    const row = { key: id == null ? writer : readerPrefix(chatId) + id, progress: JSON.stringify(state), expires: expires() };
+    const row = { key: id == null ? writer : readerPrefix(chatId) + id, progress: JSON.stringify(state), expires: expiresAt ?? expires() };
     // Checking and claiming in separate SDK calls permits a reader and writer to race.
     const result = await db.run(`INSERT INTO ged_export_job (job_key,progress,expires)
         SELECT :key,:progress,:expires WHERE NOT EXISTS (
@@ -67,7 +67,7 @@ async function admit(chatId, state, id) {
                 job_key=:writer OR (:write=1 AND substr(job_key,1,length(:prefix))=:prefix)
             )
         ) ON CONFLICT(job_key) DO UPDATE SET progress=excluded.progress, expires=excluded.expires
-        WHERE ged_export_job.expires<=:now`,
+        WHERE ged_export_job.expires<=:now AND COALESCE(json_extract(ged_export_job.progress,'$.exportWatchdog'),0)<>1`,
     { ':key': row.key, ':progress': row.progress, ':expires': row.expires, ':now': Date.now(), ':writer': writer,
         ':write': id == null ? 1 : 0, ':prefix': readerPrefix(chatId) });
     return result.rowsAffected === 1 ? row : null;

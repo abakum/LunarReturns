@@ -1171,17 +1171,24 @@ export async function deleteEventCascade(chatId, key, target) {
 
 // Подписанные события чата, затем снимок «Сейчас» по МСК.
 export async function todayMessages(chatId) {
-    const now = new Date(Date.now() + TZ_MS);
+    return (await todayParts(chatId, new Date(Date.now() + TZ_MS))).parts.map(({ render }) => render());
+}
+
+export async function todayParts(chatId, now, { automatic = false, includeTree = true } = {}) {
     const parts = [];
     const s = await getSettings(chatId);
-    if (s.bell) {
+    if (s.bell && includeTree) {
         const mmdd = now.toISOString().slice(5, 10);
-        const rows = [...await personRows(chatId), ...await weddingRows(chatId)];
-        for (const r of rows) if (isAnniversary(r, mmdd)) parts.push(jubileeText(r, ""));
+        const source = { people: await indiRows(chatId) };
+        const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, false, source)];
+        for (const r of rows) if (isAnniversary(r, mmdd)) parts.push({
+            key: r.fx ? 'w:' + r.fx : 'p:' + r.xref,
+            render: () => jubileeText(r, "", false, automatic ? now.getUTCFullYear() : undefined),
+        });
     }
     const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
-    parts.push(nowText(now) + (digest ? "\n\n" + digest : ""));
-    return parts;
+    if (!automatic || parts.length || digest) parts.push({ key: 'z:summary', render: () => nowText(now) + (digest ? "\n\n" + digest : "") });
+    return { parts, bell: s.bell };
 }
 
 // «Имя ГГГГ-ММ-ДД[ ГГГГ-ММ-ДД смерти][ ЧЧ:ММ]»; "" — событий нет.
