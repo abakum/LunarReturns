@@ -209,7 +209,7 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
         });
         await post(-209, 40, text);
         t.mock.restoreAll();
-        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=4056 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
+        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=2048 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
         assert.doesNotMatch(await log(-209), /private row/);
         assert.equal(calls.at(-1).text, 'Не удалось подготовить сводку /today.');
         assert.equal(calls.at(-1).message_thread_id, 42);
@@ -271,7 +271,7 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
             assert.match(sql, /id>:after ORDER BY id LIMIT :size$/);
             assert.doesNotMatch(sql, /json_array| OVER \(/i);
             pages.push({ table, ...args });
-            const accepted = table === 'indi' ? 1014 : 4056;
+            const accepted = table === 'indi' ? 1024 : 2048;
             const number = pages.filter(page => page.table === table && page[':size'] <= accepted).length;
             if (args[':size'] === accepted && (number === 1 || number === 5)) {
                 const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
@@ -295,14 +295,14 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
     assert.match(output[1], /LastBirthday\+DatelessSpouse 2010-01-07/);
     assert.match(output[2], /Сейчас 2030-01-07 10:23/);
     const peopleReads = pages.filter(page => page.table === 'indi');
-    assert.deepEqual(peopleReads.slice(0, 3).map(page => [page[':size'], page[':after']]), [[4056, 0], [2028, 0], [1014, 0]]);
+    assert.deepEqual(peopleReads.slice(0, 2).map(page => [page[':size'], page[':after']]), [[2048, 0], [1024, 0]]);
     assert.ok(peopleReads.at(-1)[':after'] > 0);
     const familyReads = pages.filter(page => page.table === 'fam');
-    assert.deepEqual(familyReads.map(page => page[':size']), [4056]);
+    assert.deepEqual(familyReads.map(page => page[':size']), [2048]);
     const entry = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
     assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.snapshot persons=5120 families=1762[\s\S]*today\.read\.match[\s\S]*today\.render/);
-    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=4056 resize next_limit=2028 sql_ms=\d+/);
-    assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=1014 ok rows=1014 next_after=\d+ sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=2048 resize next_limit=1024 sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=1024 ok rows=1024 next_after=\d+ sql_ms=\d+/);
     assert.match(entry.content, /today\.read\.indi\.done pages=6 rows=5120 ms=\d+/);
     assert.match(entry.content, /today\.read\.fam\.done pages=1 rows=1762 ms=\d+/);
     assert.match(entry.content, /today\.read\.match\.done candidates=\d+ anniversaries=2 ms=\d+/);
@@ -326,7 +326,7 @@ test('shared tree reads stop when the platform rejects even one row', async t =>
     }, () => message({ chat: { id: chatId, type: 'supergroup' }, from: { id: 1 }, message_id: 44,
         text: '/today' }, { update: { update_id: 544 } }));
     const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
-    assert.deepEqual(attempts, [4056, 2028, 1014, 507, 253, 126, 63, 31, 15, 7, 3, 1]);
+    assert.deepEqual(attempts, [2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]);
     assert.match(row.content, /ERROR today\.read\.indi\.page number=1 after=0 limit=1 start: SQLITE_TOOBIG/);
     assert.doesNotMatch(row.content, /today\.read\.indi\.page[^\n]+ ok/);
 });

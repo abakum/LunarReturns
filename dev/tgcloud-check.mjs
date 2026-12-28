@@ -310,7 +310,7 @@ if (process.argv[2] === '--run-bundle') {
         db.all = async (sql, params) => {
             const rows = await reads(sql, params);
             if (sql.includes('ORDER BY id LIMIT :size')) {
-                assert.equal(params[':size'], 4056);
+                assert.equal(params[':size'], 2048);
                 assert.ok(rows.length <= params[':size']);
             }
             return rows;
