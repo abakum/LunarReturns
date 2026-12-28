@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 
 const bundle = new URL('../.tgcloud/build/tgcloud/', import.meta.url);
 const source = existsSync(new URL('tasks/dailyToday.js', bundle)) ? bundle : new URL('../tgcloud/', import.meta.url);
@@ -16,12 +16,13 @@ const hooks = registerHooks({ resolve(specifier, ctx, next) {
     return next(specifier, ctx);
 } });
 const { db, BotApiError, withBotApi, withTaskQueue } = await import('./sdk-mock/index.js');
-const { fam, indi, settings, dailyTodayWork, dailyTodayDelivery, importTaskState } = await import(new URL('schema.js', source));
+const { fam, indi, settings, dailyTodayWork, dailyTodayDelivery, importTaskState, runtimeJournal } = await import(new URL('schema.js', source));
 const { default: dailyToday, sweepDailyToday } = await import(new URL('tasks/dailyToday.js', source));
 const { default: message } = await import(new URL('handlers/message.js', source));
+const { eq } = await import('./sdk-mock/db.js');
+after(() => { hooks.deregister(); rmSync(dir, { force: true, recursive: true }); });
 
 test('daily Today: nominal MSK time, paging, subscriptions, recovery, safe publishing and cleanup', async t => {
-    t.after(() => { hooks.deregister(); rmSync(dir, { force: true, recursive: true }); });
     const day = '2030-01-07', tick = Date.parse(day + 'T06:00:00Z');
     const schedule = { task: { name: 'dailyToday', schedule: { name: 'daily-today', time: tick / 1000 } } };
     const run = input => dailyToday(input, { task: { name: 'dailyToday' } });
@@ -132,4 +133,116 @@ test('daily Today: nominal MSK time, paging, subscriptions, recovery, safe publi
         assert.equal((await db.select().from(dailyTodayDelivery).all()).length, 0);
         assert.equal((await db.select().from(dailyTodayWork).all()).length, 0);
     }));
+});
+
+test('manual Today identifies routing, both admission failures, reads and Bot API outcomes', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-07T07:23:00Z') });
+    const calls = [];
+    let failure;
+    const post = (id, message_id, fields = {}, local) => message({
+        chat: { id, type: id < 0 ? 'supergroup' : 'private' }, from: { id: 1 }, message_id,
+        ...(id < 0 ? { message_thread_id: 42 } : {}), ...fields,
+    }, { update: { update_id: message_id + 500 }, ...(local ? { local: {} } : {}) });
+    const log = async id => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, id)).get())?.content ?? '';
+    const seed = (chatId, xref, name) => ({ chatId, xref, name, birtD: '1980-01-07' });
+    const day = '2030-01-07';
+    await db.insert(indi).values([seed(-202, 'I1', 'BirthFixture'), seed(-202, 'I2', 'SpouseFixture'), seed(-202, 'I3', '<&>'.repeat(1500))]).run();
+    await db.insert(fam).values({ chatId: -202, xref: 'F1', husb: 'I1', wife: 'I2', marrD: '2010-01-07' }).run();
+    await db.insert(settings).values({ chatId: -202, config: '{"orth":true}' }).run();
+    await db.run('INSERT INTO ged_export_job (job_key,progress,expires) VALUES (:key,:value,:time)',
+        { ':key': 'chat:-203', ':value': '{"status":"update"}', ':time': Date.now() + 30000 });
+    await db.insert(importTaskState).values({ chatId: -204, panelId: 7, fromId: 1, status: 'needs_replacement', progress: '{"watchdog":1}' }).run();
+    await withTaskQueue(() => assert.fail('manual command must not enqueue'), () => withBotApi(async (method, params) => {
+        calls.push({ method, ...params });
+        if (params.chat_id === -202) assert.match(await log(-202), /today\.send part=1 total=5/, 'Persist send start before calling Bot API');
+        if (failure && method === failure.method) throw failure.error;
+        return { message_id: calls.length + 1000 };
+    }, async () => {
+        const text = { text: '/today', entities: [{ type: 'bot_command' }] };
+        await post(201, 31, text);
+        assert.match(calls.at(-1).text, /Сейчас 2030-01-07 10:23/);
+        assert.match(await log(201), /message\.route id=31\b[^\n]*text=1 caption=0 document=0 bot_command=1 today=1 route=reader/);
+        assert.match(await log(201), /today\.gate\.acquired[\s\S]*today\.read[\s\S]*today\.render[\s\S]*today\.send[\s\S]*today\.delivery part=1 method=message result=confirmed/);
+        await post(201, 32, text);
+        assert.equal(calls.filter(call => call.chat_id === 201).length, 2);
+
+        await post(-202, 33, { ...text, text: '/today@Test_Bot' });
+        const group = calls.filter(call => call.chat_id === -202);
+        assert.equal(group.length, 5);
+        assert.ok(group.every(call => call.message_thread_id === 42));
+        assert.ok(group.some(call => call.text?.includes('BirthFixture+SpouseFixture')));
+        assert.ok(group.some(call => call.text?.includes('Рождество Христово')));
+        assert.ok(group.some(call => call.method === 'sendDocument' && call.document.filename === 'Сегодня.txt'));
+        const groupLog = await log(-202);
+        assert.match(groupLog, /method=document result=confirmed/);
+        assert.doesNotMatch(groupLog, /BirthFixture|SpouseFixture|Test_Bot|Рождество/);
+
+        await post(-203, 34, text);
+        await post(-204, 35, text);
+        for (const [chatId, cause] of [[-203, 'gate'], [-204, 'import']]) {
+            assert.match(calls.find(call => call.chat_id === chatId).text, /Древо чата занято/);
+            assert.equal(calls.find(call => call.chat_id === chatId).message_thread_id, 42);
+            assert.match(await log(chatId), new RegExp(`today\\.blocked reason=${cause}[\\s\\S]*today\\.blocked\\.delivery result=confirmed`));
+            assert.doesNotMatch(await log(chatId), /today\.read|today\.render/);
+        }
+
+        await post(-205, 36, { caption: '/today PRIVATE_CAPTION', caption_entities: [{ type: 'bot_command' }],
+            document: { file_name: 'private.bin' } });
+        assert.match(await log(-205), /message\.route id=36\b[^\n]*text=0 caption=1 document=1 bot_command=1 today=0 route=writer/);
+        assert.doesNotMatch(await log(-205), /PRIVATE_CAPTION|private\.bin/);
+        assert.ok(!calls.some(call => call.chat_id === -205));
+
+        failure = { method: 'sendMessage', error: new BotApiError('private failure detail', 403) };
+        await assert.rejects(post(-206, 37, text), error => error.code === 403);
+        assert.match(await log(-206), /today\.send part=1 total=1[\s\S]*ERROR today\.send part=1 total=1: code=403/);
+        assert.doesNotMatch(await log(-206), /private failure detail|result=confirmed/);
+        assert.equal(calls.filter(call => call.chat_id === -206).length, 1);
+        failure = undefined;
+
+        const select = db.select;
+        t.mock.method(db, 'select', (...args) => {
+            const query = select(...args);
+            const from = query.from;
+            return { ...query, from(table) {
+                if (table === indi) throw new Error('SQLITE_TOOBIG private row');
+                return from(table);
+            } };
+        });
+        await post(-209, 40, text);
+        t.mock.restoreAll();
+        assert.match(await log(-209), /ERROR today\.read: SQLITE_TOOBIG[\s\S]*today\.failure\.delivery result=confirmed/);
+        assert.doesNotMatch(await log(-209), /private row/);
+        assert.equal(calls.at(-1).text, 'Не удалось подготовить сводку /today.');
+        assert.equal(calls.at(-1).message_thread_id, 42);
+
+        for (const chatId of [-210, -211]) await db.insert(indi).values(seed(chatId, 'I1', '<&>'.repeat(1500))).run();
+        failure = { method: 'sendDocument', error: new BotApiError('private rejection detail', 400) };
+        await post(-210, 41, text);
+        const rejected = calls.filter(call => call.chat_id === -210);
+        assert.deepEqual(rejected.map(call => call.method), ['sendDocument', 'sendMessage', 'sendMessage']);
+        assert.match(rejected[1].text, /Не удалось выложить файл/);
+        assert.ok(rejected.every(call => call.message_thread_id === 42));
+        failure = { method: 'sendDocument', error: new Error('Acknowledgement lost') };
+        await assert.rejects(post(-211, 42, text), /Acknowledgement lost/);
+        assert.deepEqual(calls.filter(call => call.chat_id === -211).map(call => call.method), ['sendDocument']);
+        failure = undefined;
+
+        await post(207, 38, text, true);
+        assert.equal(await log(207), '');
+        assert.match(calls.at(-1).text, new RegExp(`Сейчас ${day}`));
+        assert.equal(await db.$count(dailyTodayWork), 0);
+        assert.equal(await db.$count(dailyTodayDelivery), 0);
+    }));
+});
+
+test('manual Today sends the summary in the originating forum topic', async () => {
+    const calls = [];
+    await withBotApi(async (method, params) => {
+        calls.push({ method, ...params });
+        return { message_id: 1 };
+    }, () => message({ chat: { id: -208, type: 'supergroup' }, from: { id: 1 }, message_id: 39,
+        message_thread_id: 42, text: '/today' }, { update: { update_id: 539 } }));
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].text, /^Сейчас /);
+    assert.equal(calls[0].message_thread_id, 42);
 });

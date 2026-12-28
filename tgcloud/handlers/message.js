@@ -1,4 +1,4 @@
-import { api, db, InputFile } from 'sdk';
+import { api, BotApiError, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
 import { focusView } from '../schema.js';
 import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
@@ -23,6 +23,8 @@ import { importBlocksEdit } from '../lib/import-task-state.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
+
+const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal, source) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -293,19 +295,36 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
     const text = (message.text || '').trim();
     const format = TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase();
     const toggle = CHAT_SWITCH_COMMAND.exec(text);
-    if (!ctx?.local && !message.document && !(toggle && !message.reply_to_message) &&
-        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/(?:links|csv)(?:@\S+)?$|^связи$/i.test(text)))
-        return queueFileExport('message', message, format, journal);
-    if (ctx?.local || !message.reply_to_message && !message.document
-        && (format === 'gedcom' || /^\/(?:start(?:@\w+)?)?$/i.test(text)))
-        return handleMessage(message, ctx, journal);
+    if (ctx?.local) return handleMessage(message, ctx, journal);
+    const today = todayCommand.test(text);
+    const exportFile = !message.document && !(toggle && !message.reply_to_message) &&
+        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/(?:links|csv)(?:@\S+)?$|^связи$/i.test(text));
+    const direct = !message.reply_to_message && !message.document && (format === 'gedcom' || /^\/(?:start(?:@\w+)?)?$/i.test(text));
     const first = text.split(/\r?\n/).find(line => line.trim() && !line.trimStart().startsWith('#'));
-    const busy = () => api.sendMessage({ chat_id: message.chat.id,
-        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
-        text: 'Древо чата занято. Повторите после завершения операции.' });
-    if (!message.document && /^\//.test(first ?? '') && !toggle && !/^\/(?:rm|hide|trim|fynny)/i.test(text))
-        return withChatReader(message.chat.id, `message:${message.message_id}`, busy,
-            async () => !await importBlocksEdit(message.chat.id) ? handleMessage(message, ctx, journal) : busy(), journal);
+    const read = !message.document && /^\//.test(first ?? '') && !toggle && !/^\/(?:rm|hide|trim|fynny)/i.test(text);
+    const botCommand = message.entities?.some(entity => entity.type === 'bot_command') || message.caption_entities?.some(entity => entity.type === 'bot_command');
+    journal.step(`message.route id=${Number.isSafeInteger(message.message_id) ? message.message_id : 0}`
+        + ` text=${Number(typeof message.text === 'string')} caption=${Number(typeof message.caption === 'string')}`
+        + ` document=${Number(Boolean(message.document))} bot_command=${Number(Boolean(botCommand))} today=${Number(today)}`
+        + ` route=${exportFile ? 'export' : direct ? 'direct' : read ? 'reader' : 'writer'}`);
+    if (today) await journal.flush();
+    if (exportFile) return queueFileExport('message', message, format, journal);
+    if (direct) return handleMessage(message, ctx, journal);
+    const busy = async (reason = 'gate') => {
+        if (today) {
+            journal.step(`today.blocked reason=${reason}`);
+            await journal.flush();
+        }
+        const sent = await api.sendMessage({ chat_id: message.chat.id,
+            ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
+            text: 'Древо чата занято. Повторите после завершения операции.' });
+        if (today) journal.step(`today.blocked.delivery result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
+        return sent;
+    };
+    if (read) return withChatReader(message.chat.id, `message:${message.message_id}`, busy, async () => {
+        if (today) journal.step('today.gate.acquired');
+        return await importBlocksEdit(message.chat.id) ? busy('import') : handleMessage(message, ctx, journal);
+    }, journal);
     return withChatGate(message.chat.id, message.message_id, busy, () => handleMessage(message, ctx, journal), journal);
 });
 
@@ -562,8 +581,35 @@ export async function handleMessage(message, ctx, journal) {
     }
 
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
-    if (/^\/today(?:@[a-z0-9_]+)?$/i.test(text)) {
-        for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
+    if (todayCommand.test(text)) {
+        if (local || !journal) {
+            for (const part of await todayMessages(chatId)) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
+            return;
+        }
+        const threadId = message.message_thread_id;
+        const checkpoint = async name => { journal.step(name); await journal.flush(); };
+        let parts;
+        await checkpoint('today.read');
+        try { parts = await todayMessages(chatId, () => checkpoint('today.render')); }
+        catch (error) {
+            journal.error(null, error);
+            await checkpoint('today.failure.send');
+            const sent = await api.sendMessage({ chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}),
+                text: 'Не удалось подготовить сводку /today.' });
+            journal.step(`today.failure.delivery result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
+            return;
+        }
+        for (const [index, part] of parts.entries()) {
+            const send = async (method, params) => {
+                await checkpoint(`today.send part=${index + 1} total=${parts.length}`);
+                const sent = await api[method](params);
+                journal.step(`today.delivery part=${index + 1} method=${method === 'sendDocument' ? 'document' : 'message'}`
+                    + ` result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
+                return sent;
+            };
+            await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal, { threadId, send,
+                fallback: error => error instanceof BotApiError && [400, 413].includes(error.code) });
+        }
         return;
     }
 

@@ -1170,8 +1170,10 @@ export async function deleteEventCascade(chatId, key, target) {
 // ============================== ВЫВОД: сегодня/список ==============================
 
 // Подписанные события чата, затем снимок «Сейчас» по МСК.
-export async function todayMessages(chatId) {
-    return (await todayParts(chatId, new Date(Date.now() + TZ_MS))).parts.map(({ render }) => render());
+export async function todayMessages(chatId, beforeRender) {
+    const { parts } = await todayParts(chatId, new Date(Date.now() + TZ_MS));
+    if (beforeRender) await beforeRender();
+    return parts.map(({ render }) => render());
 }
 
 export async function todayParts(chatId, now, { automatic = false, includeTree = true } = {}) {
@@ -2450,29 +2452,31 @@ export async function replaceWithGedcom(chatId, g, backup, replaceTree, measure 
 
 // По умолчанию отправляем обычный текст; юбилей явно включает HTML со спойлерами.
 // Длинный текст уходит целиком одним .txt-файлом (без HTML-разметки).
-export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, html = false, journal) {
+export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, html = false, journal,
+    { threadId, send = (method, params) => api[method](params), fallback } = {}) {
+    const target = { chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}) };
     const reply = replyTo
         ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
     const parts = splitText(text);
     if (parts.length === 1) {
         // возвращаем Message: отправщику нужен message_id (например, чтобы
         // вставить строку focus_view под кнопки)
-        return api.sendMessage({ chat_id: chatId, text, parse_mode: html ? 'HTML' : undefined, reply_markup: replyMarkup, ...reply });
+        return send('sendMessage', { ...target, text, parse_mode: html ? 'HTML' : undefined, reply_markup: replyMarkup, ...reply });
     }
     // BOM — чтобы Windows-редакторы (Блокнот) открывали как UTF-8, а не ANSI
     const base = fileBaseOf(name || "Ответ") + ".txt";
     try {
         const enc = new TextEncoder();
-        return await api.sendDocument({
-            chat_id: chatId,
+        return await send('sendDocument', {
+            ...target,
             document: new InputFile(enc.encode("\uFEFF" + (html ? stripHtml(text) : text)), base, { type: "text/plain" }),
             reply_markup: replyMarkup, ...reply,
         });
     } catch (e) {
+        if (fallback && !fallback(e)) throw e;
         journal?.error('reply.document', e);
-        console.error("tail document:", e.message);
-        return api.sendMessage({
-            chat_id: chatId, text: "💥 Не удалось выложить файл " + base });
+        if (!fallback) console.error("tail document:", e.message);
+        return send('sendMessage', { ...target, text: "💥 Не удалось выложить файл " + base });
     }
 }
 
