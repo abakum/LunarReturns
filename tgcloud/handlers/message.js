@@ -23,6 +23,7 @@ import { importBlocksEdit } from '../lib/import-task-state.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
+import { gedcomBudget, readGedcom } from '../lib/gedcom-job.js';
 
 const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
 
@@ -588,9 +589,14 @@ export async function handleMessage(message, ctx, journal) {
         }
         const threadId = message.message_thread_id;
         const checkpoint = async name => { journal.step(name); await journal.flush(); };
+        const trace = (name, durable) => durable ? checkpoint(name) : journal.step(name);
+        const deadline = Date.now() + gedcomBudget;
         let parts;
         await checkpoint('today.read');
-        try { parts = await todayMessages(chatId, () => checkpoint('today.render')); }
+        try {
+            parts = await todayMessages(chatId, { trace,
+                readTree: () => readGedcom(chatId, deadline, { ...journal, checkpoint }, 'today', false, true, trace) });
+        }
         catch (error) {
             journal.error(null, error);
             await checkpoint('today.failure.send');

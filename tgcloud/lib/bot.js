@@ -1170,23 +1170,29 @@ export async function deleteEventCascade(chatId, key, target) {
 // ============================== ВЫВОД: сегодня/список ==============================
 
 // Подписанные события чата, затем снимок «Сейчас» по МСК.
-export async function todayMessages(chatId, beforeRender) {
-    const { parts } = await todayParts(chatId, new Date(Date.now() + TZ_MS));
-    if (beforeRender) await beforeRender();
+export async function todayMessages(chatId, { readTree, trace } = {}) {
+    const { parts } = await todayParts(chatId, new Date(Date.now() + TZ_MS), { readTree, trace });
+    if (trace) await trace('today.render', true);
     return parts.map(({ render }) => render());
 }
 
-export async function todayParts(chatId, now, { automatic = false, includeTree = true } = {}) {
+export async function todayParts(chatId, now, { automatic = false, includeTree = true, readTree, trace } = {}) {
     const parts = [];
+    if (trace) await trace('today.read.settings', true);
+    const settingsStarted = trace && Date.now();
     const s = await getSettings(chatId);
+    if (trace) await trace(`today.read.settings.done bell=${Number(s.bell)} ms=${Date.now() - settingsStarted}`, false);
     if (s.bell && includeTree) {
         const mmdd = now.toISOString().slice(5, 10);
-        const source = { people: await indiRows(chatId) };
+        const source = readTree ? await readTree() : { people: await indiRows(chatId) };
+        if (trace) await trace('today.read.match', true);
+        const matchStarted = trace && Date.now();
         const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, false, source)];
         for (const r of rows) if (isAnniversary(r, mmdd)) parts.push({
             key: r.fx ? 'w:' + r.fx : 'p:' + r.xref,
             render: () => jubileeText(r, "", false, automatic ? now.getUTCFullYear() : undefined),
         });
+        if (trace) await trace(`today.read.match.done candidates=${rows.length} anniversaries=${parts.length} ms=${Date.now() - matchStarted}`, false);
     }
     const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
     if (!automatic || parts.length || digest) parts.push({ key: 'z:summary', render: () => nowText(now) + (digest ? "\n\n" + digest : "") });

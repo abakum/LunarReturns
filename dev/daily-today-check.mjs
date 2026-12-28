@@ -146,6 +146,7 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
     const log = async id => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, id)).get())?.content ?? '';
     const seed = (chatId, xref, name) => ({ chatId, xref, name, birtD: '1980-01-07' });
     const day = '2030-01-07';
+    await db.insert(settings).values({ chatId: 201, config: '{"bell":false}' }).run();
     await db.insert(indi).values([seed(-202, 'I1', 'BirthFixture'), seed(-202, 'I2', 'SpouseFixture'), seed(-202, 'I3', '<&>'.repeat(1500))]).run();
     await db.insert(fam).values({ chatId: -202, xref: 'F1', husb: 'I1', wife: 'I2', marrD: '2010-01-07' }).run();
     await db.insert(settings).values({ chatId: -202, config: '{"orth":true}' }).run();
@@ -163,6 +164,8 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
         assert.match(calls.at(-1).text, /Сейчас 2030-01-07 10:23/);
         assert.match(await log(201), /message\.route id=31\b[^\n]*text=1 caption=0 document=0 bot_command=1 today=1 route=reader/);
         assert.match(await log(201), /today\.gate\.acquired[\s\S]*today\.read[\s\S]*today\.render[\s\S]*today\.send[\s\S]*today\.delivery part=1 method=message result=confirmed/);
+        assert.match(await log(201), /today\.read\.settings\.done bell=0 ms=\d+/);
+        assert.doesNotMatch(await log(201), /today\.read\.(?:indi|fam|match)/);
         await post(201, 32, text);
         assert.equal(calls.filter(call => call.chat_id === 201).length, 2);
 
@@ -199,18 +202,14 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
         assert.equal(calls.filter(call => call.chat_id === -206).length, 1);
         failure = undefined;
 
-        const select = db.select;
-        t.mock.method(db, 'select', (...args) => {
-            const query = select(...args);
-            const from = query.from;
-            return { ...query, from(table) {
-                if (table === indi) throw new Error('SQLITE_TOOBIG private row');
-                return from(table);
-            } };
+        const all = db.all.bind(db);
+        t.mock.method(db, 'all', (sql, ...args) => {
+            if (sql.includes('FROM indi WHERE')) throw new Error('SQLITE_IOERR private row');
+            return all(sql, ...args);
         });
         await post(-209, 40, text);
         t.mock.restoreAll();
-        assert.match(await log(-209), /ERROR today\.read: SQLITE_TOOBIG[\s\S]*today\.failure\.delivery result=confirmed/);
+        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=256 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
         assert.doesNotMatch(await log(-209), /private row/);
         assert.equal(calls.at(-1).text, 'Не удалось подготовить сводку /today.');
         assert.equal(calls.at(-1).message_thread_id, 42);
@@ -245,4 +244,63 @@ test('manual Today sends the summary in the originating forum topic', async () =
     assert.equal(calls.length, 1);
     assert.match(calls[0].text, /^Сейчас /);
     assert.equal(calls[0].message_thread_id, 42);
+});
+
+test('manual Today reads a large cloud tree in pages without truncating anniversaries', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-07T07:23:00Z') });
+    const chatId = -212, count = 5119;
+    await db.insert(indi).values(Array.from({ length: count }, (_, i) => ({ chatId, xref: `I${i + 1}`,
+        name: i === count - 1 ? 'LastBirthday' : `Fixture ${i}`, birtD: i === count - 1 ? '1980-01-07' : '1980-08-01' }))).run();
+    await db.insert(indi).values({ chatId, xref: 'spouse', name: 'DatelessSpouse' }).run();
+    await db.insert(fam).values(Array.from({ length: 1762 }, (_, i) => ({ chatId, xref: `F${i}`,
+        husb: `I${count}`, wife: 'spouse', ...(i >= 1760 ? { marrD: '2010-01-07' } : {}) }))).run();
+    const select = db.select.bind(db), all = db.all.bind(db), pages = [];
+    t.mock.method(db, 'select', (...fields) => {
+        const query = select(...fields);
+        return { ...query, from(table) {
+            if (table === indi || table === fam) throw new Error('SQLITE_TOOBIG whole tree');
+            return query.from(table);
+        } };
+    });
+    t.mock.method(db, 'all', async (sql, args) => {
+        const table = / FROM (indi|fam|chil|edges) WHERE /.exec(sql)?.[1];
+        if (table) {
+            assert.ok(['indi', 'fam'].includes(table));
+            assert.equal(args[':chat'], chatId);
+            assert.match(sql, /id>:after ORDER BY id LIMIT :size/);
+            pages.push({ table, ...args });
+            const number = pages.filter(page => page.table === table && page[':size'] <= 128).length;
+            if (number === 1 || number === 5) {
+                const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
+                assert.ok(row.content.includes(`today.read.${table}.page number=${number} after=${args[':after']} limit=128 start`),
+                    'Checkpoint must be persisted before the page query');
+            }
+            if (args[':size'] > 128) throw new Error('SQLITE_TOOBIG page');
+        }
+        return all(sql, args);
+    });
+    const output = [];
+    await withBotApi(async (method, params) => {
+        assert.equal(method, 'sendMessage');
+        assert.equal(params.message_thread_id, 42);
+        output.push(params.text);
+        return { message_id: output.length };
+    }, () => message({ chat: { id: chatId, type: 'supergroup' }, from: { id: 1 }, message_id: 43,
+        message_thread_id: 42, text: '/today' }, { update: { update_id: 543 } }));
+    assert.equal(output.length, 3, 'birthday, deduplicated wedding and summary');
+    assert.match(output[0], /LastBirthday 1980-01-07/);
+    assert.match(output[1], /LastBirthday\+DatelessSpouse 2010-01-07/);
+    assert.match(output[2], /Сейчас 2030-01-07 10:23/);
+    for (const table of ['indi', 'fam']) {
+        const reads = pages.filter(page => page.table === table);
+        assert.deepEqual(reads.slice(0, 2).map(page => page[':size']), [256, 128]);
+        assert.ok(reads.at(-1)[':after'] > 0);
+    }
+    const entry = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
+    assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.snapshot persons=5120 families=1762[\s\S]*today\.read\.match[\s\S]*today\.render/);
+    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=256 resize next_limit=128 sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=128 ok rows=128 next_after=\d+ sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.done pages=41 rows=5120 ms=\d+/);
+    assert.match(entry.content, /today\.read\.fam\.done pages=14 rows=1762 ms=\d+/);
+    assert.match(entry.content, /today\.read\.match\.done candidates=\d+ anniversaries=2 ms=\d+/);
 });

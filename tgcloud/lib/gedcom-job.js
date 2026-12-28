@@ -24,17 +24,25 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false, tracePage) {
     const rows = {};
     for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
         if (eventOnly && kind === 'children') continue;
-        await journal.checkpoint(`${stage}.read.${table}`);
+        const stageTable = `${stage}.read.${table}`;
+        await journal.checkpoint(stageTable);
         const columns = fields.split(' ').map(name => `${name.replace(/[A-Z]/g, c => '_' + c.toLowerCase())} AS ${name}`).join(',');
         const list = rows[kind] = [];
         // Use bounded reads; the chat gate excludes writes until this operation ends.
+        const tableStarted = tracePage && Date.now();
         let size = 256;
-        for (let after = 0;;) {
+        for (let after = 0, number = 1;;) {
             guardGedcom(deadline);
+            const label = tracePage && `${stageTable}.page number=${number} after=${after} limit=${size}`;
+            if (tracePage) {
+                await tracePage(`${label} start`, number % 4 === 1);
+                guardGedcom(deadline);
+            }
+            const started = tracePage && Date.now();
             let page;
             try {
                 page = await db.all(`SELECT ${columns} FROM ${table} WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size`,
@@ -42,11 +50,17 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
             } catch (error) {
                 if (size === 1 || !/SQLITE_TOOBIG|too (?:big|large)|(?:size|length) limit/i.test(`${error?.code} ${error?.message}`)) throw error;
                 size = Math.max(1, size >> 1);
+                if (tracePage) await tracePage(`${label} resize next_limit=${size} sql_ms=${Date.now() - started}`, true);
                 continue;
             }
+            if (tracePage) await tracePage(`${label} ok rows=${page.length} next_after=${page.at(-1)?.id ?? after} sql_ms=${Date.now() - started}`, false);
             list.push(...page);
-            if (page.length < size) break;
+            if (page.length < size) {
+                if (tracePage) await tracePage(`${stageTable}.done pages=${number} rows=${list.length} ms=${Date.now() - tableStarted}`, false);
+                break;
+            }
             after = page.at(-1).id;
+            number++;
         }
     }
     journal.step(`${stage}.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children?.length ?? 0}`);
