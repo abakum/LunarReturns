@@ -309,7 +309,10 @@ if (process.argv[2] === '--run-bundle') {
         const reads = db.all.bind(db);
         db.all = async (sql, params) => {
             const rows = await reads(sql, params);
-            if (sql.includes('ORDER BY id LIMIT :size')) assert.ok(rows.length <= params[':size'] && params[':size'] <= 256);
+            if (sql.includes('ORDER BY id LIMIT :size')) {
+                assert.equal(params[':size'], 8000);
+                assert.ok(rows.length <= params[':size']);
+            }
             return rows;
         };
         const select = db.select.bind(db);
