@@ -3,6 +3,7 @@ import { TZ_MS } from '../lib/astro.cjs';
 import { splitText, stripHtml, todayParts } from '../lib/bot.js';
 import { acquireExportGate, releaseGate } from '../lib/chat-gate.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
+import { scanAnniversaries } from '../lib/event-stream.js';
 
 const DAY = 86400000, LEASE = 18000, PAGE = 6, PARTS = 4;
 const name = 'dailyToday';
@@ -83,7 +84,8 @@ export default async function dailyToday(input, ctx) {
 
     // The tree gate covers both the reads and publication. Hold it only for one bounded worker step.
     const deliver = async includeTree => {
-        const { parts, bell } = await todayParts(chatId, new Date(tickAt(day) + TZ_MS), { automatic: true, includeTree });
+        const { parts, bell } = await todayParts(chatId, new Date(tickAt(day) + TZ_MS), { automatic: true, includeTree,
+            readEvents: (mmdd, visit) => scanAnniversaries(chatId, Math.min(budget, cutoff(day)), mmdd, visit) });
         parts.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
         let cursor = row.cursor, processed = 0;
         for (const part of parts) {

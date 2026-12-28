@@ -303,7 +303,8 @@ if (process.argv[2] === '--run-bundle') {
         const { parseGedcom } = await import('../tgcloud/lib/parse.cjs').then(mod => mod.default);
         const other = { chatId: 2, xref: 'Other', name: 'Другой чат', birtD: '1990-01-01' };
         await db.insert(indi).values([...Array.from({ length: 5000 }, (_, n) => ({ id: 2 * n + 1, chatId: 1,
-            xref: `I${n}`, name: `Персона ${n}`, birtD: '1990-02-07', note: 'личное примечание ' + 'я'.repeat(60) })), other]).run();
+            xref: `I${n}`, name: `Персона ${n}`, birtD: n === 4999 ? '1990-12-28' : '1990-02-07',
+            note: 'личное примечание ' + 'я'.repeat(60) })), other]).run();
         await db.insert(fam).values(Array.from({ length: 1700 }, (_, n) => ({ chatId: 1, xref: `F${n}`, husb: `I${n}` }))).run();
         await db.insert(chil).values(Array.from({ length: 3600 }, (_, n) => ({ chatId: 1, fam: `F${n % 1700}`, indi: `I${n + 1000}`, adopted: n === 0 }))).run();
         const reads = db.all.bind(db);
@@ -443,6 +444,11 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(bell, 'A large /bell publishes its list without reading whole tables');
             assert.ok(bell.params.text.length <= 4000);
             assert.doesNotMatch(bell.params.text, /Другой чат/);
+            const { eventListText } = await import('../tgcloud/lib/tree.cjs').then(mod => mod.default);
+            const { cutLines } = await import('../tgcloud/lib/flat.cjs').then(mod => mod.default);
+            const mmdd = new Date(Date.now() + 3 * 3600000).toISOString().slice(5, 10);
+            const events = Array.from({ length: 5000 }, (_, n) => ({ n: `Персона ${n}`, d: n === 4999 ? '1990-12-28' : '1990-02-07' }));
+            assert.equal(bell.params.text, cutLines(eventListText(events, false, mmdd), 4000));
             await tap(777, 'bell');
             await drain();
             assert.equal(trace.findLast(row => row.method === 'editMessageText' && /Персона /.test(row.params.text)).params.text, bell.params.text);

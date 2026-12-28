@@ -109,7 +109,7 @@ const nextFamXref = async (chatId, pref) => nextXref(await famRowsOf(chatId), pr
 // строка indi (с birt_d) в виде записи-события {n,d,h,m,srcH,srcM,dd,dh,dm,dsrcH,dsrcM,sex,plac,xref}
 // abt/dabt — квалификатор×гранулярность ДР/смерти (abt = Q*3+G, см.
 // lib/parse.cjs): юбилеи по abt!=0 не оповещаются
-const recOfIndi = r => {
+export const recOfIndi = r => {
     const o = { n: r.name, d: r.birtD };
     if (r.birtAbt) o.abt = r.birtAbt;
     if (r.deatAbt) o.dabt = r.deatAbt;
@@ -138,6 +138,17 @@ export async function personRows(chatId, source) {
 // свадьбы чата: fam с marr и хоть одним супругом (имена по xref — точно);
 // отсутствующая половина — заглушка «Муж»/«Жена» (персоны в БД нет);
 // та же пара+дата у второй семьи (после confirmPair) — один раз
+export function weddingEvent(f, hn, wn) {
+    if (f.marrD == null || !hn && !wn) return null;
+    const o = { n: (hn || "Муж") + "+" + (wn || "Жена"), d: f.marrD };
+    if (f.marrAbt) o.mabt = f.marrAbt;
+    if (f.marrPlac) o.plac = f.marrPlac;
+    if (f.note) o.note = f.note;
+    if (f.divD) { o.dd = f.divD; if (f.divAbt) o.dabt = f.divAbt; if (f.divPlac) o.plac2 = f.divPlac; }
+    o.fx = f.xref;
+    return o;
+}
+
 export async function weddingRows(chatId, includeDuplicates = false, source) {
     const fs = [...(source?.families ?? await famRowsOf(chatId))].sort((a, b) => a.id - b.id);
     const nameOf = new Map((source?.people ?? await indiRows(chatId)).map(r => [r.xref, r.name]));
@@ -146,15 +157,9 @@ export async function weddingRows(chatId, includeDuplicates = false, source) {
         if (f.marrD === null || f.marrD === undefined) continue;
         const hn = f.husb ? nameOf.get(f.husb) || null : null;
         const wn = f.wife ? nameOf.get(f.wife) || null : null;
-        if (!hn && !wn) continue;
-        const o = { n: (hn || "Муж") + "+" + (wn || "Жена"), d: f.marrD };
-        if (f.marrAbt) o.mabt = f.marrAbt;
-        if (!includeDuplicates && seen.has(pkey(o))) continue;
+        const o = weddingEvent(f, hn, wn);
+        if (!o || !includeDuplicates && seen.has(pkey(o))) continue;
         seen.add(pkey(o));
-        if (f.marrPlac) o.plac = f.marrPlac;
-        if (f.note) o.note = f.note;
-        if (f.divD) { o.dd = f.divD; if (f.divAbt) o.dabt = f.divAbt; if (f.divPlac) o.plac2 = f.divPlac; }
-        o.fx = f.xref;
         out.push(o);
     }
     return out;
@@ -1170,13 +1175,13 @@ export async function deleteEventCascade(chatId, key, target) {
 // ============================== ВЫВОД: сегодня/список ==============================
 
 // Подписанные события чата, затем снимок «Сейчас» по МСК.
-export async function todayMessages(chatId, { readTree, trace } = {}) {
-    const { parts } = await todayParts(chatId, new Date(Date.now() + TZ_MS), { readTree, trace });
+export async function todayMessages(chatId, { readEvents, trace } = {}) {
+    const { parts } = await todayParts(chatId, new Date(Date.now() + TZ_MS), { readEvents, trace });
     if (trace) await trace('today.render', true);
     return parts.map(({ render }) => render());
 }
 
-export async function todayParts(chatId, now, { automatic = false, includeTree = true, readTree, trace } = {}) {
+export async function todayParts(chatId, now, { automatic = false, includeTree = true, readEvents, trace } = {}) {
     const parts = [];
     if (trace) await trace('today.read.settings', true);
     const settingsStarted = trace && Date.now();
@@ -1184,15 +1189,21 @@ export async function todayParts(chatId, now, { automatic = false, includeTree =
     if (trace) await trace(`today.read.settings.done bell=${Number(s.bell)} ms=${Date.now() - settingsStarted}`, false);
     if (s.bell && includeTree) {
         const mmdd = now.toISOString().slice(5, 10);
-        const source = readTree ? await readTree() : { people: await indiRows(chatId) };
         if (trace) await trace('today.read.match', true);
         const matchStarted = trace && Date.now();
-        const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, false, source)];
-        for (const r of rows) if (isAnniversary(r, mmdd)) parts.push({
+        const add = r => parts.push({
             key: r.fx ? 'w:' + r.fx : 'p:' + r.xref,
             render: () => jubileeText(r, "", false, automatic ? now.getUTCFullYear() : undefined),
         });
-        if (trace) await trace(`today.read.match.done candidates=${rows.length} anniversaries=${parts.length} ms=${Date.now() - matchStarted}`, false);
+        let candidates;
+        if (readEvents) candidates = await readEvents(mmdd, add);
+        else {
+            const source = { people: await indiRows(chatId) };
+            const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, false, source)];
+            candidates = rows.length;
+            for (const row of rows) if (isAnniversary(row, mmdd)) add(row);
+        }
+        if (trace) await trace(`today.read.match.done candidates=${candidates} anniversaries=${parts.length} scan_ms=${Date.now() - matchStarted}`, false);
     }
     const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
     if (!automatic || parts.length || digest) parts.push({ key: 'z:summary', render: () => nowText(now) + (digest ? "\n\n" + digest : "") });

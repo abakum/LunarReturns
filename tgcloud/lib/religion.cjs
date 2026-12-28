@@ -280,4 +280,4 @@ function religiousYear(key) {
 
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { NEW_STYLE_END, REL_DEFS, REL_ORDER, newStyleDate, oldStyleDate, relDays, religiousDigest, religiousYear };
+module.exports = { OLD_STYLE_END, NEW_STYLE_END, REL_DEFS, REL_ORDER, newStyleDate, oldStyleDate, relDays, religiousDigest, religiousYear };

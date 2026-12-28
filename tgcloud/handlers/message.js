@@ -23,7 +23,8 @@ import { importBlocksEdit } from '../lib/import-task-state.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
-import { gedcomBudget, readGedcom } from '../lib/gedcom-job.js';
+import { gedcomBudget } from '../lib/gedcom-job.js';
+import { scanAnniversaries } from '../lib/event-stream.js';
 
 const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
 
@@ -536,7 +537,6 @@ export async function handleMessage(message, ctx, journal) {
         await journal.flush();
     } : undefined;
     const bm = BELL_COMMAND.exec(text);
-    const bellRows = focused => fileExport?.bellRows(focused);
     const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text)?.[1].toLowerCase()
         ?? (text.toLowerCase() === 'связи' ? 'links' : null);
     const scopedCommand = start || text === "/" || exportCommand || bm || flatCommand;
@@ -547,7 +547,7 @@ export async function handleMessage(message, ctx, journal) {
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
         await gedcomStage?.('resolve');
         resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
-            bm ? await bellRows(true) : undefined);
+            bm ? await fileExport?.bellRows() : undefined);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
         if (resolved?.d == null) resolved = null;
         if (!resolved) {
@@ -595,7 +595,8 @@ export async function handleMessage(message, ctx, journal) {
         await checkpoint('today.read');
         try {
             parts = await todayMessages(chatId, { trace,
-                readTree: () => readGedcom(chatId, deadline, { ...journal, checkpoint }, 'today', false, true, trace) });
+                readEvents: (mmdd, visit) => scanAnniversaries(chatId, deadline, mmdd, visit,
+                    { journal: { checkpoint }, tracePage: trace }) });
         }
         catch (error) {
             journal.error(null, error);
@@ -634,13 +635,12 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const chatId = message.chat.id;
     const local = ctx?.local;
     const fileExport = ctx?.fileExport;
-    const bellRows = focused => fileExport?.bellRows(focused);
     const report = text => api.sendMessage({ chat_id: chatId, text,
         ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
     if (format === 'bell') {
         const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
         try {
-        const source = await bellRows(Boolean(resolved));
+        const source = resolved ? await fileExport?.bellRows() : undefined;
         if (source) await journal.checkpoint('export.bell.render');
         if (resolved) {
             const rec = resolved;
@@ -669,7 +669,8 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         }
         // как у 🔔 чата: список «от сегодня» одним сообщением — что не
         // влезает, отрезаем (целые строки)
-        const list = await upcomingText(chatId, false, mmddToday(), source);
+        const mmdd = mmddToday();
+        const list = fileExport ? await fileExport.bellText(mmdd) : await upcomingText(chatId, false, mmdd);
         fileExport?.bellCheck();
         const shownList = cutLines(list || "", 4000);
         await finish(shownList || "Событий нет");

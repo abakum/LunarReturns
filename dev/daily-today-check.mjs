@@ -250,9 +250,10 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-07T07:23:00Z') });
     const chatId = -212, count = 5119;
     await db.insert(indi).values(Array.from({ length: count }, (_, i) => ({ chatId, xref: `I${i + 1}`,
-        name: i === count - 1 ? 'LastBirthday' : `Fixture ${i}`, birtD: i === count - 1 ? '1980-01-07' : '1980-08-01',
+        name: i === count - 1 ? 'LastBirthday' : `Fixture ${i}`, birtD: i === count - 1 ? '1980-01-07' : i === 0 ? '1980-08-01' : '1900-01-01',
         note: '😀Ё"\n'.repeat(32) }))).run();
     await db.insert(indi).values({ chatId, xref: 'spouse', name: 'DatelessSpouse' }).run();
+    await db.insert(indi).values({ chatId, xref: 'old', name: 'OldBirthday', birtD: '1899-12-26' }).run();
     await db.insert(fam).values(Array.from({ length: 1762 }, (_, i) => ({ chatId, xref: `F${i}`,
         husb: `I${count}`, wife: 'spouse', ...(i >= 1760 ? { marrD: '2010-01-07' } : {}) }))).run();
     const select = db.select.bind(db), all = db.all.bind(db), pages = [];
@@ -264,11 +265,13 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
         } };
     });
     t.mock.method(db, 'all', async (sql, args) => {
-        const table = / FROM (indi|fam|chil|edges) WHERE /.exec(sql)?.[1];
+        const table = / FROM (indi|fam|chil|edges)\b/.exec(sql)?.[1];
         if (table) {
             assert.ok(['indi', 'fam'].includes(table));
             assert.equal(args[':chat'], chatId);
-            assert.match(sql, /id>:after ORDER BY id LIMIT :size$/);
+            assert.match(sql, /id>:after AND (?:fam\.marr_d|birt_d) IS NOT NULL AND \(.+substr\(.+\)=:mmdd\) ORDER BY (?:fam\.)?id LIMIT :size$/);
+            assert.equal(args[':mmdd'], '01-07');
+            if (table === 'fam') assert.match(sql, /LEFT JOIN indi h ON h\.chat_id=fam\.chat_id AND h\.xref=fam\.husb/);
             assert.doesNotMatch(sql, /json_array| OVER \(/i);
             pages.push({ table, ...args });
             const accepted = table === 'indi' ? 1024 : 2048;
@@ -290,22 +293,24 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
         return { message_id: output.length };
     }, () => message({ chat: { id: chatId, type: 'supergroup' }, from: { id: 1 }, message_id: 43,
         message_thread_id: 42, text: '/today' }, { update: { update_id: 543 } }));
-    assert.equal(output.length, 3, 'birthday, deduplicated wedding and summary');
+    assert.equal(output.length, 4, 'birthdays in both calendar styles, deduplicated wedding and summary');
     assert.match(output[0], /LastBirthday 1980-01-07/);
-    assert.match(output[1], /LastBirthday\+DatelessSpouse 2010-01-07/);
-    assert.match(output[2], /Сейчас 2030-01-07 10:23/);
+    assert.match(output[1], /OldBirthday/);
+    assert.match(output[2], /LastBirthday\+DatelessSpouse 2010-01-07/);
+    assert.match(output[3], /Сейчас 2030-01-07 10:23/);
     const peopleReads = pages.filter(page => page.table === 'indi');
     assert.deepEqual(peopleReads.slice(0, 2).map(page => [page[':size'], page[':after']]), [[2048, 0], [1024, 0]]);
     assert.ok(peopleReads.at(-1)[':after'] > 0);
     const familyReads = pages.filter(page => page.table === 'fam');
     assert.deepEqual(familyReads.map(page => page[':size']), [2048]);
     const entry = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
-    assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.snapshot persons=5120 families=1762[\s\S]*today\.read\.match[\s\S]*today\.render/);
+    assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.match[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.render/);
+    assert.doesNotMatch(entry.content, /today\.snapshot/);
     assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=2048 resize next_limit=1024 sql_ms=\d+/);
     assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=1024 ok rows=1024 next_after=\d+ sql_ms=\d+/);
-    assert.match(entry.content, /today\.read\.indi\.done pages=6 rows=5120 ms=\d+/);
-    assert.match(entry.content, /today\.read\.fam\.done pages=1 rows=1762 ms=\d+/);
-    assert.match(entry.content, /today\.read\.match\.done candidates=\d+ anniversaries=2 ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.done pages=5 rows=5119 ms=\d+/);
+    assert.match(entry.content, /today\.read\.fam\.done pages=1 rows=2 ms=\d+/);
+    assert.match(entry.content, /today\.read\.match\.done candidates=5120 anniversaries=3 scan_ms=\d+/);
 });
 
 test('shared tree reads stop when the platform rejects even one row', async t => {

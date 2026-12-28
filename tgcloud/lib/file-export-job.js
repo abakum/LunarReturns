@@ -10,6 +10,7 @@ import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
 import { ambiguousExportPublication, appendExportRecords, emptyButtons, exportPublicationRetryAt, GedcomDeadline, gedcomBudget,
     guardGedcom, readExportRecords, readGedcom, writeExportPart } from './gedcom-job.js';
+import { streamBell } from './event-stream.js';
 import { importBlocksEdit } from './import-task-state.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
@@ -404,9 +405,14 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             return [undefined, { records, filename: 'Древо чата.' + format, type: csv ? 'text/csv' : 'text/plain' }];
         };
         let bellSource;
-        const bellRows = (focused = false) => bellSource ??= readGedcom(chatId, deadline, journal, 'export.bell', focused, !focused);
+        const bellRows = () => bellSource ??= readGedcom(chatId, deadline, journal, 'export.bell', true);
+        const bellText = async mmdd => {
+            const text = await streamBell(chatId, deadline, mmdd, journal);
+            await journal.checkpoint('export.bell.render');
+            return text;
+        };
         const bellCheck = () => guardGedcom(deadline);
-        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellCheck,
+        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
             focus: state.focus,
             file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
         await refresh();

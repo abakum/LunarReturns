@@ -203,12 +203,16 @@ function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels) {
 // byFullDate=false — круговой порядок «от сегодня» (как religiousYear),
 // true — все по полной дате ГГГГ-ММ-ДД (подтверждение удаления);
 // depth — бюджет браковых шагов kinLabel (= радиус списка, дефолт 2)
-function sortEvents(rows, byFullDate, mmddToday) {
+function eventSortKey(byFullDate, mmddToday) {
     const fullKey = r => newStyleDate(r.d) + " " + (r.h !== undefined ? String(r.h).padStart(2, "0") + String(r.m ?? 0).padStart(2, "0") : "");
     const cum = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     const dayIdx = d => cum[Number(d.slice(5, 7)) - 1] + Number(d.slice(8)) - 1;
     const nowIdx = mmddToday ? cum[Number(mmddToday.slice(0, 2)) - 1] + Number(mmddToday.slice(3)) - 1 : 0;
-    const key = byFullDate ? fullKey : r => String((dayIdx(newStyleDate(r.d)) - nowIdx + 365) % 365).padStart(3, "0") + " " + fullKey(r);
+    return byFullDate ? fullKey : r => String((dayIdx(newStyleDate(r.d)) - nowIdx + 365) % 365).padStart(3, "0") + " " + fullKey(r);
+}
+
+function sortEvents(rows, byFullDate, mmddToday) {
+    const key = eventSortKey(byFullDate, mmddToday);
     return rows.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
 }
 
@@ -398,13 +402,14 @@ function focusSearch(persons, weddings, pairs, spousePairs, key, query, chain, r
 // true — все события по полной дате ГГГГ-ММ-ДД (подтверждение удаления),
 // примерные остаются. Текущая дата — явно (mmddNow «ММ-ДД»), без
 // чтения времени внутри
-function eventListText(rows, byFullDate = false, mmddNow = "") {
-    const map = rs => rs
-        .map(r => r.n + " " + eventDate(r.d, r.abt || r.mabt || 0)
+function eventListLine(r) {
+    return r.n + " " + eventDate(r.d, r.abt || r.mabt || 0)
             + (r.dd !== undefined ? " " + eventDate(r.dd, r.dabt || 0) : "")
-            + (r.h !== undefined ? " " + String(r.h).padStart(2, "0") + ":" + String(r.m).padStart(2, "0") : ""))
-        .join("\n");
-    return map(sortEvents(eventRows(rows, byFullDate), byFullDate, mmddNow));
+            + (r.h !== undefined ? " " + String(r.h).padStart(2, "0") + ":" + String(r.m).padStart(2, "0") : "");
+}
+
+function eventListText(rows, byFullDate = false, mmddNow = "") {
+    return sortEvents(eventRows(rows, byFullDate), byFullDate, mmddNow).map(eventListLine).join("\n");
 }
 
 // GEDCOM 5.5.1 по чату — выгрузка древа: INDI из персон (плюс заглушки-
@@ -482,4 +487,4 @@ function gedcomBacklinks(fams, adoptedOf) {
     return { personLinks, stubLinks };
 }
 
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, famsByGenerations, gedcomBacklinks };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListLine, eventSortKey, famsByGenerations, gedcomBacklinks };

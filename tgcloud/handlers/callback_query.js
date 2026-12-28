@@ -376,7 +376,7 @@ export async function handleCallback(cq, ctx, journal) {
         if (focused) {
             const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : fileExport?.focus;
             if (row && !isDatelessView(row)) {
-                const source = format === 'bell' ? await fileExport?.bellRows(true) : null;
+                const source = format === 'bell' ? await fileExport?.bellRows() : null;
                 rec = selected ?? (source ? (await personRows(chatId, source)).find(p => p.n + ' ' + p.d === row.pkey)
                     : await recordOf(chatId, row.pkey));
                 radius = row.radius;
@@ -457,9 +457,8 @@ export async function handleCallback(cq, ctx, journal) {
         // переключения тапом; список начинается с сегодня — что не влезает
         // в сообщение, просто отрезаем
         // список событий: круговой порядок «от сегодня» (как religiousYear)
-        const source = await fileExport?.bellRows();
-        if (source) await journal.checkpoint('export.bell.render');
-        const list = await upcomingText(chatId, false, mmddToday(), source);
+        const mmdd = mmddToday();
+        const list = fileExport ? await fileExport.bellText(mmdd) : await upcomingText(chatId, false, mmdd);
         fileExport?.bellCheck();
         const showBell = (text, markup) => fileExport
             ? fileExport.publishText(cq.message.message_id, editWorkText, chatId, cq.message.message_id, text, markup)
@@ -707,7 +706,7 @@ export async function handleCallback(cq, ctx, journal) {
     if (/^foc[1-5]$/.test(data) || data === "focbell" || data === "foctree" || data === "focflat") {
         const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : await fvOf();
         if (!row || isDatelessView(row)) { await answer("сообщение устарело — ответьте «/» на триггер заново"); return; }
-        const source = data === 'focbell' ? await fileExport?.bellRows(true) : undefined;
+        const source = data === 'focbell' ? await fileExport?.bellRows() : undefined;
         const people = source && await personRows(chatId, source);
         const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey) : await recordOf(chatId, row.pkey));
         if (!rec) { await answer("персона не найдена"); return; }
