@@ -209,7 +209,7 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
         });
         await post(-209, 40, text);
         t.mock.restoreAll();
-        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=256 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
+        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=1024 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
         assert.doesNotMatch(await log(-209), /private row/);
         assert.equal(calls.at(-1).text, 'Не удалось подготовить сводку /today.');
         assert.equal(calls.at(-1).message_thread_id, 42);
@@ -269,13 +269,14 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
             assert.equal(args[':chat'], chatId);
             assert.match(sql, /id>:after ORDER BY id LIMIT :size/);
             pages.push({ table, ...args });
-            const number = pages.filter(page => page.table === table && page[':size'] <= 128).length;
-            if (number === 1 || number === 5) {
+            const accepted = table === 'indi' ? 128 : 1024;
+            const number = pages.filter(page => page.table === table && page[':size'] <= accepted).length;
+            if (args[':size'] === accepted && (number === 1 || number === 5)) {
                 const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
-                assert.ok(row.content.includes(`today.read.${table}.page number=${number} after=${args[':after']} limit=128 start`),
+                assert.ok(row.content.includes(`today.read.${table}.page number=${number} after=${args[':after']} limit=${accepted} start`),
                     'Checkpoint must be persisted before the page query');
             }
-            if (args[':size'] > 128) throw new Error('SQLITE_TOOBIG page');
+            if (args[':size'] > accepted) throw new Error('SQLITE_TOOBIG page');
         }
         return all(sql, args);
     });
@@ -291,16 +292,18 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
     assert.match(output[0], /LastBirthday 1980-01-07/);
     assert.match(output[1], /LastBirthday\+DatelessSpouse 2010-01-07/);
     assert.match(output[2], /Сейчас 2030-01-07 10:23/);
-    for (const table of ['indi', 'fam']) {
-        const reads = pages.filter(page => page.table === table);
-        assert.deepEqual(reads.slice(0, 2).map(page => page[':size']), [256, 128]);
-        assert.ok(reads.at(-1)[':after'] > 0);
-    }
+    const peopleReads = pages.filter(page => page.table === 'indi');
+    assert.deepEqual(peopleReads.slice(0, 4).map(page => [page[':size'], page[':after']]), [[1024, 0], [512, 0], [256, 0], [128, 0]]);
+    assert.ok(peopleReads.at(-1)[':after'] > 0);
+    const familyReads = pages.filter(page => page.table === 'fam');
+    assert.deepEqual(familyReads.map(page => page[':size']), [1024, 1024]);
+    assert.ok(familyReads[1][':after'] > 0);
     const entry = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
     assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.snapshot persons=5120 families=1762[\s\S]*today\.read\.match[\s\S]*today\.render/);
+    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=1024 resize next_limit=512 sql_ms=\d+/);
     assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=256 resize next_limit=128 sql_ms=\d+/);
     assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=128 ok rows=128 next_after=\d+ sql_ms=\d+/);
     assert.match(entry.content, /today\.read\.indi\.done pages=41 rows=5120 ms=\d+/);
-    assert.match(entry.content, /today\.read\.fam\.done pages=14 rows=1762 ms=\d+/);
+    assert.match(entry.content, /today\.read\.fam\.done pages=2 rows=1762 ms=\d+/);
     assert.match(entry.content, /today\.read\.match\.done candidates=\d+ anniversaries=2 ms=\d+/);
 });

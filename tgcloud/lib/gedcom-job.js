@@ -24,7 +24,8 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false, tracePage) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false,
+    { pageSize = 256, tracePage } = {}) {
     const rows = {};
     for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
         if (eventOnly && kind === 'children') continue;
@@ -34,7 +35,7 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
         const list = rows[kind] = [];
         // Use bounded reads; the chat gate excludes writes until this operation ends.
         const tableStarted = tracePage && Date.now();
-        let size = 256;
+        let size = pageSize;
         for (let after = 0, number = 1;;) {
             guardGedcom(deadline);
             const label = tracePage && `${stageTable}.page number=${number} after=${after} limit=${size}`;
