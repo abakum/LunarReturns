@@ -101,7 +101,7 @@ if (process.argv[2] === '--run-bundle') {
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     const activeGates = async () => (await db.all('SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now', { ':now': Date.now() }))[0].n;
     if (filePanels) {
-        const { gedExportPart, indi, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { gedExportPart, indi, fam, chil, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const readLog = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
         const media = [], panelsByLabel = new Map(), edits = [], toasts = [], deletes = [], sentPanels = [];
@@ -149,7 +149,7 @@ if (process.argv[2] === '--run-bundle') {
                     assert.equal(params.media.caption, '🧬 Резерв прежнего древа');
                     return { message_id: params.message_id };
                 }
-                if (doc.filename.endsWith('.ged')) assert.equal(params.media.caption, undefined);
+                if (doc.filename === 'Древо чата.ged') assert.equal(params.media.caption, undefined);
                 if (/^Древо чата\.ged\.(?:txt|csv)$/.test(doc.filename)) assert.equal(params.media.caption, undefined);
                 const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
                 assert.ok(panel);
@@ -227,6 +227,54 @@ if (process.argv[2] === '--run-bundle') {
             await click(88, 'export:html');
             await drain();
             assert.deepEqual(media.slice(count).map(file => file.name).sort(), ['Древо чата.ged', 'Древо чата.html']);
+
+            const addressed = edits.length;
+            await submit('/bell Анна 1970-01');
+            assert.equal(edits.length, addressed, 'Addressed Bell is resolved only inside the queued task');
+            await drain();
+            assert.match(edits.at(-1)?.text, /^1 Анна 1970-01-07/);
+            await submit('/gedcom2 Анна 1970-01-07');
+            await drain();
+            assert.match(media.at(-1).name, /\.ged$/);
+            assert.match(new TextDecoder().decode(media.at(-1).bytes), /1 NAME Анна/);
+            const unknown = media.length;
+            await submit('/csv Нет 2000-01-07');
+            await drain();
+            assert.equal(media.length, unknown);
+            assert.equal(sentPanels.at(-1)?.params.text, 'Ничего не найдено');
+            assert.equal(sentPanels.at(-1)?.params.message_thread_id, 42);
+
+            const date = { ts: Date.now(), radius: 1, chatId: chat.id };
+            const dated = 901, dateless = 902;
+            await db.insert(indi).values({ chatId: chat.id, xref: 'IWB', name: 'Бездатный' }).run();
+            const root = await db.select().from(indi).where(eq(indi.chatId, chat.id), eq(indi.name, 'Анна')).get();
+            const child = await db.select().from(indi).where(eq(indi.chatId, chat.id), eq(indi.name, 'Борис')).get();
+            const stub = await db.select().from(indi).where(eq(indi.chatId, chat.id), eq(indi.xref, 'IWB')).get();
+            await db.insert(fam).values({ chatId: chat.id, xref: 'FWB', husb: stub.xref, wife: root.xref, marrD: '1995-01-07' }).run();
+            await db.insert(chil).values({ chatId: chat.id, fam: 'FWB', indi: child.xref }).run();
+            await db.insert(focusView).values([{ ...date, messageId: dated, pkey: 'Анна 1970-01-07' },
+                { ...date, messageId: dateless, pkey: 'dateless:' + JSON.stringify([stub.xref, stub.id, stub.name]) }]).run();
+            await click(dated, 'focbell');
+            await click(dateless, 'dateless:bell');
+            assert.equal(pendingTasks.length, 2);
+            await drain();
+            assert.match(edits.findLast(edit => edit.message_id === dated)?.text, /^1 Анна 1970-01-07/);
+            assert.match(edits.findLast(edit => edit.message_id === dateless)?.text, /Бездатный[\s\S]+Борис/);
+            await submit('/csv Бездатный+Анна 1995-01');
+            await drain();
+            assert.match(media.at(-1).name, /\.ged\.csv$/);
+            assert.match(new TextDecoder().decode(media.at(-1).bytes), /Борис/);
+            const links = edits.length;
+            await submit('/links Бездатный+Анна 1995-01');
+            await drain();
+            assert.ok(edits.slice(links).some(edit => /Борис/.test(edit.text)));
+            for (const format of ['html', 'epub', 'pdf']) {
+                const files = media.length;
+                await submit(`/${format}1 Бездатный+Анна 1995-01`);
+                await drain();
+                assert.equal(media.length, files + 1, `Upload addressed ${format} from a family`);
+                assert.ok(media.at(-1).name.endsWith('.' + format));
+            }
 
             await submit('', { document: documents[0] });
             const importSource = id - 1, importPanel = id;

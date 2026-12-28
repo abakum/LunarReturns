@@ -11,6 +11,7 @@ import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
 import { ambiguousExportPublication, appendExportRecords, emptyButtons, exportPublicationRetryAt, GedcomDeadline, gedcomBudget,
     guardGedcom, readExportRecords, readGedcom, writeExportPart } from './gedcom-job.js';
 import { streamBell } from './event-stream.js';
+import { addressedEvents, eventAt, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
 import { importBlocksEdit } from './import-task-state.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
@@ -373,8 +374,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             const snapshot = branch?.snapshot ?? flatRowsFrom(rows);
             await journal.checkpoint('export.flat.render');
             const xref = branch.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === branch)?.key;
-            if (xref == null) return '';
-            const text = await branchFlatText(chatId, { xref, snapshot, pairs: branch.pairs,
+            if (xref == null && branch.familyXref == null) return '';
+            const text = await branchFlatText(chatId, { xref, familyXref: branch.familyXref, snapshot, pairs: branch.pairs,
                 kids: needsEdges ? await edgeKids(chatId, rows.people, rows.edges) : undefined });
             guardGedcom(deadline);
             journal.step(`export.flat.rendered chars=${text.length}`);
@@ -412,7 +413,13 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             return text;
         };
         const bellCheck = () => guardGedcom(deadline);
+        const bounds = { deadline, journal };
         await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
+            addressedEvents: (chat, target) => addressedEvents(chat, target, bounds),
+            focusEventAt: eventAt,
+            familyFocusSelection: (chat, fx, radius) => familyFocusSelection(chat, fx, radius, bounds),
+            focusSelection: (chat, key, radius) => focusSelection(chat, key, radius, bounds),
+            focusBell: (chat, key, radius, opts) => focusBell(chat, key, radius, { ...opts, ...bounds }),
             focus: state.focus,
             file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
         await refresh();

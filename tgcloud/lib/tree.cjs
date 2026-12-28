@@ -229,20 +229,31 @@ function eventRows(rows, byFullDate) {
     return byFullDate ? rows : rows.filter(isExactEvent);
 }
 
-function focusListText(items, keys, key, pairs, spousePairs, sexOf, byFullDate = false, mmddToday = "", depth = 2, chain, rowKey) {
+function focusListFormat(keys, key, pairs, spousePairs, sexOf, depth, chain, rowKey) {
     const set = new Set(keys);
-    const map = rs => rs
-        .map(r => r.n + " " + eventDate(r.d, r.abt || r.mabt || 0)
+    const names = rowKey ? null : new Set([...set].map(k => k.slice(0, -11)));
+    const contains = r => rowKey ? (r.members?.every(x => set.has(x)) ?? set.has(rowKey(r)))
+        : set.has(r.n + " " + r.d) || (r.n.includes("+") && r.n.split("+").every(n => names.has(n)));
+    const render = r => r.n + " " + eventDate(r.d, r.abt || r.mabt || 0)
             + (r.dd ? " " + eventDate(r.dd, r.dabt || 0) : "")
             + (r.h !== undefined ? " " + String(r.h).padStart(2, "0") + ":" + String(r.m).padStart(2, "0") : "")
             + (() => {
                 const to = rowKey ? rowKey(r) : r.n + " " + r.d;
                 const l = to == null ? "" : kinLabel(pairs, spousePairs, sexOf, key, to, depth, chain);
                 return l ? " " + l : "";
-            })())
-        .join("\n");
-    return map(sortEvents(eventRows(items, byFullDate).filter(r => rowKey ? (r.members?.every(x => set.has(x)) ?? set.has(rowKey(r)))
-        : set.has(r.n + " " + r.d) || (r.n.includes("+") && focusHasPair(r.n, keys))), byFullDate, mmddToday));
+            })();
+    return { contains, render };
+}
+
+function focusListText(items, keys, key, pairs, spousePairs, sexOf, byFullDate = false, mmddToday = "", depth = 2, chain, rowKey) {
+    const { contains, render } = focusListFormat(keys, key, pairs, spousePairs, sexOf, depth, chain, rowKey);
+    return sortEvents(eventRows(items, byFullDate).filter(contains), byFullDate, mmddToday).map(render).join("\n");
+}
+
+function focusEventPrefix(keys, key, pairs, spouses, sexOf, mmdd, depth, chain, budget, rowKey) {
+    const { contains, render } = focusListFormat(keys, key, pairs, spouses, sexOf, depth, chain, rowKey);
+    const prefix = eventListPrefix(mmdd, Math.max(0, budget), render);
+    return Object.assign(prefix, { contains });
 }
 
 // A weight of one denotes the chain alphabet; larger weights are short labels.
@@ -412,7 +423,7 @@ function eventListText(rows, byFullDate = false, mmddNow = "") {
     return sortEvents(eventRows(rows, byFullDate), byFullDate, mmddNow).map(eventListLine).join("\n");
 }
 
-function eventListPrefix(mmdd, budget = 4000) {
+function eventListPrefix(mmdd, budget = 4000, render = eventListLine) {
     const keyOf = eventSortKey(false, mmdd), prefix = [];
     let length = 0;
     return {
@@ -420,7 +431,7 @@ function eventListPrefix(mmdd, budget = 4000) {
             if (!isExactEvent(event)) return;
             const key = keyOf(event);
             if (length > budget && key >= prefix.at(-1).key) return;
-            const text = eventListLine(event).slice(0, budget + 1);
+            const text = render(event).slice(0, budget + 1);
             let low = 0, high = prefix.length;
             // Preserve the stable order of ties and the first line that cannot fit.
             while (low < high) {
@@ -512,4 +523,4 @@ function gedcomBacklinks(fams, adoptedOf) {
     return { personLinks, stubLinks };
 }
 
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, focusEventPrefix, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };

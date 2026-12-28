@@ -35,15 +35,16 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
     return rows;
 }
 
-export async function* readTreePages(chatId, deadline, table, fields, { journal, stage, tracePage, joins = '', extra = '', filter = '', params = {} } = {}) {
+export async function* readTreePages(chatId, deadline, table, fields, { journal, stage, tracePage, joins = '', extra = '', filter = '', params = {},
+    cursor = 0, pageRows = treeReadPageRows, pageNumber = 1, onPage } = {}) {
     const stageTable = `${stage}.read.${table}`;
     if (journal) await journal.checkpoint(stageTable);
     const qualifier = joins ? `${table}.` : '';
     const columns = fields.split(' ').map(name => `${qualifier}${name.replace(/[A-Z]/g, c => '_' + c.toLowerCase())} AS ${name}`).join(',');
     const query = `SELECT ${columns}${extra} FROM ${table}${joins} WHERE ${qualifier}chat_id=:chat AND ${qualifier}id>:after${filter} ORDER BY ${qualifier}id LIMIT :size`;
     const tableStarted = tracePage && Date.now();
-    let size = treeReadPageRows, count = 0;
-    for (let after = 0, number = 1;;) {
+    let size = pageRows, count = 0;
+    for (let after = cursor, number = pageNumber;;) {
         guardGedcom(deadline);
         const label = tracePage && `${stageTable}.page number=${number} after=${after} limit=${size}`;
         if (tracePage) {
@@ -62,11 +63,13 @@ export async function* readTreePages(chatId, deadline, table, fields, { journal,
         after = page.at(-1)?.id ?? after;
         count += page.length;
         if (tracePage) await tracePage(`${label} ok rows=${page.length} next_after=${after} sql_ms=${Date.now() - started}`, false);
-        yield page;
+        onPage?.({ after, size, done: page.length < size });
         if (page.length < size) {
             if (tracePage) await tracePage(`${stageTable}.done pages=${number} rows=${count} ms=${Date.now() - tableStarted}`, false);
+            yield page;
             return;
         }
+        yield page;
         number++;
     }
 }

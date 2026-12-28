@@ -1,6 +1,7 @@
 import { api, db } from 'sdk';
 import { acquireExportGate, readExportGate } from './chat-gate.js';
 import { emptyButtons, gedcomBudget } from './gedcom-job.js';
+import { appendRuntimeLog } from './runtime-journal.js';
 
 const interrupted = 'Выгрузка прервана. Повторите команду';
 const unconfirmed = 'Не удалось подтвердить публикацию результата выгрузки. Проверьте сообщения чата перед повтором.';
@@ -15,7 +16,7 @@ export const ownsExport = (state, id, step, attempt, lifecycle) => state.exportW
 export async function createExport(chatId, id, state) {
     const notBefore = Date.now();
     return acquireExportGate(chatId, id, { ...state, exportWatchdog: 1, chatId, id, attempt: token(), step: 0,
-        lifecycle: 'queued', notBefore, text: interrupted }, notBefore + queueMs);
+        lifecycle: 'queued', notBefore, text: state.text ?? interrupted }, notBefore + queueMs);
 }
 
 export async function changeExport(row, state, expires = row.expires, active = true) {
@@ -58,12 +59,12 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
     if (!['queued', 'running'].includes(state.lifecycle)) return null;
     const files = Object.values(state.files ?? {});
     if (['sending', 'unconfirmed'].includes(state.textPublication) || state.publishing || files.some(file => ['publishing', 'unconfirmed'].includes(file.phase))) {
-        text = unconfirmed;
+        text = state.status === 'today' ? 'Не удалось подтвердить отправку сводки /today. Проверьте сообщения чата перед повтором.' : unconfirmed;
         if (finalStatus === 'done') finalStatus = 'failed';
     }
     if (expired && !text && (state.confirmed || state.textPublication === 'done' && !files.length ||
         state.phase === 'publish' && files.some(file => file.confirmed) && files.every(file => ['done', 'cancelled'].includes(file.phase)))) {
-        text = 'Выгрузка опубликована.';
+        text = state.status === 'today' ? undefined : 'Выгрузка опубликована.';
         finalStatus = 'done';
     }
     const panelIds = [state.panelId, state.parent, ...files.map(file => file.panel)].filter(Number.isSafeInteger);
@@ -73,10 +74,12 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
     const started = expired || deadline <= Date.now() ? 0 : Date.now() + runningMs;
     const claimed = await changeExport(row, { chatId, id, step, attempt, threadId, status, exportWatchdog,
         lifecycle: 'cleanup_pending', finalStatus, panels, replyTo: panels[0] ?? panelIds[0] ?? state.resultPanel,
-        text: text ?? (expired ? state.text ?? interrupted : undefined),
+        text: text ?? (expired && !(state.status === 'today' && finalStatus === 'done') ? state.text ?? interrupted : undefined),
         ...(started && { cleanupLease: started }) }, 0, !expired);
     if (!claimed) return null;
-    journal.step(`tree.RO.clear operation=${status === 'export' ? 'gedcom' : 'export-files'} id=${id}${expired ? ` watchdog=${state.lifecycle} step=${step}` : ''}`);
+    const line = `tree.RO.clear operation=${status === 'export' ? 'gedcom' : status === 'today' ? 'today' : 'export-files'} id=${id}${expired ? ` watchdog=${state.lifecycle} step=${step}` : ''}`;
+    journal.step(line);
+    if (expired && status === 'today') await appendRuntimeLog(chatId, `${line}\n`).catch(error => journal.error('today.watchdog.log', error));
     if (started) await serviceExport(claimed, journal, deadline);
     return claimed;
 }

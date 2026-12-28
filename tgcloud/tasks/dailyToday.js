@@ -1,9 +1,11 @@
 import { api, BotApiError, db, InputFile, tasks } from 'sdk';
 import { TZ_MS } from '../lib/astro.cjs';
-import { splitText, stripHtml, todayParts } from '../lib/bot.js';
-import { acquireExportGate, releaseGate } from '../lib/chat-gate.js';
+import { getSettings, splitText, stripHtml } from '../lib/bot.js';
+import { todayCalendar } from '../lib/today.cjs';
+import { acquireExportGate, readExportGate, releaseGate } from '../lib/chat-gate.js';
+import { changeExport } from '../lib/export-watchdog.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
-import { scanAnniversaries } from '../lib/event-stream.js';
+import { collectTodayPage } from '../lib/today-collection.js';
 
 const DAY = 86400000, LEASE = 18000, PAGE = 6, PARTS = 4;
 const name = 'dailyToday';
@@ -15,6 +17,8 @@ const live = (day, ms) => /^\d{4}-\d{2}-\d{2}$/.test(day) && tickAt(day) <= ms &
 const key = (day, chatId) => ({ ':day': day, ':chat': chatId });
 const work = `INSERT INTO daily_today_work (day,chat_id,step,wake_at,cursor) VALUES (:day,:chat,0,:now,NULL)
     ON CONFLICT(day,chat_id) DO NOTHING`;
+const workOwner = `EXISTS (SELECT 1 FROM daily_today_work WHERE day=:day AND chat_id=:chat AND step=:step AND wake_at=:lease AND wake_at>:now)`;
+const readerOwner = `EXISTS (SELECT 1 FROM ged_export_job WHERE job_key=:reader AND progress=:progress AND expires>:now)`;
 
 async function enqueue(day, chatId, at = Date.now()) {
     if (at >= cutoff(day)) return;
@@ -56,6 +60,7 @@ export default async function dailyToday(input, ctx) {
             WHERE day=:day AND chat_id=:chat AND step=:step AND wake_at=:lease AND wake_at>:now`,
         { ...args, ':cursor': cursor, ':wake': wakeAt, ':step': step, ':lease': lease, ':now': Date.now() });
         if (saved.rowsAffected === 1 && wakeAt !== null) await enqueue(day, chatId, wakeAt);
+        return saved.rowsAffected === 1 && wakeAt !== null;
     };
 
     if (chatId === 0) {
@@ -82,40 +87,88 @@ export default async function dailyToday(input, ctx) {
         return;
     }
 
-    // The tree gate covers both the reads and publication. Hold it only for one bounded worker step.
-    const deliver = async includeTree => {
-        const { parts, bell } = await todayParts(chatId, new Date(tickAt(day) + TZ_MS), { automatic: true, includeTree,
-            readEvents: (mmdd, visit) => scanAnniversaries(chatId, Math.min(budget, cutoff(day)), mmdd, visit) });
-        parts.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-        let cursor = row.cursor, processed = 0;
-        for (const part of parts) {
-            if (cursor !== null && part.key <= cursor) continue;
-            if (processed >= PARTS || !current()) return { cursor, wake: Date.now() };
-            if (includeTree && await importBlocksEdit(chatId)) return { cursor, wake: Date.now() + 60000 };
-            const retryAt = await publish(day, chatId, part, step, lease, current);
-            if (retryAt !== null) return { cursor, wake: retryAt };
-            cursor = part.key;
-            processed++;
-        }
-        // An import does not disable calendar subscriptions. Preserve the tree cursor while sending
-        // the independently subscribed calendar part, then try anniversaries again after the lock clears.
-        return includeTree || !bell ? { cursor, wake: null } : { cursor: row.cursor, wake: Date.now() + 60000 };
-    };
-    const treeBusy = () => deliver(false);
+    const now = new Date(tickAt(day) + TZ_MS);
+    let reader, snapshotKey, keep = false;
+    const readerArgs = () => ({ ':reader': reader.key, ':progress': reader.progress, ':now': Date.now() });
     try {
-        const reader = await acquireExportGate(chatId, 'daily-today', { status: 'daily-today', day, step }, lease);
-        let result;
-        try { result = !reader || await importBlocksEdit(chatId) ? await treeBusy() : await deliver(true); }
-        finally { if (reader) await releaseGate(reader); }
-        const { cursor, wake } = result;
-        await advance(cursor, wake);
+        const settings = await getSettings(chatId);
+        const calendar = todayCalendar(now, settings);
+        const send = part => publish(day, chatId, part, step, lease, current);
+        const sendSummary = async () => send({ key: 'z:summary', render: calendar.render });
+        const previous = row.cursor?.startsWith('{') ? JSON.parse(row.cursor) : null;
+        const prior = await readExportGate(chatId, 'daily-today');
+        const priorState = JSON.parse(prior?.progress ?? '{}');
+        const same = previous && priorState.day === day && priorState.generation === previous.generation && priorState.step === row.step;
+        const generation = same && prior.expires > start ? previous.generation : step;
+        let progress = generation === step ? { generation, table: 'indi' } : previous;
+        const state = { status: 'daily-today', day, generation, step };
+        if (settings.bell) reader = generation === step ? await acquireExportGate(chatId, 'daily-today', state, lease)
+            : await changeExport(prior, state, lease);
+        if (!reader && same && (!settings.bell || prior.expires <= start)) await releaseGate(prior);
+        if (!reader || await importBlocksEdit(chatId)) {
+            const retryAt = calendar.digest ? await sendSummary() : null;
+            return await advance(null, retryAt ?? (settings.bell ? Date.now() + 60000 : null));
+        }
+        snapshotKey = `daily:${day}:${chatId}:${generation}`;
+        const queueNext = async (progress, at = Date.now()) => {
+            // Renew only when handing off durable progress; an isolate lost mid-step
+            // expires with its work lease and never resumes against a changed tree.
+            const renewed = await changeExport(reader, state, Math.min(cutoff(day), Math.max(lease, at + 60000)));
+            if (!renewed) return;
+            reader = renewed;
+            keep = await advance(JSON.stringify(progress), at);
+        };
+        if (progress.table !== 'publish') {
+            const owner = { sql: `${workOwner} AND ${readerOwner}`,
+                args: { ...args, ':step': step, ':lease': lease, ...readerArgs() } };
+            const page = await collectTodayPage(chatId, now, progress.table, progress, {
+                key: snapshotKey, owner, expires: cutoff(day), deadline: Math.min(budget, cutoff(day)),
+            });
+            progress = page.done ? { generation, table: progress.table === 'indi' ? 'fam' : 'publish' }
+                : { ...progress, ...page };
+            return await queueNext(progress);
+        }
+
+        // Select only keys here. Each body is fetched independently to bound the SDK response.
+        const parts = await db.all(`SELECT kind,seq,json_extract(content,'$.part') AS part FROM ged_export_part
+            WHERE job_key=:buffer AND json_extract(content,'$.text')<>'' AND json_extract(content,'$.part')>:after
+            ORDER BY part LIMIT :limit`, { ':buffer': snapshotKey, ':after': progress.part ?? '', ':limit': PARTS + 1 });
+        for (const { kind, seq, part } of parts.slice(0, PARTS)) {
+            if (!current()) return await queueNext(progress);
+            const [saved] = await db.all(`SELECT content FROM ged_export_part WHERE job_key=:buffer AND kind=:kind AND seq=:seq`,
+                { ':buffer': snapshotKey, ':kind': kind, ':seq': seq });
+            const retryAt = await publish(day, chatId, { key: part, render: () => JSON.parse(saved.content).text }, step, lease,
+                current, readerArgs());
+            if (retryAt !== null) {
+                if (retryAt <= Date.now()) return await queueNext(progress);
+                return await advance(null, retryAt); // Do not block writes while waiting for Telegram.
+            }
+            progress.part = part;
+        }
+        if (parts.length > PARTS) return await queueNext(progress);
+        const retryAt = progress.part || calendar.digest ? await sendSummary() : null;
+        if (retryAt !== null && retryAt <= Date.now()) return await queueNext(progress);
+        await advance(null, retryAt);
     } catch {
         console.warn('dailyToday chat failed', day, chatId);
-        await advance(row.cursor, Date.now() + 60000);
+        await advance(null, Date.now() + 60000);
+    } finally {
+        if (reader && !keep) {
+            try {
+                if (snapshotKey) {
+                    const cleanup = { ':buffer': snapshotKey, ...readerArgs() };
+                    const removed = await db.run(`DELETE FROM ged_export_part WHERE rowid IN (
+                        SELECT rowid FROM ged_export_part WHERE job_key=:buffer LIMIT 64) AND ${readerOwner}`, cleanup);
+                    // Large or interrupted collections are reaped independently.
+                    if (removed.rowsAffected === 64) await db.run(`UPDATE ged_export_part SET expires=:now
+                        WHERE job_key=:buffer AND ${readerOwner}`, cleanup);
+                }
+            } finally { await releaseGate(reader); }
+        }
     }
 }
 
-async function publish(day, chatId, { key: part, render }, step, lease, current) {
+async function publish(day, chatId, { key: part, render }, step, lease, current, reader) {
     const args = { ...key(day, chatId), ':part': part };
     const [mark] = await db.all(`SELECT status,attempt,retry_at AS retryAt FROM daily_today_delivery
         WHERE day=:day AND chat_id=:chat AND part=:part`, args);
@@ -128,11 +181,10 @@ async function publish(day, chatId, { key: part, render }, step, lease, current)
     if (!current()) return Date.now();
     // A stale worker cannot claim even a previously unseen part after losing the work lease.
     const claimed = await db.run(`INSERT INTO daily_today_delivery (day,chat_id,part,attempt,status)
-        SELECT :day,:chat,:part,:attempt,'sending' WHERE EXISTS (
-            SELECT 1 FROM daily_today_work WHERE day=:day AND chat_id=:chat AND step=:step AND wake_at=:lease AND wake_at>:now
-        ) ON CONFLICT(day,chat_id,part) DO UPDATE SET status='sending',attempt=:attempt,retry_at=NULL
+        SELECT :day,:chat,:part,:attempt,'sending' WHERE ${workOwner}${reader ? ` AND ${readerOwner}` : ''}
+        ON CONFLICT(day,chat_id,part) DO UPDATE SET status='sending',attempt=:attempt,retry_at=NULL
           WHERE daily_today_delivery.status='retry' AND daily_today_delivery.attempt=:attempt-1 AND daily_today_delivery.retry_at<=:now`,
-    { ...args, ':attempt': attempt, ':step': step, ':lease': lease, ':now': Date.now() });
+    { ...args, ...reader, ':attempt': attempt, ':step': step, ':lease': lease, ':now': Date.now() });
     if (claimed.rowsAffected !== 1) return Date.now();
     let status = 'unknown', retryAt = null, messageId = null;
     if (current()) try {
@@ -165,6 +217,9 @@ async function publish(day, chatId, { key: part, render }, step, lease, current)
 export async function sweepDailyToday(deadline = Date.now() + 8000) {
     const now = Date.now();
     if (now >= deadline) return;
+    await db.run(`DELETE FROM ged_export_part WHERE rowid IN (SELECT rowid FROM ged_export_part
+        WHERE job_key>='daily:' AND job_key<'daily;' AND expires<=:now LIMIT 64)`, { ':now': now });
+    if (Date.now() >= deadline) return;
     const oldest = dayAt(now - (now < tickAt(dayAt(now)) ? DAY : 0));
     for (const [table, columns] of [['daily_today_work', 'day,chat_id'], ['daily_today_delivery', 'day,chat_id,part']]) {
         if (Date.now() >= deadline) return;

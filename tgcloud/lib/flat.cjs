@@ -93,10 +93,12 @@ function treeReport(rep) {
 // печать, но ветвь НЕ продолжают — другие семьи супруга в ветвь не годятся;
 // extraKids — интерактивные связи (edges, «родитель→ребёнок»): потомки
 // героя/потомка/половин по связям тоже в ветви
-function subsetBranch(persons, fams, x, extraKids = null) {
-    const D = new Set([x]); // потомки (ветвь, расширение)
-    const inF = new Set();  // индексы включённых fams
-    let frontier = [x];
+function subsetBranch(persons, fams, x, extraKids = null, familyXref) {
+    const at = familyXref == null ? -1 : fams.findIndex(f => f.xref === familyXref);
+    if (familyXref != null && at < 0) return [[], []];
+    const inF = new Set(at < 0 ? [] : [at]);
+    let frontier = at < 0 ? [x] : [...fams[at].children];
+    const D = new Set(frontier); // потомки (ветвь, расширение)
     const byKey = new Map(persons.map(p => [p.key, p]));
     while (frontier.length) {
         const nf = [];
@@ -500,7 +502,12 @@ function datelessFocusList([persons, families], scope, xref, radius, mmddToday, 
 }
 
 function datelessSearchLine([persons, families], xref) {
-    return personSearchLines([persons, families], [xref])[0] ?? '';
+    let hit;
+    for (const { person, prefix, text } of flatTreeRecords(persons, families, true, true)) {
+        if (person?.key !== xref) continue;
+        if (prefix || hit === undefined) hit = prefix + text;
+    }
+    return hit ?? '';
 }
 
 function personSearchLines([persons, families], xrefs) {

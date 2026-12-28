@@ -2,9 +2,9 @@
 import { db, api, BotApiError } from 'sdk';
 import { and, eq, or, inArray, sql } from 'sdk/db';
 import { indi, fam, chil, edges, settings, focusView } from '../schema.js';
-import { TZ_MS, mskToday, nowText } from './astro.cjs';
+import { TZ_MS, mskToday } from './astro.cjs';
 import { kinLabel, fynny } from './kinship.cjs';
-import { religiousDigest } from './religion.cjs';
+import { todayCalendar } from './today.cjs';
 import { mainLayout, focusLayout } from './menu-layout.cjs';
 export { focusMarkupState } from './menu-layout.cjs';
 import { normalizeSettings, settingPatch } from './settings.cjs';
@@ -1183,7 +1183,7 @@ export async function todayParts(chatId, now, { automatic = false, includeTree =
         const matchStarted = trace && Date.now();
         const add = r => parts.push({
             key: r.fx ? 'w:' + r.fx : 'p:' + r.xref,
-            render: () => jubileeText(r, "", false, automatic ? now.getUTCFullYear() : undefined),
+            render: () => jubileeText(r, "", false, now.getUTCFullYear()),
         });
         let candidates;
         if (readEvents) candidates = await readEvents(mmdd, add);
@@ -1195,8 +1195,8 @@ export async function todayParts(chatId, now, { automatic = false, includeTree =
         }
         if (trace) await trace(`today.read.match.done candidates=${candidates} anniversaries=${parts.length} scan_ms=${Date.now() - matchStarted}`, false);
     }
-    const digest = religiousDigest(s, [now.getUTCFullYear(), now.getUTCMonth() + 1, now.getUTCDate()]);
-    if (!automatic || parts.length || digest) parts.push({ key: 'z:summary', render: () => nowText(now) + (digest ? "\n\n" + digest : "") });
+    const { digest, render } = todayCalendar(now, s);
+    if (!automatic || parts.length || digest) parts.push({ key: 'z:summary', render });
     return { parts, bell: s.bell };
 }
 
@@ -1679,14 +1679,16 @@ export async function edgeKids(chatId, rows = null, links = null) {
 // «-»×1/«=»×1; ввод/вывод симметричны
 export async function branchFlatText(chatId, key) {
     const [allPersons, allFams] = key?.snapshot ?? await flatRows(chatId);
-    const x = allPersons.find(p => key?.xref != null ? p.key === key.xref : p.name + " " + (p.d ?? "") === key)?.key;
+    const family = key?.familyXref && allFams.find(f => f.xref === key.familyXref);
+    const x = family ? family.hKey ?? family.wKey ?? family.children[0]
+        : allPersons.find(p => key?.xref != null ? p.key === key.xref : p.name + " " + (p.d ?? "") === key)?.key;
     if (x == null) return "";
     const kids = key?.kids ?? (key?.pairs ? new Map() : await edgeKids(chatId));
     if (key?.pairs) for (const [p, c] of key.pairs) {
         if (!kids.has(p)) kids.set(p, []);
         kids.get(p).push(c);
     }
-    const [picked, fams] = subsetBranch(allPersons, allFams, x, kids);
+    const [picked, fams] = subsetBranch(allPersons, allFams, x, kids, key?.familyXref);
     // герой — первой строкой росписи ветви (корень разбора): переставляем
     // его вперёд массива персон — корни flatTreeText визитуются
     // в порядке массива
@@ -1963,25 +1965,28 @@ export async function sendGedcom(chatId, keys, head, message, heroKey = null, he
         await trace?.('settings');
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref }, signal, progress);
-        const snapshot = s.hide ? keys?.snapshot ?? await flatRows(chatId, trace) : null;
-        if (snapshot) await trace?.('privacy');
-        const privacy = snapshot ? exportPrivacy(snapshot) : null;
+        const source = keys ? await fileExport?.readFlat() : undefined;
+        const snapshot = source ? flatRowsFrom(source) : s.hide ? keys?.snapshot ?? await flatRows(chatId, trace) : null;
+        if (s.hide && snapshot) await trace?.('privacy');
+        const privacy = s.hide && snapshot ? exportPrivacy(snapshot) : null;
         const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
-        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot, trace));
+        const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot, trace, source));
         await trace?.(`built bytes=${bytes.length}`);
         return [title, file(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' })];
     }, journal, trace, fileExport);
 }
 
-export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local, journal, fileExport) {
+export async function sendPdf(chatId, head, heroKey, radius, message, heroXref = null, local, journal, fileExport, keys) {
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
     return sendWorkDocument(chatId, message, 'pdf', async (signal, progress) => {
         const s = await getSettings(chatId);
-        if (local?.buildExport) return localExportDocument(local, 'pdf', chatId, s, { head, heroKey, heroXref, radius }, signal, progress);
-        const snapshot = await flatRows(chatId);
+        if (local?.buildExport) return localExportDocument(local, 'pdf', chatId, s, { head, heroKey, heroXref, radius, keys }, signal, progress);
+        const source = heroKey ? await fileExport?.readFlat(true) : undefined;
+        const snapshot = source ? flatRowsFrom(source) : await flatRows(chatId);
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
         const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
-        const chart = await exportChart(chatId, title, heroKey, radius, s, { snapshot, privacy, heroXref });
+        const chart = await exportChart(chatId, title, heroKey, radius, s,
+            { snapshot, privacy, heroXref, selector: keys, pairs: source?.edges.map(l => [l.parent, l.child]) });
         if (chart.error) throw chart.error;
         const pdf = await chart.renderPdf();
         return [title, file(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' })];
@@ -1990,7 +1995,7 @@ export async function sendPdf(chatId, head, heroKey, radius, message, heroXref =
 
 const exportChart = (chatId, head, heroKey, radius, s, options) => epubChart(async () => {
     // PDF and SVG use the same chart candidates; viewer GEDCOM uses the list keys.
-    const [pairs, families] = await Promise.all([linkPairs(chatId), famList(chatId, options.snapshot)]);
+    const [pairs, families] = await Promise.all([options.pairs ?? linkPairs(chatId), famList(chatId, options.snapshot)]);
     const spouses = families.filter(f => f.parents.length === 2).map(f => f.parents);
     const keys = options.selector ?? (heroKey ? focusKeys(pairs, heroKey, radius, spouses) : undefined);
     options.graph = { pairs, families, spouses };
@@ -2013,17 +2018,18 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, format, chatId, s,
             { keys, head, heroKey, heroXref, radius: parseInt(head, 10) || 1 }, signal, progress);
-        const snapshot = keys?.snapshot ?? await flatRows(chatId);
+        const source = heroKey && !keys?.snapshot ? await fileExport?.readFlat(true) : undefined;
+        const snapshot = keys?.snapshot ?? (source ? flatRowsFrom(source) : await flatRows(chatId));
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
         const selector = Array.isArray(keys?.xrefs) ? keys : null;
-        const options = { snapshot, privacy, selector, heroXref };
+        const options = { snapshot, privacy, selector, heroXref, pairs: source?.edges.map(l => [l.parent, l.child]) };
         const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
         const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
-        const g = await gedcomText(chatId, keys, privacy, snapshot);
+        const g = await gedcomText(chatId, keys, privacy, snapshot, undefined, source);
         checkEpubLimit(g, format.toUpperCase());
         const radius = parseInt(head, 10) || 1;
         const chart = await exportChart(chatId, title, heroKey, radius, s, options);
-        const documentFor = await exportViewer(chatId, g, publicKey, heroXref, radius, s, chart, options, fileExport?.file);
+        const documentFor = await exportViewer(chatId, g, publicKey, keys?.heroXref ?? heroXref, radius, s, chart, options, fileExport?.file);
         return [title, documentFor(format)];
     }, journal, undefined, fileExport);
 }
@@ -2505,10 +2511,11 @@ export function sendFlatDocument(chatId, key, head, message, local, journal, fil
             const snapshot = source ? flatRowsFrom(source) : await flatRows(chatId);
             const privacy = settings.hide ? exportPrivacy(snapshot) : null;
             const xref = key?.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === key)?.key;
-            const pack = key === null ? await chatFlatText(chatId, null, snapshot, privacy) : xref == null ? ''
-                : await branchFlatText(chatId, { xref, snapshot, privacy, ...(source && { kids: await edgeKids(chatId, source.people, source.edges) }) });
+            const pack = key === null ? await chatFlatText(chatId, null, snapshot, privacy) : xref == null && key?.familyXref == null ? ''
+                : await branchFlatText(chatId, { xref, familyXref: key?.familyXref, snapshot, privacy,
+                    ...(source && { kids: await edgeKids(chatId, source.people, source.edges) }) });
             if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) return [null, null, empty];
-            const title = privacy ? privacy.head(head, typeof key === 'string' ? key : null, key?.xref) : head;
+            const title = privacy ? privacy.head(head, typeof key === 'string' ? key : key?.heroKey, key?.xref ?? key?.familyXref) : head;
             return [title || undefined, makeFile({ name: fileBaseOf(title || 'Древо чата') + '.ged.csv',
                 type: 'text/csv', content: '\uFEFF' + packToCsv(pack) })];
         }

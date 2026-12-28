@@ -38,7 +38,7 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
         if (!context.parentURL?.startsWith(bundle.href)) return nextResolve(specifier, context);
         if (specifier === 'sdk') return { url: sdkUrl, shortCircuit: true };
         if (specifier === 'sdk/db') return { url: 'data:text/javascript,export const eq=(a,b)=>b', shortCircuit: true };
-        if (specifier === '../schema.js') return { url: 'data:text/javascript,export const gedExportJob={key:true}', shortCircuit: true };
+        if (specifier === '../schema.js') return { url: 'data:text/javascript,export const gedExportJob={key:true},runtimeJournal={}', shortCircuit: true };
         if (specifier === './gedcom-job.js') return { url: 'data:text/javascript,export const emptyButtons={inline_keyboard:[]},gedcomBudget=9000', shortCircuit: true };
         return nextResolve(specifier, context);
     } });

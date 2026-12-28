@@ -312,7 +312,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
         const snapshot = flatRows();
         const pairs = pairsOf(), spousePairs = spousesOf();
         if (keys?.xrefs) return prepareXrefChart(snapshot, pairs, spousePairs, keys.xrefs,
-            title, heroXref, range, fynnySetting ?? settings.fynny, privacy);
+            title, keys.heroXref ?? heroXref, range, fynnySetting ?? settings.fynny, privacy);
         const xOf = new Map(snapshot[0].filter(p => p.d != null).map(p => [p.name + " " + p.d, p.key]));
         const hasKeys = Array.isArray(keys) && keys.length > 0;
         const recs = personsOf().filter(r => !hasKeys || keys.includes(pkey(r)));
@@ -434,12 +434,13 @@ function createExportData({ people, families, children, pairs, settings }, publi
             heroKey, range, false, fynny, heroXref, privacyOf()));
     }
 
-    function exportViewer(g, heroKey, heroTargetXref, radius, s, chart, progress, rawHtml = false) {
+    function exportViewer(g, heroKey, heroTargetXref, radius, s, chart, progress, rawHtml = false, anchorXref = heroTargetXref) {
         const { viewerEpub, viewerWithChart, epubBase, zipFiles } = require('./epub.cjs');
         const { viewerAnnotations } = require('./viewer.cjs');
         const snapshot = flatRows();
         heroTargetXref ??= heroKey && personsOf().find(r => pkey(r) === heroKey)?.xref;
-        const heroXref = heroTargetXref && g.split('\n').includes('0 @' + heroTargetXref + '@ INDI') ? heroTargetXref : null;
+        anchorXref ??= heroTargetXref;
+        const heroXref = anchorXref && g.split('\n').includes('0 @' + anchorXref + '@ INDI') ? anchorXref : null;
         const heroName = !heroKey && indiOf(heroXref)?.name;
         const privacy = privacyOf();
         const publicKey = privacy ? privacy.key(heroKey, heroTargetXref) : heroKey;
@@ -455,7 +456,8 @@ function createExportData({ people, families, children, pairs, settings }, publi
     function branchFlatText(key, privacy) {
         const [rows, fams] = flatRows();
         const xrefs = new Map(rows.map(r => [r.name + ' ' + (r.d ?? ''), r.key]));
-        const root = typeof key === 'object' ? key.xref : xrefs.get(key);
+        const family = key?.familyXref && fams.find(f => f.xref === key.familyXref);
+        const root = family ? family.hKey ?? family.wKey ?? family.children[0] : typeof key === 'object' ? key.xref : xrefs.get(key);
         if (!root) return '';
         const kids = new Map();
         for (const [p, c] of pairs) {
@@ -464,7 +466,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
             if (!kids.has(px)) kids.set(px, []);
             if (!kids.get(px).includes(cx)) kids.get(px).push(cx);
         }
-        const [picked, branch] = subsetBranch(rows, fams, root, kids);
+        const [picked, branch] = subsetBranch(rows, fams, root, kids, key?.familyXref);
         const i = picked.findIndex(p => p.key === root);
         const ordered = i > 0 ? [picked[i], ...picked.slice(0, i), ...picked.slice(i + 1)] : picked;
         return flatTreeText(...(privacy ? privacy.rows([ordered, branch]) : [ordered, branch]));

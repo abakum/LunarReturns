@@ -108,6 +108,11 @@ const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
 const CHAT_SWITCH_COMMAND = /^\/(bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
+function addressedExport(text) {
+    const m = /^\/(?:(gedcom|html|epub|pdf)([1-9])|(bell)([1-9])?|(links|csv))(?:@(\w+))?[ \t]+([^\r\n\u2028\u2029]+)$/i.exec(text);
+    return m && { format: (m[1] ?? m[3] ?? m[5]).toLowerCase(), radius: Number(m[2] ?? m[4] ?? 1), bot: m[6], target: m[7].trim() };
+}
+
 function chatPersonKey(name, date, abt) {
     if (!name || name !== name.trim() || /^[\/+\-=]/.test(name) || /[#\x00-\x1f\x7f\u2028\u2029]/.test(name)) return null;
     const query = '/' + name + (date != null ? ' ' + approxOut(date, abt) : '');
@@ -154,7 +159,7 @@ function exportReplyRadius(suffix, botReplyText) {
     return Number(suffix || /^([1-9]) /.exec(botReplyText ?? '')?.[1] || 1);
 }
 
-function jubileeText(rec, note, detail = false) {
+function jubileeText(rec, note, detail = false, year) {
     const hasTime = rec.h !== undefined && rec.m !== undefined;
     // eventDate marks displayed old-style conversions with underscores for round trips.
     const sd = newStyleDate(rec.d), sdd = rec.dd ? newStyleDate(rec.dd) : rec.dd;
@@ -163,10 +168,10 @@ function jubileeText(rec, note, detail = false) {
     const head = rec.n + ' ' + eventDate(rec.d, rec.abt || rec.mabt || 0)
         + (hasTime ? ' ' + String(rec.h).padStart(2, '0') + ':' + String(rec.m).padStart(2, '0') : '')
         + (sdd ? ' ' + eventDate(rec.dd, rec.dabt || 0) : '')
-        + ageSuffix(rec.n, sd, sdd) + (note ? '\n' + note : '');
-    return head + '\n' + la(t, detail).join('\n');
+        + ageSuffix(rec.n, sd, sdd, year) + (note ? '\n' + note : '');
+    return head + '\n' + la(t, detail, year).join('\n');
 }
 
 module.exports = { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
-    chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch };
+    chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport };

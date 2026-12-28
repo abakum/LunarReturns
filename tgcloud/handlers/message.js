@@ -1,4 +1,4 @@
-import { api, BotApiError, db, InputFile } from 'sdk';
+import { api, db, InputFile } from 'sdk';
 import { eq } from 'sdk/db';
 import { focusView } from '../schema.js';
 import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
@@ -7,7 +7,7 @@ import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
 import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch, searchChain, searchRadius, searchProgressHead, prepareReplySearch } from '../lib/tree.cjs';
 import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
-    CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch } from '../lib/text.cjs';
+    CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport, replyHeader } from '../lib/text.cjs';
 import {
     helpText, startMarkup, chatAdmin, canDeleteChatTree, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
     recordOf, recordShownOf, recordByXref, replaceWithGedcom, clearChatTree,
@@ -23,12 +23,12 @@ import { importBlocksEdit } from '../lib/import-task-state.js';
 import { queueGedcomExport } from '../tasks/exportGedcom.js';
 import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
-import { gedcomBudget } from '../lib/gedcom-job.js';
-import { scanAnniversaries } from '../lib/event-stream.js';
+import { queueManualToday } from '../lib/manual-today.js';
+import { report as conflictReport } from '../lib/event-conflicts.cjs';
 
 const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
 
-async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal, source) {
+async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal, source, eventAt, lookup) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
         || reply.from.id <= 0 || reply.sender_chat) return null;
     const bot = !!reply.from?.is_bot;
@@ -45,7 +45,7 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
             if (payloads.length) {
                 if (!target || decoded.some(c => c?.chat !== chatId || c.kind !== target.kind || c.xref !== target.xref
                     || c.hash !== target.hash || c.radius !== target.radius)) return null;
-                const rec = await recordByXref(chatId, target.xref, target.kind);
+                const rec = await (eventAt ?? recordByXref)(chatId, target.xref, target.kind);
                 return rec && cards.fingerprint(rec) === target.hash ? { ...rec, cardRadius: target.radius, cardHash: target.hash } : null;
             }
             const dateless = /^Без даты: ([^\r\n]+)\r?\n/.exec(reply.text ?? '');
@@ -64,7 +64,8 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
             row.some(b => b.callback_data?.startsWith('dateless:')))) return null;
     }
     if (exact && !bot) return null;
-    const rows = [...await personRows(chatId, source), ...await weddingRows(chatId, Boolean(cards), source)];
+    const key = lookup && replyHeader(reply.text, bot);
+    const rows = key && lookup ? await lookup(chatId, key) : [...await personRows(chatId, source), ...await weddingRows(chatId, Boolean(cards), source)];
     const hits = conflicts?.replyCandidates(rows, reply.text, bot);
     if (hits?.length > 1) return { conflicts: hits };
     const rec = hits?.[0] ?? (conflicts && / ~(?:p|f):/.test(reply.text ?? '') ? null
@@ -270,10 +271,11 @@ export async function sendFocus(chat, chatId, key, radius, dd, replyTo = 0, body
 // прицеп .txt/.ged.txt ответом на сообщение с ⏳ (панель, поиск): документ +
 // правка текста (⏳ снят); провал — правка «…✂️💥 err» (часы сняты)
 // (правило метки NOT_FOR_GRAFT — коммент у константы в lib/bot.js)
-async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journal) {
+async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journal, threadId) {
     try {
         await api.sendDocument({
             chat_id: chatId,
+            ...(threadId > 0 ? { message_thread_id: threadId } : {}),
             document: new InputFile(
                 new TextEncoder().encode("\uFEFF" + content), name, { type: "text/plain" }),
             ...(first && first.message_id
@@ -295,12 +297,13 @@ async function holdReply(chatId, first, holdTxt, finalTxt, content, name, journa
 
 export default withUpdateLog('message', async (message, ctx, journal) => {
     const text = (message.text || '').trim();
-    const format = TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase();
+    const addressed = addressedExport(text);
+    const format = addressed?.format ?? TREE_EXPORT_COMMAND.exec(text)?.[1].toLowerCase();
     const toggle = CHAT_SWITCH_COMMAND.exec(text);
     if (ctx?.local) return handleMessage(message, ctx, journal);
     const today = todayCommand.test(text);
     const exportFile = !message.document && !(toggle && !message.reply_to_message) &&
-        (format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/(?:links|csv)(?:@\S+)?$|^связи$/i.test(text));
+        (addressed || format && (format !== 'gedcom' || message.reply_to_message) || BELL_COMMAND.test(text) || /^\/(?:links|csv)(?:@\S+)?$|^связи$/i.test(text));
     const direct = !message.reply_to_message && !message.document && (format === 'gedcom' || /^\/(?:start(?:@\w+)?)?$/i.test(text));
     const first = text.split(/\r?\n/).find(line => line.trim() && !line.trimStart().startsWith('#'));
     const read = !message.document && /^\//.test(first ?? '') && !toggle && !/^\/(?:rm|hide|trim|fynny)/i.test(text);
@@ -308,25 +311,15 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
     journal.step(`message.route id=${Number.isSafeInteger(message.message_id) ? message.message_id : 0}`
         + ` text=${Number(typeof message.text === 'string')} caption=${Number(typeof message.caption === 'string')}`
         + ` document=${Number(Boolean(message.document))} bot_command=${Number(Boolean(botCommand))} today=${Number(today)}`
-        + ` route=${exportFile ? 'export' : direct ? 'direct' : read ? 'reader' : 'writer'}`);
-    if (today) await journal.flush();
+        + ` route=${today && !message.document ? 'task' : exportFile ? 'export' : direct ? 'direct' : read ? 'reader' : 'writer'}`);
+    if (today && !message.document) return queueManualToday(message, journal);
     if (exportFile) return queueFileExport('message', message, format, journal);
     if (direct) return handleMessage(message, ctx, journal);
-    const busy = async (reason = 'gate') => {
-        if (today) {
-            journal.step(`today.blocked reason=${reason}`);
-            await journal.flush();
-        }
-        const sent = await api.sendMessage({ chat_id: message.chat.id,
+    const busy = () => api.sendMessage({ chat_id: message.chat.id,
             ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
             text: 'Древо чата занято. Повторите после завершения операции.' });
-        if (today) journal.step(`today.blocked.delivery result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
-        return sent;
-    };
-    if (read) return withChatReader(message.chat.id, `message:${message.message_id}`, busy, async () => {
-        if (today) journal.step('today.gate.acquired');
-        return await importBlocksEdit(message.chat.id) ? busy('import') : handleMessage(message, ctx, journal);
-    }, journal);
+    if (read) return withChatReader(message.chat.id, `message:${message.message_id}`, busy,
+        async () => await importBlocksEdit(message.chat.id) ? busy() : handleMessage(message, ctx, journal), journal);
     return withChatGate(message.chat.id, message.message_id, busy, () => handleMessage(message, ctx, journal), journal);
 });
 
@@ -339,8 +332,9 @@ export async function handleMessage(message, ctx, journal) {
         && typeof message.reply_to_message.caption === 'string') {
         message = { ...message, reply_to_message: { ...message.reply_to_message, text: message.reply_to_message.caption } };
     }
-    const replyTo = local && message.message_id;
-    const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+    const replyTo = (local || fileExport) && message.message_id;
+    const topic = message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {};
+    const reply = { ...topic, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) };
     const editBlocked = async () => {
         if (local || !await importBlocksEdit(chatId)) return false;
         await api.sendMessage({ chat_id: chatId, text: 'Идёт импорт древа. Повторите команду после завершения.' });
@@ -443,7 +437,19 @@ export async function handleMessage(message, ctx, journal) {
     if (local && message.entities?.some(entity => ['bold', 'italic', 'underline', 'strikethrough', 'spoiler', 'code', 'pre', 'text_link', 'blockquote', 'expandable_blockquote'].includes(entity.type))) return;
     const conflicts = local?.eventConflicts;
     const eventRows = async () => [...await personRows(chatId), ...await weddingRows(chatId, true)];
-    const listConflicts = rows => sendLong(chatId, conflicts.report(rows), undefined, undefined, message.message_id);
+    const focus = local ?? fileExport;
+    const listConflicts = rows => sendLong(chatId, conflictReport(rows), undefined, undefined, message.message_id, false, journal,
+        { threadId: message.message_thread_id });
+    const addressed = focus?.addressedEvents && addressedExport(text);
+    if (addressed) {
+        const { bot, target, radius, format } = addressed;
+        if (bot && bot.toLowerCase() !== (await api.getMe({})).username?.toLowerCase()) return;
+        const rows = await focus.addressedEvents(chatId, target);
+        if (rows.length > 1) return listConflicts(rows);
+        if (rows.length === 1) return runExportAction(format, message, rows[0], radius, ctx, journal);
+        return handleTreeInput({ ...message, reply_to_message: undefined }, ctx, journal,
+            { chatId, text: '/' + target, conflicts, searchInput: true, reply, replyTo, editBlocked, eventRows, listConflicts, searchOnly: true });
+    }
     if (conflicts && !message.reply_to_message && /^\/.*\d{4}(?:[-_]\d{2}){0,2}[?=<>~]?$/.test(text)) {
         const rows = await eventRows();
         const key = text.slice(1).trim();
@@ -547,9 +553,10 @@ export async function handleMessage(message, ctx, journal) {
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
         await gedcomStage?.('resolve');
         resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
-            bm ? await fileExport?.bellRows() : undefined);
+            bm && !focus?.focusBell ? await fileExport?.bellRows() : undefined,
+            bm ? focus?.focusEventAt : undefined, bm ? focus?.addressedEvents : undefined);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
-        if (resolved?.d == null) resolved = null;
+        if (resolved?.d == null && !(bm && focus?.focusBell && resolved?.xref)) resolved = null;
         if (!resolved) {
             await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
             return;
@@ -583,41 +590,8 @@ export async function handleMessage(message, ctx, journal) {
 
     // /today и /today@имя_бота (пишут и планировщики вроде Crondule)
     if (todayCommand.test(text)) {
-        if (local || !journal) {
-            const readEvents = local?.readAnniversaries && ((mmdd, visit) => local.readAnniversaries(chatId, mmdd, visit));
-            for (const part of await todayMessages(chatId, { readEvents })) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
-            return;
-        }
-        const threadId = message.message_thread_id;
-        const checkpoint = async name => { journal.step(name); await journal.flush(); };
-        const trace = (name, durable) => durable ? checkpoint(name) : journal.step(name);
-        const deadline = Date.now() + gedcomBudget;
-        let parts;
-        await checkpoint('today.read');
-        try {
-            parts = await todayMessages(chatId, { trace,
-                readEvents: (mmdd, visit) => scanAnniversaries(chatId, deadline, mmdd, visit,
-                    { journal: { checkpoint }, tracePage: trace }) });
-        }
-        catch (error) {
-            journal.error(null, error);
-            await checkpoint('today.failure.send');
-            const sent = await api.sendMessage({ chat_id: chatId, ...(threadId > 0 ? { message_thread_id: threadId } : {}),
-                text: 'Не удалось подготовить сводку /today.' });
-            journal.step(`today.failure.delivery result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
-            return;
-        }
-        for (const [index, part] of parts.entries()) {
-            const send = async (method, params) => {
-                await checkpoint(`today.send part=${index + 1} total=${parts.length}`);
-                const sent = await api[method](params);
-                journal.step(`today.delivery part=${index + 1} method=${method === 'sendDocument' ? 'document' : 'message'}`
-                    + ` result=${sent?.message_id > 0 ? 'confirmed' : 'unconfirmed'}`);
-                return sent;
-            };
-            await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal, { threadId, send,
-                fallback: error => error instanceof BotApiError && [400, 413].includes(error.code) });
-        }
+        const readEvents = local?.readAnniversaries && ((mmdd, visit) => local.readAnniversaries(chatId, mmdd, visit));
+        for (const part of await todayMessages(chatId, { readEvents })) await sendLong(chatId, part, undefined, 'Сегодня', 0, true, journal);
         return;
     }
 
@@ -636,11 +610,24 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const chatId = message.chat.id;
     const local = ctx?.local;
     const fileExport = ctx?.fileExport;
+    const focus = local ?? fileExport;
     const report = text => api.sendMessage({ chat_id: chatId, text,
         ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
     if (format === 'bell') {
         const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
         try {
+        if (resolved && focus?.focusBell) {
+            const key = resolved.n + ' ' + resolved.d;
+            const result = await focus.focusBell(chatId, resolved.d == null ? resolved.xref : key, radius, {
+                mmdd: mmddToday(), chain: (await getSettings(chatId)).fynny, maxRadius: COMMAND_MAX_RADIUS,
+                dateless: resolved.d == null ? {} : undefined,
+                heading: { key: resolved.d == null ? resolved.n : key, tail: focusHead('', 1, resolved.dd, resolved.dabt).slice(2) },
+            });
+            if (!result) { await finish(REPLY_TARGET_ERROR); return; }
+            const { head, body, hasEvents } = result;
+            await finish(focusListMessage(head, hasEvents ? body : '(в радиусе нет событий)'));
+            return;
+        }
         const source = resolved ? await fileExport?.bellRows() : undefined;
         if (source) await journal.checkpoint('export.bell.render');
         if (resolved) {
@@ -693,29 +680,35 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         try {
         if (resolved) {
             await gedcomStage?.('focus.persons');
-            const rows = await personRows(chatId);
             const skey = resolved.n + ' ' + resolved.d;
-            const hero = rows.find(r => r.n + ' ' + r.d === skey);
-            if (!hero && format !== 'gedcom') {
+            const family = resolved.fx && focus?.familyFocusSelection;
+            const preselected = family || fileExport?.focusSelection;
+            const rows = preselected ? [] : await personRows(chatId);
+            const hero = !family && (preselected ? resolved.xref && resolved : rows.find(r =>
+                focus?.addressedEvents && resolved.xref ? r.xref === resolved.xref : r.n + ' ' + r.d === skey));
+            if (!hero && !family && format !== 'gedcom') {
                 await report(REPLY_TARGET_ERROR);
                 return;
             }
             await gedcomStage?.('focus.links');
-            const pairs = await linkPairs(chatId), spouses = await focusSpousePairs(chatId);
-            const r = normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
+            const pairs = preselected ? [] : await linkPairs(chatId), spouses = preselected ? [] : await focusSpousePairs(chatId);
+            const selection = family ? await focus.familyFocusSelection(chatId, resolved.fx, Math.min(radius, COMMAND_MAX_RADIUS))
+                : preselected ? await fileExport.focusSelection(chatId, skey, radius) : null;
+            if (family && !selection) { await report(REPLY_TARGET_ERROR); return; }
+            const r = selection?.radius ?? normalizeFocusRadius(radius, focusDepth(pairs, spouses, skey, radius), COMMAND_MAX_RADIUS);
             const head = focusHead(skey, r, resolved.dd, resolved.dabt);
             if (format === 'pdf') {
-                await sendPdf(chatId, head, skey, r, message, hero.xref, local, journal, fileExport);
+                await sendPdf(chatId, head, skey, r, message, family ? resolved.fx : hero.xref, local, journal, fileExport, family ? selection : undefined);
                 return;
             }
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
-            const keys = focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
+            const keys = family ? selection : selection?.keys ?? focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
             if (format === 'epub' || format === 'html') {
-                await sendViewer(format, chatId, keys, head, skey, hero.xref, message, local, journal, fileExport);
+                await sendViewer(format, chatId, keys, head, skey, family ? resolved.fx : hero.xref, message, local, journal, fileExport);
                 return;
             }
             await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal, fileExport);
-            console.log("focus text:", skey, "радиус", r, "chat", chatId);
+            if (!focus?.addressedEvents) console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
         await gedcomStage?.('check');
@@ -745,7 +738,9 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const key = resolved ? resolved.n + ' ' + resolved.d : null;
     const head = key ? focusHead(key, radius, resolved.dd, resolved.dabt) : '';
     try {
-        await sendFlatDocument(chatId, resolved?.xref ? { xref: resolved.xref } : key, head,
+        const branch = resolved?.fx && focus?.addressedEvents ? { familyXref: resolved.fx, heroKey: key }
+            : resolved?.xref ? { xref: resolved.xref } : key;
+        await sendFlatDocument(chatId, branch, head,
             { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format === 'csv');
     } catch (error) {
         if (missingWorkMessage(error)) return;
@@ -754,7 +749,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     }
 }
 
-async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, conflicts, searchInput, reply, replyTo, editBlocked, eventRows, listConflicts }) {
+async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, conflicts, searchInput, reply, replyTo, editBlocked, eventRows, listConflicts, searchOnly }) {
     const local = ctx?.local;
     // сообщение-гедком → ЗАМЕНА древа (до разбора триггеров); не пустой чат —
     // сначала автоматический резерв прежнего древа файлом
@@ -820,7 +815,7 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
                     const holdTxt = body + "\n✂️⏳", finalTxt = body + "\n✂️";
                     await api.editMessageText({ chat_id: chatId, message_id: first.message_id, text: holdTxt });
                     await holdReply(chatId, first, holdTxt, finalTxt,
-                         fullHead + '\n' + NOT_FOR_GRAFT + "\n" + (found || 'Ничего не найдено'), fileBaseOf(searchHead(text, hits.length)) + ".txt", journal);
+                          fullHead + '\n' + NOT_FOR_GRAFT + "\n" + (found || 'Ничего не найдено'), fileBaseOf(searchHead(text, hits.length)) + ".txt", journal, message.message_thread_id);
                 } else {
                     await api.editMessageText({ chat_id: chatId, message_id: first.message_id,
                         text: found ? prefix + "\n" + found : head + "\nНичего не найдено" });
@@ -837,7 +832,7 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
         const ambiguous = [];
         const singleLine = !/[\r\n\u2028\u2029]/.test(message.text);
         const wedding = singleLine && weddingSearchKey(text.trim(), parsed);
-        if (wedding) {
+        if (wedding && !searchOnly) {
             const rec = findWeddingSearch(await weddingRows(chatId), wedding);
             if (rec) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
@@ -846,14 +841,14 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
             }
         }
         const exact = singleLine ? findPersonSearch(snapshot[0], parsed, ambiguous) : null;
-        if (exact?.d != null) {
+        if (!searchOnly && exact?.d != null) {
             const rec = await recordByXref(chatId, exact.key);
             if (rec?.xref === exact.key && rec.d === exact.d && rec.n === exact.name) {
                 await sendFocus(message.chat, chatId, rec.n + ' ' + rec.d, 1, rec.dd, message.message_id,
                     '', false, rec.xref, rec.dabt, local?.cards, rec, journal);
                 return;
             }
-        } else if (exact && await sendDatelessView(chatId, exact, snapshot, message.message_id, local?.cards)) return;
+        } else if (!searchOnly && exact && await sendDatelessView(chatId, exact, snapshot, message.message_id, local?.cards)) return;
 
         const hits = exact === false ? personSearchLines(snapshot, ambiguous.map(p => p.key))
             : flatSearch(await chatFlatText(chatId, null, snapshot), parsed);
@@ -861,7 +856,7 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
             // ровно одно попадание, резолвящееся в персону, — фокус
             // с клавиатурой, реплаем на запрос; нерезолвимое (свадьба,
             // заглушка, тёзки) — списком
-            if (exact === null && hits.length === 1) {
+            if (!searchOnly && exact === null && hits.length === 1) {
                 const key = flatHitKey(hits[0], await personRows(chatId));
                 const rec = key ? await recordOf(chatId, key) : null;
                 if (rec && rec.xref) { // резолвится в персону (xref есть)
@@ -889,16 +884,18 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
                 const first = await api.sendMessage({
                      chat_id: chatId, text: holdTxt, ...reply });
                 const delivery = holdReply(chatId, first, holdTxt, finalTxt,
-                    NOT_FOR_GRAFT + "\n" + found, fileBaseOf(head) + ".txt", journal);
+                     NOT_FOR_GRAFT + "\n" + found, fileBaseOf(head) + ".txt", journal, message.message_thread_id);
                 if (journal) await delivery;
             } else {
                 // метка «не для прививки» — на любой ответ поиска
-                await sendLong(chatId, NOT_FOR_GRAFT + "\n" + found, undefined, head, replyTo, false, journal);
+                await sendLong(chatId, NOT_FOR_GRAFT + "\n" + found, undefined, head, replyTo, false, journal,
+                    { threadId: message.message_thread_id });
             }
             console.log("flat search:", JSON.stringify(text), "->", hits.length, "строк, чат", chatId);
             return;
         }
         await api.sendMessage({ chat_id: chatId, text: "Ничего не найдено",
+            ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
             reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
         return;
     }

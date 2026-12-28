@@ -17,7 +17,7 @@ import {
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, focusMarkupState, canDeleteChatTree, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
     applyTree, cutAndGraft, treeReport, chatFlatText, flatRows, flatRowsFrom,
-    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage,
+    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage, VIEW_AGE,
 } from '../lib/bot.js';
 import { downloadDoc, runExportAction, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
@@ -48,7 +48,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
                 return queueGedcomExport(cq.message, journal, { id: cq.id, user: cq.from?.id, answer });
             return queueFileExport('callback', cq, tapped[2], journal, answer);
         }
-        if (['bell', 'flat', 'tree', 'focbell', 'foctree', 'focflat'].includes(cq.data) || /^dateless:(?:bell|tree|flat):/.test(cq.data ?? ''))
+        if (['bell', 'flat', 'tree', 'focbell', 'foctree', 'focflat', 'dateless:bell', 'dateless:tree', 'dateless:flat'].includes(cq.data))
             return queueFileExport('callback', cq, null, journal, answer);
         if (cq.data === 'close' && await cancelFileExport(cq, answer, journal, true)) return;
     }
@@ -318,7 +318,8 @@ export async function handleCallback(cq, ctx, journal) {
     let selected;
     if (cards && !closeOnly && (card || /^(?:~|det:|mon:|del1:|foc(?::|(?:[1-5]|bell|tree|flat)$)|dateless:)/.test(cq.data || ''))) {
         if (!card || card.chat !== chatId) { await answer(cards.STALE); return; }
-        selected = await recordByXref(chatId, card.xref, card.kind);
+        selected = ctx.local.focusEventAt && /^(?:focbell|dateless:bell)$/.test(data)
+            ? await ctx.local.focusEventAt(chatId, card.xref, card.kind) : await recordByXref(chatId, card.xref, card.kind);
         if (!selected || cards.fingerprint(selected) !== card.hash) {
             await answer(cards.STALE);
             if (selected && card.kind === 'dateless') {
@@ -376,8 +377,7 @@ export async function handleCallback(cq, ctx, journal) {
         if (focused) {
             const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : fileExport?.focus;
             if (row && !isDatelessView(row)) {
-                const source = format === 'bell' ? await fileExport?.bellRows() : null;
-                rec = selected ?? (source ? (await personRows(chatId, source)).find(p => p.n + ' ' + p.d === row.pkey)
+                rec = selected ?? (fileExport?.addressedEvents ? (await fileExport.addressedEvents(chatId, row.pkey))[0]
                     : await recordOf(chatId, row.pkey));
                 radius = row.radius;
             }
@@ -530,8 +530,35 @@ export async function handleCallback(cq, ctx, journal) {
         const select = /^[1-5]$/.test(action);
         if (!select && !['close', 'delete', 'bell', 'tree', 'flat'].includes(action)) { await answer(); return; }
         const messageId = cq.message?.message_id;
-        const view = chatId != null && messageId && (card || cq.message.date !== 0) ? await loadDatelessView(chatId, messageId, card) : null;
         const stale = 'сообщение устарело — найдите персону заново';
+        const stream = ctx?.local?.focusBell ?? fileExport?.focusBell;
+        if (action === 'bell' && stream && chatId != null && messageId && (card || cq.message.date !== 0)) {
+            const row = card ?? await fvOf();
+            if (!row || !card && (!isDatelessView(row) || row.ts < Date.now() - VIEW_AGE)) { await answer(stale); return; }
+            let expected, key = card?.xref;
+            if (!card) {
+                try { expected = row.pkey.slice('dateless:'.length); [key] = JSON.parse(expected); }
+                catch { await answer(stale); return; }
+            }
+            try {
+                const result = await stream(chatId, key, row.radius, {
+                    mmdd: mmddToday(), chain: (await getSettings(chatId)).fynny, dateless: { expected },
+                    heading: { prefix: NOT_FOR_GRAFT },
+                });
+                if (!result) { await answer(stale); return; }
+                const { label, person, body, radius, depth, hasEvents } = result;
+                const title = NOT_FOR_GRAFT + '\n' + (label.length > 3000 ? label.slice(0, 2999) + '…' : label);
+                await answer('список ' + focusLabel(radius));
+                const text = focusListMessage(title, '\n' + focusHead(person.name, radius) + '\n' + (hasEvents ? body : '(в радиусе нет событий)'));
+                const markup = cardMarkup(datelessMarkup(radius, depth), radius);
+                if (fileExport) await fileExport.publishText(messageId, editWorkText, chatId, messageId, text, markup);
+                else await api.editMessageText({ chat_id: chatId, message_id: messageId, text, reply_markup: markup }).catch(e => {
+                    if (!/not modified/i.test(e.description || e.message || '')) journal?.error('dateless.edit', e);
+                });
+            } catch (e) { journal?.error('dateless.focus', e); await answer('Не удалось подготовить список'); }
+            return;
+        }
+        const view = chatId != null && messageId && (card || cq.message.date !== 0) ? await loadDatelessView(chatId, messageId, card) : null;
         if (!view?.text) { await answer(stale); return; }
         const { row, person, scope, snapshot, text } = view;
         const rowWhere = and(eq(focusView.chatId, chatId), eq(focusView.id, row.id), eq(focusView.messageId, messageId),
@@ -707,15 +734,31 @@ export async function handleCallback(cq, ctx, journal) {
     if (/^foc[1-5]$/.test(data) || data === "focbell" || data === "foctree" || data === "focflat") {
         const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : await fvOf();
         if (!row || isDatelessView(row)) { await answer("сообщение устарело — ответьте «/» на триггер заново"); return; }
-        const source = data === 'focbell' ? await fileExport?.bellRows() : undefined;
+        const focus = ctx?.local ?? fileExport;
+        const source = data === 'focbell' && !focus?.focusBell ? await fileExport?.bellRows() : undefined;
         const people = source && await personRows(chatId, source);
-        const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey) : await recordOf(chatId, row.pkey));
+        const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey)
+            : data === 'focbell' && focus?.addressedEvents ? (await focus.addressedEvents(chatId, row.pkey))[0]
+                : await recordOf(chatId, row.pkey));
         if (!rec) { await answer("персона не найдена"); return; }
         const selectRadius = /^foc[1-5]$/.test(data);
         const currentDetail = card?.detail ?? (cq.message.reply_markup?.inline_keyboard ?? []).flat()
             .some(button => button.text === '🌙');
         const wantR = selectRadius ? Number(data.slice(3)) : row.radius;
-        const [radius, pairs, spPairs, depth] = await radiusOf(row.pkey, wantR, source);
+        let streamed;
+        if (data === 'focbell' && focus?.focusBell) {
+            try {
+                streamed = await focus.focusBell(chatId, row.pkey, wantR, {
+                    mmdd: mmddToday(), chain: (await getSettings(chatId)).fynny, firstSex: true,
+                    heading: { key: row.pkey, tail: focusHead('', 1, rec.dd, rec.dabt).slice(2) },
+                });
+            } catch (e) {
+                journal?.error('focus.list', e);
+                await answer('Не удалось подготовить список');
+                return;
+            }
+        }
+        const [radius, pairs, spPairs, depth] = streamed ? [streamed.radius, null, null, streamed.depth] : await radiusOf(row.pkey, wantR, source);
         // xref для единых кнопок 👎/👀 (персона — xref, свадьба — fx fam-пары)
         const fxref = rec.xref ?? rec.fx ?? null;
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
@@ -741,15 +784,17 @@ export async function handleCallback(cq, ctx, journal) {
             let text;
             try {
                 const sexMap = people && new Map(people.map(r => [r.n + ' ' + r.d, r.sex]));
-                const sex = sexMap ? key => sexMap.get(key) ?? null : await sexOf();
                 const s = await getSettings(chatId);
-                const keys = focusListKeys(pairs, spPairs, row.pkey, radius, sex, true);
-                const body = focusListText(people ? [...people, ...await weddingRows(chatId, false, source)] : await items(),
-                    keys, row.pkey, pairs, spPairs, sex, byFull, mmddToday(), radius, s.fynny)
-                    || "(в радиусе нет событий)";
+                let body = streamed?.body;
+                if (!streamed) {
+                    const sex = sexMap ? key => sexMap.get(key) ?? null : await sexOf();
+                    const keys = focusListKeys(pairs, spPairs, row.pkey, radius, sex, true);
+                    body = focusListText(people ? [...people, ...await weddingRows(chatId, false, source)] : await items(),
+                        keys, row.pkey, pairs, spPairs, sex, byFull, mmddToday(), radius, s.fynny);
+                }
                 fileExport?.bellCheck();
                 kb = legacyMarkup(s);
-                text = focusListMessage(head, body);
+                text = focusListMessage(head, (streamed ? streamed.hasEvents : body) ? body : "(в радиусе нет событий)");
             } catch (e) {
                 journal?.error('focus.list', e);
                 console.error("focus list:", e);

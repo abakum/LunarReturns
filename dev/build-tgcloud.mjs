@@ -14,7 +14,7 @@ const sdk = ['sdk', 'sdk/db'];
 const posix = name => name.split(sep).join('/');
 const modulePath = /^(?:schema\.js|(?:handlers|tasks|lib)\/(?:[\w-]+\/)*[\w-]+\.js)$/;
 const entries = ['handlers/message.js', 'handlers/callback_query.js', 'tasks/importTree.js', 'tasks/exportGedcom.js',
-    'tasks/exportFiles.js', 'tasks/treeWatchdog.js', 'tasks/dailyToday.js'];
+    'tasks/exportFiles.js', 'tasks/treeWatchdog.js', 'tasks/dailyToday.js', 'tasks/manualToday.js'];
 const configName = 'tgcloud.jsonc';
 const configPath = join(project, configName);
 const config = await readFile(join(root, configName), 'utf8');
