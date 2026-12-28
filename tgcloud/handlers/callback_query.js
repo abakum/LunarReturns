@@ -21,7 +21,7 @@ import {
 } from '../lib/bot.js';
 import { downloadDoc, runExportAction, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
-import { bindTreeDelete, consumeTreeDelete, importDbStats, matchTreeDelete, readRuntimeLog } from '../lib/runtime-journal.js';
+import { bindTreeDelete, consumeRuntimeLog, consumeTreeDelete, importDbStats, matchTreeDelete, readRuntimeLog } from '../lib/runtime-journal.js';
 import { localDbStats, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } from '../lib/tree-stats.cjs';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { queueGedcomExport, stopGedcomExport } from '../tasks/exportGedcom.js';
@@ -112,8 +112,12 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
                 const log = await readRuntimeLog(chatId);
                 const sent = await api.sendDocument({ ...target, caption: text, reply_markup, document: new InputFile(
                     new TextEncoder().encode(log || 'Журнала пока нет.\n'), 'log.txt', { type: 'text/plain' }) });
-                if (!(sent?.message_id > 0)) throw new Error('Log upload not confirmed');
+                if (!(Number.isSafeInteger(sent?.message_id) && sent.message_id > 0)) throw new Error('Log upload not confirmed');
                 panelId = sent.message_id;
+                try {
+                    await consumeRuntimeLog(chatId, log);
+                    journal?.discard();
+                } catch (error) { journal?.error('delete.log.consume', error); }
             } catch (error) {
                 journal?.error('delete.log', error);
                 panelId = (await api.sendMessage({ ...target, text: text + '\nЖурнал не приложен.', reply_markup }))?.message_id;

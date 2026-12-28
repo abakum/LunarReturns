@@ -26,7 +26,7 @@ export function withUpdateLog(kind, handle) {
         let answered = false, stage = kind;
         const updateId = kind === 'task' ? payload.panelId : ctx?.update?.update_id;
         const callId = `${kind}:${Number.isSafeInteger(updateId) ? updateId : 0}:${started}`;
-        let buffer = '', failed = false;
+        let buffer = '', failed = false, discarded = false;
         const record = text => {
             const line = `+${Date.now() - started}ms ${text}`;
             buffer = (buffer + line + '\n').slice(-64000);
@@ -34,6 +34,7 @@ export function withUpdateLog(kind, handle) {
         };
         const journal = {
             answered() { answered = true; },
+            discard() { buffer = ''; discarded = true; },
             event(name) { console.log(`tgcloud ${kind} ${record(name)}`); },
             step(name, size) {
                 stage = name;
@@ -70,8 +71,10 @@ export function withUpdateLog(kind, handle) {
             }
             throw error;
         } finally {
-            record(`${kind}.end ${failed ? 'with-errors' : 'ok'}`);
-            await journal.flush();
+            if (!discarded || buffer) {
+                record(`${kind}.end ${failed ? 'with-errors' : 'ok'}`);
+                await journal.flush();
+            }
         }
     };
 }

@@ -19,6 +19,7 @@ const { db, BotApiError, withBotApi, withTaskQueue } = await import('./sdk-mock/
 const { fam, indi, settings, dailyTodayWork, dailyTodayDelivery, importTaskState, runtimeJournal } = await import(new URL('schema.js', source));
 const { default: dailyToday, sweepDailyToday } = await import(new URL('tasks/dailyToday.js', source));
 const { default: message } = await import(new URL('handlers/message.js', source));
+const treeReadPageBytes = 512 * 1024;
 const { eq } = await import('./sdk-mock/db.js');
 after(() => { hooks.deregister(); rmSync(dir, { force: true, recursive: true }); });
 
@@ -209,7 +210,7 @@ test('manual Today identifies routing, both admission failures, reads and Bot AP
         });
         await post(-209, 40, text);
         t.mock.restoreAll();
-        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit=1024 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
+        assert.match(await log(-209), /ERROR today\.read\.indi\.page number=1 after=0 limit_bytes=524288 start: SQLITE_IOERR[\s\S]*today\.failure\.delivery result=confirmed/);
         assert.doesNotMatch(await log(-209), /private row/);
         assert.equal(calls.at(-1).text, 'Не удалось подготовить сводку /today.');
         assert.equal(calls.at(-1).message_thread_id, 42);
@@ -250,7 +251,8 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2030-01-07T07:23:00Z') });
     const chatId = -212, count = 5119;
     await db.insert(indi).values(Array.from({ length: count }, (_, i) => ({ chatId, xref: `I${i + 1}`,
-        name: i === count - 1 ? 'LastBirthday' : `Fixture ${i}`, birtD: i === count - 1 ? '1980-01-07' : '1980-08-01' }))).run();
+        name: i === count - 1 ? 'LastBirthday' : `Fixture ${i}`, birtD: i === count - 1 ? '1980-01-07' : '1980-08-01',
+        note: '😀Ё"\n'.repeat(32) }))).run();
     await db.insert(indi).values({ chatId, xref: 'spouse', name: 'DatelessSpouse' }).run();
     await db.insert(fam).values(Array.from({ length: 1762 }, (_, i) => ({ chatId, xref: `F${i}`,
         husb: `I${count}`, wife: 'spouse', ...(i >= 1760 ? { marrD: '2010-01-07' } : {}) }))).run();
@@ -267,16 +269,20 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
         if (table) {
             assert.ok(['indi', 'fam'].includes(table));
             assert.equal(args[':chat'], chatId);
-            assert.match(sql, /id>:after ORDER BY id LIMIT :size/);
+            assert.match(sql, /length\(CAST\(json_array\(.+\) AS BLOB\)\)/);
+            assert.match(sql, /id>:after ORDER BY id/);
             pages.push({ table, ...args });
-            const accepted = table === 'indi' ? 128 : 1024;
-            const number = pages.filter(page => page.table === table && page[':size'] <= accepted).length;
-            if (args[':size'] === accepted && (number === 1 || number === 5)) {
+            const accepted = table === 'indi' ? treeReadPageBytes / 4 : treeReadPageBytes;
+            const number = pages.filter(page => page.table === table && page[':bytes'] <= accepted).length;
+            if (args[':bytes'] === accepted && (number === 1 || number === 5)) {
                 const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
-                assert.ok(row.content.includes(`today.read.${table}.page number=${number} after=${args[':after']} limit=${accepted} start`),
+                assert.ok(row.content.includes(`today.read.${table}.page number=${number} after=${args[':after']} limit_bytes=${accepted} start`),
                     'Checkpoint must be persisted before the page query');
             }
-            if (args[':size'] > accepted) throw new Error('SQLITE_TOOBIG page');
+            if (args[':bytes'] > accepted) throw new Error('SQLITE_TOOBIG page');
+            const result = await all(sql, args);
+            assert.ok(Buffer.byteLength(JSON.stringify(result)) <= accepted, 'Bound UTF-8 data, including escaping, keys and cursor metadata');
+            return result;
         }
         return all(sql, args);
     });
@@ -293,17 +299,30 @@ test('manual Today reads a large cloud tree in pages without truncating annivers
     assert.match(output[1], /LastBirthday\+DatelessSpouse 2010-01-07/);
     assert.match(output[2], /Сейчас 2030-01-07 10:23/);
     const peopleReads = pages.filter(page => page.table === 'indi');
-    assert.deepEqual(peopleReads.slice(0, 4).map(page => [page[':size'], page[':after']]), [[1024, 0], [512, 0], [256, 0], [128, 0]]);
+    assert.deepEqual(peopleReads.slice(0, 3).map(page => [page[':bytes'], page[':after']]), [[524288, 0], [262144, 0], [131072, 0]]);
     assert.ok(peopleReads.at(-1)[':after'] > 0);
     const familyReads = pages.filter(page => page.table === 'fam');
-    assert.deepEqual(familyReads.map(page => page[':size']), [1024, 1024]);
-    assert.ok(familyReads[1][':after'] > 0);
+    assert.deepEqual(familyReads.map(page => page[':bytes']), [524288]);
     const entry = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
     assert.match(entry.content, /today\.read\.settings[\s\S]*today\.read\.indi[\s\S]*today\.read\.fam[\s\S]*today\.snapshot persons=5120 families=1762[\s\S]*today\.read\.match[\s\S]*today\.render/);
-    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=1024 resize next_limit=512 sql_ms=\d+/);
-    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit=256 resize next_limit=128 sql_ms=\d+/);
-    assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit=128 ok rows=128 next_after=\d+ sql_ms=\d+/);
-    assert.match(entry.content, /today\.read\.indi\.done pages=41 rows=5120 ms=\d+/);
-    assert.match(entry.content, /today\.read\.fam\.done pages=2 rows=1762 ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit_bytes=524288 resize next_limit_bytes=262144 sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=1 after=0 limit_bytes=262144 resize next_limit_bytes=131072 sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.page number=2 after=\d+ limit_bytes=131072 ok rows=\d+ bytes=\d+ next_after=\d+ sql_ms=\d+/);
+    assert.match(entry.content, /today\.read\.indi\.done pages=\d+ rows=5120 ms=\d+/);
+    assert.match(entry.content, /today\.read\.fam\.done pages=1 rows=1762 ms=\d+/);
     assert.match(entry.content, /today\.read\.match\.done candidates=\d+ anniversaries=2 ms=\d+/);
+});
+
+test('shared tree reads reject an oversized row without returning or truncating it', async () => {
+    const chatId = -213;
+    await db.insert(indi).values({ chatId, xref: 'I1', name: 'Large', note: 'Ё'.repeat(treeReadPageBytes / 2) }).run();
+    await withBotApi(async (method, params) => {
+        assert.equal(method, 'sendMessage');
+        assert.equal(params.text, 'Не удалось подготовить сводку /today.');
+        return { message_id: 1 };
+    }, () => message({ chat: { id: chatId, type: 'supergroup' }, from: { id: 1 }, message_id: 44,
+        text: '/today' }, { update: { update_id: 544 } }));
+    const row = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chatId)).get();
+    assert.match(row.content, /ERROR today\.read\.indi\.page[^\n]+SQLITE_TOOBIG/);
+    assert.doesNotMatch(row.content, /today\.read\.indi\.page[^\n]+ ok/);
 });

@@ -22,6 +22,13 @@ export async function readRuntimeLog(chatId) {
     return current?.content ?? '';
 }
 
+export async function consumeRuntimeLog(chatId, snapshot) {
+    if (!validChatId(chatId) || !snapshot) return;
+    // A concurrent append may have added a suffix, or truncated the snapshot entirely.
+    await db.run(`UPDATE runtime_journal SET content=substr(content,length(:snapshot)+1)
+        WHERE chat_id=:chat AND substr(content,1,length(:snapshot))=:snapshot`, { ':chat': chatId, ':snapshot': snapshot });
+}
+
 // Static identifiers from schema.js. Measure only text values, not SQLite pages or indexes.
 const tables = [
     ['indi', 20, ['xref', 'name', 'birt_d', 'deat_d', 'sex', 'plac', 'deat_plac', 'note']],

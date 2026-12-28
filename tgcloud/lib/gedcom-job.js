@@ -6,6 +6,7 @@ import { fileBaseOf } from './chart.cjs';
 import { GEDCOM_BACKUP_NAME } from './text.cjs';
 
 export const gedcomBudget = 9000;
+export const treeReadPageBytes = 512 * 1024;
 export const emptyButtons = { inline_keyboard: [] };
 export const exportBufferKey = (chatId, panelId) => `output:${chatId}:${panelId}`;
 export const reserveBufferKey = (chatId, panelId, attempt) => `output:${chatId}:${panelId}:${attempt}`;
@@ -24,21 +25,32 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false,
-    { pageSize = 256, tracePage } = {}) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, eventOnly = false, tracePage) {
     const rows = {};
     for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
         if (eventOnly && kind === 'children') continue;
         const stageTable = `${stage}.read.${table}`;
         await journal.checkpoint(stageTable);
-        const columns = fields.split(' ').map(name => `${name.replace(/[A-Z]/g, c => '_' + c.toLowerCase())} AS ${name}`).join(',');
+        const names = fields.split(' ');
+        const columns = names.map(name => name.replace(/[A-Z]/g, c => '_' + c.toLowerCase()));
+        const resultColumns = columns.slice(1).map((column, i) => `CASE WHEN page_total<=:bytes THEN ${column} END AS ${names[i + 1]}`);
+        // Include object keys and reserve space for the pageBytes/nextId metadata and separators.
+        const overhead = 64 + names.reduce((sum, name) => sum + JSON.stringify(name).length + 1, 0);
+        const query = `WITH candidates AS (
+            SELECT ${columns.join(',')}, length(CAST(json_array(${columns.join(',')}) AS BLOB))+:overhead AS row_bytes
+            FROM ${table} WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :candidates
+        ), sized AS (
+            SELECT *, sum(row_bytes) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS page_total,
+                lead(id) OVER (ORDER BY id) AS next_id FROM candidates
+        ) SELECT id,${resultColumns.join(',')},page_total AS pageBytes,next_id AS nextId FROM sized
+            WHERE page_total<=:bytes OR page_total=row_bytes ORDER BY id`;
         const list = rows[kind] = [];
         // Use bounded reads; the chat gate excludes writes until this operation ends.
         const tableStarted = tracePage && Date.now();
-        let size = pageSize;
+        let bytes = treeReadPageBytes;
         for (let after = 0, number = 1;;) {
             guardGedcom(deadline);
-            const label = tracePage && `${stageTable}.page number=${number} after=${after} limit=${size}`;
+            const label = tracePage && `${stageTable}.page number=${number} after=${after} limit_bytes=${bytes}`;
             if (tracePage) {
                 await tracePage(`${label} start`, number % 4 === 1);
                 guardGedcom(deadline);
@@ -46,21 +58,23 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
             const started = tracePage && Date.now();
             let page;
             try {
-                page = await db.all(`SELECT ${columns} FROM ${table} WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size`,
-                    { ':chat': chatId, ':after': after, ':size': size });
+                page = await db.all(query, { ':chat': chatId, ':after': after, ':bytes': bytes, ':overhead': overhead,
+                    ':candidates': Math.floor(bytes / overhead) + 1 });
             } catch (error) {
-                if (size === 1 || !/SQLITE_TOOBIG|too (?:big|large)|(?:size|length) limit/i.test(`${error?.code} ${error?.message}`)) throw error;
-                size = Math.max(1, size >> 1);
-                if (tracePage) await tracePage(`${label} resize next_limit=${size} sql_ms=${Date.now() - started}`, true);
+                if (bytes <= 1 || !/SQLITE_TOOBIG|too (?:big|large)|(?:size|length) limit/i.test(`${error?.code} ${error?.message}`)) throw error;
+                bytes >>= 1;
+                if (tracePage) await tracePage(`${label} resize next_limit_bytes=${bytes} sql_ms=${Date.now() - started}`, true);
                 continue;
             }
-            if (tracePage) await tracePage(`${label} ok rows=${page.length} next_after=${page.at(-1)?.id ?? after} sql_ms=${Date.now() - started}`, false);
-            list.push(...page);
-            if (page.length < size) {
+            const last = page.at(-1);
+            if (last?.pageBytes > bytes) throw new Error('SQLITE_TOOBIG: tree row exceeds page budget');
+            if (tracePage) await tracePage(`${label} ok rows=${page.length} bytes=${last?.pageBytes ?? 0} next_after=${last?.id ?? after} sql_ms=${Date.now() - started}`, false);
+            for (const { pageBytes, nextId, ...row } of page) list.push(row);
+            if (last?.nextId == null) {
                 if (tracePage) await tracePage(`${stageTable}.done pages=${number} rows=${list.length} ms=${Date.now() - tableStarted}`, false);
                 break;
             }
-            after = page.at(-1).id;
+            after = last.id;
             number++;
         }
     }

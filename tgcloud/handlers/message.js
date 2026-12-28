@@ -595,8 +595,7 @@ export async function handleMessage(message, ctx, journal) {
         await checkpoint('today.read');
         try {
             parts = await todayMessages(chatId, { trace,
-                readTree: () => readGedcom(chatId, deadline, { ...journal, checkpoint }, 'today', false, true,
-                    { pageSize: 1024, tracePage: trace }) });
+                readTree: () => readGedcom(chatId, deadline, { ...journal, checkpoint }, 'today', false, true, trace) });
         }
         catch (error) {
             journal.error(null, error);

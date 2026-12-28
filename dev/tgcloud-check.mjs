@@ -507,11 +507,15 @@ if (process.argv[2] === '--run-bundle') {
                 return run.run();
             } };
         } });
-        let role = 'member', failLog = false, tapId = 0;
+        let role = 'member', failLog = false, tapId = 0, appendDuringLog = '', ambiguousLog = false;
         await withBotApi(async (method, params) => {
             trace.push({ method, params });
             if (method === 'getChatMember') return { status: role };
             if (method === 'sendDocument' && failLog) throw new BotApiError('Cannot attach log', 403);
+            if (method === 'sendDocument' && ambiguousLog) return {};
+            if (method === 'sendDocument' && appendDuringLog) await db.run(
+                'UPDATE runtime_journal SET content=substr(content||:suffix,-64000) WHERE chat_id=:chat',
+                { ':chat': params.chat_id, ':suffix': appendDuringLog });
             if (method === 'editMessageMedia') {
                 assert.match(await log(1), /gedcom\.read\.indi[\s\S]+gedcom\.read\.chil[\s\S]+gedcom\.read\.fam[\s\S]+gedcom\.built from=0 cursor=\d+[\s\S]+gedcom\.upload bytes=\d+\n$/);
                 exportSeen = true;
@@ -571,6 +575,8 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(await db.$count(indi), 3);
             const cancelled = await prompt();
             assert.equal(cancelled.document.filename, 'log.txt');
+            assert.match(new TextDecoder().decode(cancelled.document.bytes), /Выгрузка|watchdog|callback_query\.end/);
+            assert.equal(await log(1), '', 'Confirmed log upload consumes its snapshot and does not append itself');
             assert.match(cancelled.caption, /^Древо чата: таблица \| полей \| строк \| байт\nindi \| 20 \| 3 \| \d+\nfam \| 13 \| \d+ \| \d+\nchil \| 5 \| \d+ \| \d+\nedges \| 7 \| \d+ \| \d+\nУдалить всё древо чата\?$/);
             assert.deepEqual(cancelled.reply_markup.inline_keyboard[0].map(button => button.text), ['Да', 'Нет']);
             const [cancelYes, no] = buttons(cancelled);
@@ -628,23 +634,40 @@ if (process.argv[2] === '--run-bundle') {
             const filesBefore = trace.filter(row => row.method === 'sendDocument').length;
             await tap(yes, panel.id);
             assert.match(await log(1), /delete\.clear\.done[\s\S]+delete\.report[\s\S]+delete\.done/);
-            assert.match(await log(1), /SQLITE_BUSY/, 'Delete retains earlier journal entries');
+            assert.match(new TextDecoder().decode(panel.document.bytes), /SQLITE_BUSY/, 'Downloaded log includes preceding failure');
+            assert.doesNotMatch(await log(1), /SQLITE_BUSY/, 'Downloaded failure is no longer in the database');
             assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 0);
             assert.equal(await db.$count(indi, eq(indi.chatId, other.id)), 3);
             assert.equal(await db.$count(settings, eq(settings.chatId, chat.id)), 1);
             assert.equal(trace.filter(row => row.method === 'sendDocument').length, filesBefore, 'Delete makes no backup');
             await tap(yes, panel.id);
             assert.match(toast(), /устарел/);
+            appendDuringLog = 'concurrent entry\n';
             const empty = await prompt();
+            appendDuringLog = '';
+            assert.equal(await log(1), 'concurrent entry\n', 'Only the confirmed snapshot is removed');
             assert.equal(empty.caption, 'Древо чата: таблица | полей | строк | байт\nindi | 20 | 0 | 0\nfam | 13 | 0 | 0\nchil | 5 | 0 | 0\nedges | 7 | 0 | 0\nДрево чата пусто.');
             assert.deepEqual(empty.reply_markup.inline_keyboard, []);
             const fileCount = trace.filter(row => row.method === 'sendDocument').length;
             await command('/log');
             assert.equal(trace.filter(row => row.method === 'sendDocument').length, fileCount);
             await command(tree);
+            appendDuringLog = 'x'.repeat(64000);
+            await prompt();
+            assert.equal(await log(1), appendDuringLog, 'Truncation during upload must not clear newer entries');
+            appendDuringLog = '';
+            await prompt();
+            await command('/');
+            ambiguousLog = true;
+            const beforeAmbiguous = await log(1);
+            await tap('tree:delete');
+            ambiguousLog = false;
+            assert.ok((await log(1)).startsWith(beforeAmbiguous), 'An unconfirmed response must not discard the journal');
             failLog = true;
+            const beforeFailure = await log(1);
             const fallback = await prompt();
             failLog = false;
+            assert.ok((await log(1)).startsWith(beforeFailure), 'A rejected upload must not discard the journal');
             assert.match(fallback.text, /Удалить всё древо чата\?[\s\S]+Журнал не приложен/);
             await tap(buttons(fallback)[1], fallback.id);
             assert.equal(toast(), 'Отменено');
