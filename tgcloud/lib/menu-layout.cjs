@@ -1,6 +1,7 @@
 'use strict';
 
 const { REL_DEFS } = require('./religion.cjs');
+const { isHelpText } = require('./text.cjs');
 
 const icons = Object.freeze({ gedcom: '🧬', links: '🔗', csv: '🧾', html: '🌐', epub: '📖', pdf: '🖨️', bell: '🔔' });
 const exportFormats = Object.freeze(Object.keys(icons));
@@ -37,4 +38,9 @@ function focusMarkupState(markup) {
         detail: buttons.some(button => button.callback_data?.startsWith('foc:mon:')) };
 }
 
-module.exports = { exportFormats, exportIcons: icons, mainLayout, focusLayout, focusMarkupState };
+function isSlashMenu(markup, text) {
+    const buttons = (markup?.inline_keyboard ?? []).flat();
+    return buttons.some(button => /^export:(?:gedcom|links|csv|html|epub|pdf|bell)$/.test(button.callback_data ?? '')) || isHelpText(text);
+}
+
+module.exports = { exportFormats, exportIcons: icons, mainLayout, focusLayout, focusMarkupState, isSlashMenu };

@@ -541,8 +541,8 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const local = ctx?.local;
     const fileExport = ctx?.fileExport;
     const focus = local ?? fileExport;
-    const report = text => api.sendMessage({ chat_id: chatId, text,
-        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
+    const report = fileExport?.report ?? (text => api.sendMessage({ chat_id: chatId, text,
+        ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) }));
     if (format === 'bell') {
         const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
         try {
@@ -598,7 +598,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         } catch (e) {
             journal?.error('bell', e);
             console.error("bell text:", e.message);
-            await finish("Не удалось подготовить список. Попробуйте ещё раз.").catch(err => {
+            await finish("Не удалось подготовить список. Попробуйте ещё раз.", true).catch(err => {
                 journal?.error('bell.status', err);
                 console.error('bell status:', err.message);
             });

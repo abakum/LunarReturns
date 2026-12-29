@@ -134,4 +134,20 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
     assert.equal(sql.prepare('SELECT COUNT(*) n FROM ged_export_part').get().n, 0);
     assert.deepEqual(messages.at(-1).reply_parameters, { message_id: 98, allow_sending_without_reply: true });
     assert.equal(messages.at(-1).message_thread_id, 55);
+
+    const origin = { kind: 'callback', origin: true, source: 70 };
+    const stale = await claim(await start(23, 'stale', { ...origin, textPublication: 'sending', files: { 0: { panel: 70, phase: 'publishing' } } }));
+    assert.equal(await start(23, 'repeat', origin), null, 'Panel ownership is exclusive even for two chat readers');
+    assert.ok(await start(23, 'sibling-panel', { ...origin, source: 71 }));
+    assert.equal((await write(stale)).rowsAffected, 1);
+    now += 18001;
+    const latest = await start(23, 'latest', origin);
+    assert.ok(latest, 'An expired panel lease does not block a successor');
+    const history = [calls.length, messages.length];
+    await w.sweepExportWatchdog(journal);
+    assert.deepEqual([calls.length, messages.length], history, 'Watchdog cannot touch a panel or send notices for an old menu attempt');
+    assert.equal(life(23, 'stale'), 'failed');
+    assert.equal(life(23, 'latest'), 'queued');
+    assert.equal((await write(stale, 1)).rowsAffected, 0);
+    assert.equal(sql.prepare('SELECT COUNT(*) n FROM ged_export_part').get().n, 0);
 });

@@ -8,6 +8,7 @@ import { fileBaseOf } from '../lib/chart.cjs';
 import { datelessFocusList } from '../lib/flat.cjs';
 import { sendFlatPack } from '../lib/bot.js';
 import { REL_DEFS, religiousYear } from '../lib/religion.cjs';
+import { isSlashMenu } from '../lib/menu-layout.cjs';
 import {
     isHelpText, GED_TTL, relMarkup, getSettings, patchSetting, startMarkup, chatAdmin, jubileeMarkup,
     recordOf, recordByXref, sendLong,
@@ -25,37 +26,51 @@ import { bindTreeDelete, consumeRuntimeLog, consumeTreeDelete, importDbStats, ma
 import { localDbStats, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } from '../lib/tree-stats.cjs';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { queueGedcomExport, stopGedcomExport } from '../tasks/exportGedcom.js';
-import { cancelFileExport, queueFileExport } from '../lib/file-export-job.js';
+import { cancelFileExport, queueFileExport, withFileExportOrigin } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { cancelImportTask, importActionMarkup, importBlocksEdit, importProgressText,
     importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
 import { finishInterruptedImport } from '../lib/import-watchdog.js';
 
 const exportTap = /^(foc:)?export:(gedcom|html|epub|pdf|links|csv|bell)$/;
-const treeDeleteTap = /^tree:delete:(yes|no):([a-z0-9]{1,40})$/;
+const treeDeleteTap = /^tree:delete:(yes|no):([a-z0-9]{1,40})(:origin)?$/;
 const emptyInline = { inline_keyboard: [] };
+const legacyMenuBell = data => data === 'bell' || data === 'bell:help';
+const menuOrigin = message => message?.message_id > 0 && isSlashMenu(message.reply_markup, message.text);
+const panelEditRefused = error => [400, 403, 404].includes(error?.code) && !missingWorkMessage(error) &&
+    /can(?:not|'t) (?:edit|add|change|replace)|can(?:not|'t) be edited|not allowed to edit|no (?:text|media|caption) in the message|editing .*not supported|(?:unknown|unsupported) method|method not found/i
+        .test(error.description ?? error.message ?? '');
+const notModified = error => error?.code === 400 && /not modified/i.test(error.description ?? error.message ?? '');
+const confirmedEdit = (result, id) => result === true || result?.message_id === id;
 
 export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
+    const answer = async text => {
+        journal.answered();
+        await api.answerCallbackQuery({ callback_query_id: cq.id, text });
+    };
+    const data = cq.data ?? '';
+    const run = () => handleCallback(cq, ctx, journal);
+    let runPanel = run;
     if (!ctx?.local && cq.message?.chat?.id != null) {
-        const answer = async text => {
-            await api.answerCallbackQuery({ callback_query_id: cq.id, text });
-            journal.answered();
-        };
+        const origin = menuOrigin(cq.message);
+        runPanel = () => withFileExportOrigin(cq, answer, journal, run);
         if (/^xf:[\da-z]+:(?:all|\d+)$/.test(cq.data ?? '')) return cancelFileExport(cq, answer, journal);
         const tapped = exportTap.exec(cq.data ?? '');
         if (tapped) {
+            if (!tapped[1] && origin) return queueFileExport('callback', cq, tapped[2], journal, answer, { origin: true });
             if (!tapped[1] && tapped[2] === 'gedcom')
                 return queueGedcomExport(cq.message, journal, { id: cq.id, user: cq.from?.id, answer });
             return queueFileExport('callback', cq, tapped[2], journal, answer);
         }
+        if (origin && legacyMenuBell(data)) return queueFileExport('callback', cq, 'bell', journal, answer, { origin: true });
         if (['bell', 'flat', 'tree', 'focbell', 'foctree', 'focflat', 'dateless:bell', 'dateless:tree', 'dateless:flat'].includes(cq.data))
             return queueFileExport('callback', cq, null, journal, answer);
-        if (cq.data === 'close' && await cancelFileExport(cq, answer, journal, true)) return;
+        if (data === 'close' && await cancelFileExport(cq, answer, journal, true, { origin })) return;
     }
     if (ctx?.local || cq.message?.chat?.id == null || /^gedexport:stop(?::[a-z0-9]+)?$|^job:stop:/.test(cq.data ?? ''))
         return handleCallback(cq, ctx, journal);
-    if (cq.data === 'close' || cq.data === 'tree:delete' || cq.data?.startsWith('tree:delete:no:') || staleDelete.test(cq.data ?? ''))
-        return handleCallback(cq, ctx, journal);
+    if (data === 'close') return run();
+    if (data === 'tree:delete' || data.startsWith('tree:delete:no:') || staleDelete.test(data)) return runPanel();
     const busy = async () => {
         await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Древо чата занято. Повторите позже.' });
         journal.answered();
@@ -63,7 +78,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     if (!/^(?:doc:yes:|job:(?:yes|resume|no):|ged:|tree:delete:yes:|del1:|dateless:delete$|rel:)/.test(cq.data ?? ''))
         return withChatReader(cq.message.chat.id, `callback:${cq.id}`, busy,
             async () => !await importBlocksEdit(cq.message.chat.id) ? handleCallback(cq, ctx, journal) : busy(), journal);
-    return withChatGate(cq.message.chat.id, cq.id, busy, () => handleCallback(cq, ctx, journal), journal,
+    return withChatGate(cq.message.chat.id, cq.id, busy, () => /^(?:rel:|tree:delete:yes:)/.test(data) ? runPanel() : run(), journal,
         /^(?:doc:yes:|job:(?:yes|resume|no):)/.test(cq.data ?? '') ? 'import-admission' : 'mutation');
 });
 
@@ -71,6 +86,21 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
     const { chat, message_id, message_thread_id } = cq.message;
     const chatId = chat.id, userId = cq.from?.id, local = ctx?.local;
     const target = { chat_id: chatId, ...(message_thread_id > 0 ? { message_thread_id } : {}) };
+    const origin = local?.platform !== 'wb' && menuOrigin(cq.message);
+    const updatePanel = async (text, reply_markup) => {
+        const panel = { chat_id: chatId, message_id, reply_markup };
+        try {
+            const result = cq.message.document
+                ? await api.editMessageCaption({ ...panel, caption: text })
+                : await api.editMessageText({ ...panel, text });
+            if (!confirmedEdit(result, message_id)) throw new Error('Delete panel edit not confirmed');
+            return message_id;
+        } catch (error) {
+            if (notModified(error)) return message_id;
+            if (!panelEditRefused(error)) throw error;
+            return (await api.sendMessage({ ...target, text, reply_markup }))?.message_id;
+        }
+    };
     const strip = id => api.editMessageReplyMarkup({ chat_id: chatId, message_id: id, reply_markup: emptyInline })
         .catch(error => { if (!/not modified/i.test(error.description ?? error.message ?? '')) journal?.error('delete.markup', error); });
     if (staleDelete.test(cq.data)) {
@@ -87,19 +117,25 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
             rows = local ? await local.isolated(() => localDbStats(local.connection, chatId)) : await importDbStats(chatId);
         } catch (error) {
             journal?.error('delete.stats', error);
-            await api.sendMessage({ ...target, text: 'Не удалось получить статистику БД.' });
+            const text = 'Не удалось получить статистику БД.';
+            if (origin) await updatePanel(text, cq.message.reply_markup).catch(error => journal?.error('delete.panel', error));
+            else await api.sendMessage({ ...target, text });
             return;
         }
         const hasTree = treeRowCount(rows) > 0;
         const text = `${presentDbStats(rows)}\n${hasTree ? deleteQuestion : emptyTree}`;
         const id = hasTree ? local ? await local.deletions.offer(chatId, userId, '', '')
             : cq.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-32) || Date.now().toString(36) : null;
+        const suffix = origin ? ':origin' : '';
         const reply_markup = id ? { inline_keyboard: [[
-            { text: 'Да', callback_data: `tree:delete:yes:${id}` },
-            { text: 'Нет', callback_data: `tree:delete:no:${id}` },
+            { text: 'Да', callback_data: `tree:delete:yes:${id}${suffix}` },
+            { text: 'Нет', callback_data: `tree:delete:no:${id}${suffix}` },
         ]] } : emptyInline;
         let panelId;
-        if (local) {
+        if (origin && local) {
+            try { panelId = await updatePanel(text, reply_markup); }
+            catch (error) { journal?.error('delete.panel', error); }
+        } else if (local) {
             try {
                 await api.editMessageText({ chat_id: chatId, message_id, text, reply_markup });
                 panelId = message_id;
@@ -110,8 +146,17 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
         } else {
             try {
                 const log = await readRuntimeLog(chatId);
-                const sent = await api.sendDocument({ ...target, caption: text, reply_markup, document: new InputFile(
-                    new TextEncoder().encode(log || 'Журнала пока нет.\n'), 'log.txt', { type: 'text/plain' }) });
+                const document = new InputFile(new TextEncoder().encode(log || 'Журнала пока нет.\n'), 'log.txt', { type: 'text/plain' });
+                let sent;
+                if (origin) {
+                    try {
+                        const result = await api.editMessageMedia({ chat_id: chatId, message_id, reply_markup,
+                            media: { type: 'document', media: document, caption: text } });
+                        if (!confirmedEdit(result, message_id)) throw new Error('Log edit not confirmed');
+                        sent = { message_id };
+                    } catch (error) { if (!panelEditRefused(error)) throw error; }
+                }
+                if (!sent) sent = await api.sendDocument({ ...target, caption: text, reply_markup, document });
                 if (!(Number.isSafeInteger(sent?.message_id) && sent.message_id > 0)) throw new Error('Log upload not confirmed');
                 panelId = sent.message_id;
                 try {
@@ -120,7 +165,15 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
                 } catch (error) { journal?.error('delete.log.consume', error); }
             } catch (error) {
                 journal?.error('delete.log', error);
-                panelId = (await api.sendMessage({ ...target, text: text + '\nЖурнал не приложен.', reply_markup }))?.message_id;
+                // A lost acknowledgement cannot justify a second publication or a live confirmation.
+                if (origin) {
+                    if (!panelEditRefused(error)) {
+                        if (!missingWorkMessage(error)) await strip(message_id);
+                        return;
+                    }
+                    panelId = await updatePanel(text + '\nЖурнал не приложен.', reply_markup)
+                        .catch(error => journal?.error('delete.panel', error));
+                } else panelId = (await api.sendMessage({ ...target, text: text + '\nЖурнал не приложен.', reply_markup }))?.message_id;
             }
         }
         if (id && Number.isSafeInteger(panelId) && panelId > 0) {
@@ -130,13 +183,15 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
             } catch (error) {
                 journal?.error('delete.prompt.bind', error);
                 await strip(panelId);
-                await api.sendMessage({ ...target, text: 'Не удалось сохранить запрос на удаление. Откройте статистику заново.' });
+                const text = 'Не удалось сохранить запрос на удаление. Откройте статистику заново.';
+                if (origin && panelId === message_id) await updatePanel(text, emptyInline).catch(error => journal?.error('delete.panel', error));
+                else await api.sendMessage({ ...target, text });
             }
         }
         return;
     }
 
-    const [, action, id] = treeDeleteTap.exec(cq.data);
+    const [, action, id, sourcePanel] = treeDeleteTap.exec(cq.data);
     const stale = 'Запрос устарел или недоступен';
     const match = () => local ? local.deletions.match(chatId, id, message_id, userId, GED_TTL)
         : matchTreeDelete(chatId, id, message_id, userId);
@@ -146,7 +201,8 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
     if (action === 'no') {
         if (!await consume(row)) return answer(stale);
         await answer('Отменено');
-        await strip(message_id);
+        if (sourcePanel) await updatePanel('Удаление отменено.', emptyInline).catch(error => journal?.error('delete.panel', error));
+        else await strip(message_id);
         return;
     }
     if (!await canDeleteChatTree(chat, userId, journal)) return answer('Только владелец чата');
@@ -167,14 +223,22 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
     } catch (error) {
         journal?.error(null, error);
         if (!consumed) await answer('Не удалось удалить древо');
-        if (consumed) await strip(message_id);
-        await api.sendMessage({ ...target, text: 'Не удалось завершить очистку древа. Подробности: / → 🗑️.' });
+        const text = 'Не удалось завершить очистку древа. Подробности: / → 🗑️.';
+        if (sourcePanel && consumed) await updatePanel(text, emptyInline).catch(error => journal?.error('delete.panel', error));
+        else {
+            if (consumed) await strip(message_id);
+            await api.sendMessage({ ...target, text });
+        }
         return;
     }
     if (!consumed) return answer(stale);
     await stage?.(`report count=${count}`);
-    await strip(message_id);
-    await api.sendMessage({ ...target, text: count ? `Древо чата удалено. Строк древа: ${count}.` : emptyTree });
+    const text = count ? `Древо чата удалено. Строк древа: ${count}.` : emptyTree;
+    if (sourcePanel) await updatePanel(text, emptyInline).catch(error => journal?.error('delete.panel', error));
+    else {
+        await strip(message_id);
+        await api.sendMessage({ ...target, text });
+    }
     journal?.step('delete.done');
 }
 
@@ -329,8 +393,9 @@ export async function handleCallback(cq, ctx, journal) {
             });
 
     const legacyWbBell = ctx?.local?.platform === 'wb' && ['bell', 'bell:help', 'focbell'].includes(data);
+    const legacyLocalMenuBell = ctx?.local?.runSourceExport && menuOrigin(cq.message) && legacyMenuBell(data);
     const tapped = exportTap.exec(data);
-    if (tapped || legacyWbBell) {
+    if (tapped || legacyWbBell || legacyLocalMenuBell) {
         const [, focused, format] = tapped ?? [null, data === 'focbell', 'bell'];
         let rec = null, radius = 1;
         if (focused) {
@@ -353,8 +418,10 @@ export async function handleCallback(cq, ctx, journal) {
         }
         await answer('Готовлю выгрузку…');
         const { chat, message_id, message_thread_id } = cq.message;
-        return runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
+        const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
             publishAttachment: ctx?.local?.publishAttachment }, rec, radius, ctx, journal);
+        if (!focused && ctx?.local?.runSourceExport && menuOrigin(cq.message)) return ctx.local.runSourceExport(format, run);
+        return run();
     }
 
     // большой текст — ВЕСЬ текст одним файлом: «.ged.txt» (роспись древа) либо
@@ -392,20 +459,38 @@ export async function handleCallback(cq, ctx, journal) {
     };
 
     if (data.startsWith("rel:")) {
-        const key = cards ? data.slice(4).replace(/:shown$/, '') : data.slice(4);
+        const telegram = ctx?.local?.platform !== 'wb';
+        if (telegram && (cq.message.chat.type !== 'private' || cq.from?.id !== chatId))
+            return answer('Календарь доступен только в личном чате');
+        const key = data.slice(4).replace(/:shown$/, '');
         if (!Object.hasOwn(REL_DEFS, key)) { await answer(); return; }
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
         // календарь уже показан в этом сообщении (заголовок совпадает) — toggle,
         // иначе первый тап: показать календарь (как в VK-боте)
-        const cur = cq.message?.text;
-        const shown = cards ? data === `rel:${key}:shown` : cur !== undefined && cur.split("\n", 1)[0] === head;
+        const cur = cq.message.text ?? cq.message.caption;
+        const shown = cards ? data === `rel:${key}:shown` : cur?.split('\n', 1)[0] === head;
         if (shown) {
             const enabled = await patchSetting(chatId, key);
             await answer((enabled ? "🔔 " : "🔕 ") + key);
         } else {
             await answer("календарь на год");
         }
-        await editText(head + "\n" + religiousYear(key), relMarkup(chatId, await getSettings(chatId), cards ? key : undefined));
+        const text = head + '\n' + religiousYear(key);
+        const markup = relMarkup(chatId, await getSettings(chatId), key);
+        if (!telegram) await editText(text, markup);
+        else {
+            const fallback = () => api.sendMessage({ chat_id: chatId, text, reply_markup: markup,
+                ...(cq.message.message_thread_id > 0 ? { message_thread_id: cq.message.message_thread_id } : {}) });
+            if (cq.message.document && text.length > 1024) return fallback();
+            try {
+                if (cq.message.document) await api.editMessageCaption({ chat_id: chatId, message_id: cq.message.message_id, caption: text, reply_markup: markup });
+                else await api.editMessageText({ chat_id: chatId, message_id: cq.message.message_id, text, reply_markup: markup });
+            } catch (error) {
+                if (notModified(error)) return;
+                journal?.error('calendar.edit', error);
+                if (panelEditRefused(error)) await fallback();
+            }
+        }
         return;
     }
 

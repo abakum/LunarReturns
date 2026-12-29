@@ -11,6 +11,7 @@ const { DEAT_Y_ABT } = require('./event-time.cjs');
 const REPLY_TARGET_ERROR = "Не удалось найти цитируемую запись в древе этого чата. Ответьте на актуальное событие пользователя, расчёт, фокус или экспорт ветви самого бота с однозначным героем. Для всего чата отправьте команду без ответа.";
 
 const DAILY_HELP = 'Блок «Сейчас» приходит ежедневно, если включён колокольчик или хотя бы один религиозный календарь.\n';
+const CLOUD_DAILY_HELP = 'В 09:00 МСК бот присылает сводку, если есть события по действующим подпискам.\n';
 const GEDCOM_BACKUP_NAME = 'Прежнее древо чата.ged';
 const HELP = "Отправьте событие, покажу лунно-солнечные юбилеи:\n"
     + "Иван 1950-01-02 12:30 (Пермь)\n"
@@ -38,7 +39,7 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "Формат росписи: https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md";
 
 function helpText(settings = {}, scheduled = true) {
-    return (scheduled ? HELP : HELP.replace(DAILY_HELP, ''))
+    return (scheduled ? HELP : HELP.replace(DAILY_HELP, CLOUD_DAILY_HELP))
         .replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
         .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
         .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
@@ -46,7 +47,7 @@ function helpText(settings = {}, scheduled = true) {
 
 function isHelpText(text) {
     const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)');
-    return normalized === HELP || normalized === helpText({}, false);
+    return normalized === HELP || normalized === helpText({}, false) || normalized === HELP.replace(DAILY_HELP, '');
 }
 
 // примерная дата текстом: гранулярность G — урезание («1234», «1234-05»),

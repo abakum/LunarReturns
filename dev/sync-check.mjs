@@ -97,6 +97,8 @@ assert.equal(currentHelp, TG.helpText({ hide: true }));
 assert.match(currentHelp, /^Блок «Сейчас» приходит ежедневно/m);
 const cloudHelp = TG.helpText({ html: true }, false);
 assert.doesNotMatch(cloudHelp, /Блок «Сейчас» приходит ежедневно/);
+assert.match(cloudHelp, /В 09:00 МСК.*если есть события/);
+assert.ok(TG.isHelpText(cloudHelp.replace(/^В 09:00 МСК.*\n/m, '')), 'Legacy cloud help remains a menu');
 assert.ok(TG.isHelpText(currentHelp) && TG.isHelpText(cloudHelp));
 const TGP = await import(path.join(ROOT, 'tgcloud', 'lib', 'parse.cjs'));
 const TGOS = await import(path.join(ROOT, 'tgcloud', 'lib', 'religion.cjs'));

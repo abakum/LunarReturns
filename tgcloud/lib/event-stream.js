@@ -53,10 +53,10 @@ export async function readAnniversaryPage(chatId, deadline, table, mmdd, options
     }
 }
 
-export async function streamBell(chatId, deadline, mmdd, journal, budget = 4000) {
+export async function streamBell(chatId, deadline, mmdd, journal, budget = 4000, beforePage) {
     const prefix = eventListPrefix(mmdd, budget);
     const started = Date.now();
-    const candidates = await scanEvents(chatId, deadline, { stage: 'export.bell', journal }, prefix.add);
+    const candidates = await scanEvents(chatId, deadline, { stage: 'export.bell', journal, beforePage }, prefix.add);
     journal.step(`export.bell.scan candidates=${candidates} retained=${prefix.size} ms=${Date.now() - started}`);
     return prefix.text();
 }

@@ -1,10 +1,12 @@
 import { api, db, InputFile, tasks } from 'sdk';
 import { and, eq } from 'sdk/db';
 import { focusView, gedExportPart } from '../schema.js';
-import { hasOtherReaders, readExportGate, sourceExportGates } from './chat-gate.js';
+import { acquireSourcePanel, hasOtherReaders, readExportGate, releaseGate, retireSourcePanel, sourceExportGates } from './chat-gate.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport,
     ownsExport, wakeExport } from './export-watchdog.js';
-import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, getSettings, isDatelessView, missingWorkMessage } from './bot.js';
+import { VIEW_AGE, branchFlatText, cutLines, edgeKids, editWorkText, flatRowsFrom, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
+import { fileBaseOf } from './chart.cjs';
+import { exportIcons, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
@@ -21,8 +23,12 @@ const key = (state, index) => exportPartPrefix(state) + index;
 const topic = payload => payload.message_thread_id > 0 ? { message_thread_id: payload.message_thread_id } : {};
 const partSize = 32768;
 const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const confirmedId = sent => Number.isSafeInteger(sent?.message_id) && sent.message_id > 0;
+const editUnavailable = error => [400, 403, 404].includes(error?.code) && !missingWorkMessage(error)
+    && /message can(?:not|'t) be edited|(?:can(?:not|'t)|not allowed to) (?:edit|add|change|replace)|no (?:text|media|caption) in the message|editing .*not supported|(?:unknown|unsupported) method|method not found/i
+        .test(error.description ?? error.message ?? '');
 
-function payloadOf(kind, source) {
+function payloadOf(kind, source, format, origin) {
     const message = kind === 'message' ? source : source.message;
     const take = ({ chat, from, sender_chat, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup }) =>
         ({ chat, from, sender_chat, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup });
@@ -31,10 +37,17 @@ function payloadOf(kind, source) {
         if (message.reply_to_message) payload.reply_to_message = take(message.reply_to_message);
         return payload;
     }
-    return { id: source.id, from: source.from, data: source.data, message: payload };
+    if (origin) {
+        payload.document = message.document;
+        if (message.reply_to_message) {
+            const { message_id, chat } = message.reply_to_message;
+            payload.reply_to_message = { message_id, chat: chat && { id: chat.id } };
+        }
+    }
+    return { id: source.id, from: source.from, data: origin ? `export:${format}` : source.data, message: payload };
 }
 
-export async function queueFileExport(kind, source, format, journal, answer) {
+export async function queueFileExport(kind, source, format, journal, answer, { origin = false } = {}) {
     const message = kind === 'message' ? source : source.message;
     const chatId = message.chat.id;
     const target = { chat_id: chatId, ...topic(message), reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } };
@@ -42,7 +55,7 @@ export async function queueFileExport(kind, source, format, journal, answer) {
     const id = kind === 'callback' ? 'c' + (source.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-32) || Date.now().toString(36))
         : 'm' + message.message_id.toString(36);
     let row = await createExport(chatId, id, { status: 'files', user: source.from?.id, threadId: message.message_thread_id,
-        source: message.message_id, kind, format, payload: payloadOf(kind, source), files: {} });
+        source: message.message_id, kind, format, payload: payloadOf(kind, source, format, origin), files: {}, ...(origin && { origin }) });
     if (!row) { journal.step('export.files.busy gate'); return onBusy(); }
     const state = exportState(row);
     journal.step(`tree.RO.set operation=export-files id=${id}`);
@@ -70,16 +83,67 @@ export async function queueFileExport(kind, source, format, journal, answer) {
     }
 }
 
-export async function cancelFileExport(cq, answer, journal, closing = false) {
+export async function withFileExportOrigin(cq, answer, journal, run) {
+    const row = await acquireSourcePanel(cq.message.chat.id, cq.message.message_id, cq.id);
+    if (!row) return answer(busy);
+    try { return await run(); }
+    finally { await releaseGate(row).catch(error => journal.error('export.origin.release', error)); }
+}
+
+async function closeOrigin(cq, answer, journal, verified) {
+    const { chat, message_id: panel } = cq.message;
+    const operation = async () => (await sourceExportGates(chat.id, panel)).find(row => exportState(row).origin);
+    if (!verified && !await operation()) return false;
+    const guard = await acquireSourcePanel(chat.id, panel, cq.id, true);
+    if (!guard) { await answer(busy); return true; }
+    let deleted = false;
+    try {
+        let row, state;
+        while ((row = await operation())) {
+            state = exportState(row);
+            if (state.user !== cq.from?.id) { await answer('Только инициатор операции'); return true; }
+            if (state.stopping) break;
+            if ((row = await changeExport(row, { ...state, stopping: true }))) break;
+        }
+        await answer(row ? 'Выгрузка остановлена' : 'Закрываю');
+        if (row && state.replacement) {
+            // Fence the replacement too if the worker releases its lease during close.
+            const replacement = await acquireSourcePanel(chat.id, state.replacement, cq.id, true, panel);
+            if (replacement) {
+                let removed = false;
+                try { removed = await api.deleteMessage({ chat_id: chat.id, message_id: state.replacement }) === true; }
+                catch (error) {
+                    removed = missingWorkMessage(error);
+                    if (!removed) journal.error('export.origin.close.replacement', error);
+                } finally {
+                    await (removed ? retireSourcePanel(replacement) : releaseGate(replacement)).catch(error => journal.error('export.origin.release', error));
+                }
+            }
+        }
+        try { deleted = await api.deleteMessage({ chat_id: chat.id, message_id: panel }) === true; }
+        catch (error) {
+            deleted = missingWorkMessage(error);
+            if (!deleted) journal.error('export.origin.close', error);
+        }
+        if (row && state.lifecycle === 'queued') await finishExport(row, journal, 'cancelled');
+        return true;
+    } finally {
+        await (deleted ? retireSourcePanel(guard) : releaseGate(guard)).catch(error => journal.error('export.origin.release', error));
+    }
+}
+
+export async function cancelFileExport(cq, answer, journal, closing = false, { origin = false } = {}) {
     const { chat, message_id: panel } = cq.message;
     const [, token, index] = (cq.data ?? '').split(':');
+    if (closing && await closeOrigin(cq, answer, journal, origin)) return true;
     // Closing a source panel must not cancel a different user's export of it.
     const id = closing ? (await sourceExportGates(chat.id, panel)).map(row => JSON.parse(row.progress))
-        .find(state => state.user === cq.from?.id && !state.stopping)?.id : token;
+        .find(state => !state.origin && state.user === cq.from?.id && !state.stopping)?.id : token;
     if (closing && !id) return false;
     for (;;) {
         const row = await readExportGate(chat.id, id);
         const state = exportState(row);
+        if (state.origin) { await answer('Запрос устарел или недоступен'); return true; }
         const all = closing || index === 'all';
         const file = state.files?.[index];
         const alive = state.status === 'files' && ['queued', 'running'].includes(state.lifecycle) && row.expires > Date.now() && (closing || id === state.id);
@@ -89,7 +153,7 @@ export async function cancelFileExport(cq, answer, journal, closing = false) {
         if (!valid || state.stopping || !all && !['ready', 'panel'].includes(file.phase)) {
             if (closing) return false;
             await answer('Запрос устарел или недоступен');
-            if (!valid || !all && file.phase !== 'publishing')
+            if ((!valid || !all && file.phase !== 'publishing') && !isSlashMenu(cq.message.reply_markup, cq.message.text))
                 await api.editMessageReplyMarkup({ chat_id: chat.id, message_id: panel, reply_markup: emptyButtons }).catch(() => {});
             return true;
         }
@@ -144,9 +208,115 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const mark = (index, stage) => journal.step(`export.files id=${id} file=${index} ${stage}`);
     const message = state.kind === 'message' ? state.payload : state.payload.message;
     const target = message_id => ({ chat_id: chatId, message_id });
+    const origin = state.origin;
+    const source = state.source;
+    const sourceMarkup = message.reply_markup ?? emptyButtons;
+    const label = origin && exportIcons[state.format] + '⏳';
+    const quotedId = message.reply_to_message?.message_id;
+    const originalReply = confirmedId(message.reply_to_message) && quotedId !== source
+        && (message.reply_to_message.chat?.id == null || message.reply_to_message.chat.id === chatId) ? { message_id: quotedId } : undefined;
+    const check = async () => {
+        guardGedcom(deadline);
+        await refresh();
+        if (state.stopping) throw new Error('Export cancelled');
+        guardGedcom(deadline);
+    };
+    const editSource = async (text, entities, probe = false) => {
+        await check();
+        try {
+            const args = { ...target(source), reply_markup: sourceMarkup };
+            const sent = probe ? await api.editMessageReplyMarkup(args)
+                : message.document ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, 1024, 0, false), caption_entities: entities })
+                : await api.editMessageText({ ...args, text, entities });
+            if (sent !== true && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
+        } catch (error) {
+            if (!(error?.code === 400 && /message is not modified/i.test(error.description ?? error.message))) throw error;
+        }
+    };
+    const showOrigin = async () => {
+        const now = Date.now();
+        if (state.separate || now - (state.lastDot ?? -Infinity) < 5000 || deadline - now < 500) return;
+        const dots = Math.min(30, (state.dots ?? -1) + 1);
+        if (!await save(s => !s.stopping && { ...s, dots, lastDot: now })) return;
+        try { await editSource(label + '.'.repeat(dots)); }
+        catch (error) {
+            if (!editUnavailable(error) || !await save(s => !s.stopping && { ...s, separate: true })) throw error;
+        }
+    };
+    const checkOriginProgress = async () => { await check(); await showOrigin(); };
+    const remove = async message_id => {
+        try { return await api.deleteMessage(target(message_id)) === true; }
+        catch (error) {
+            if (missingWorkMessage(error)) return true;
+            journal.error('export.origin.delete', error);
+            return false;
+        }
+    };
+    // Separate results are not interactive until we know their ID and can fence cancellation.
+    const sendOrigin = async (send, args, replace = false, attachment = false) => {
+        if (!attachment && !await save(s => !s.stopping && { ...s, textPublication: 'sending' })) return false;
+        await check();
+        let sent;
+        try {
+            sent = await send({ chat_id: chatId, ...topic(message), ...args,
+                reply_parameters: replace ? originalReply : { message_id: source } });
+            if (!confirmedId(sent) || sent.message_id === source) throw new Error('Unconfirmed replacement panel');
+        } catch (error) {
+            if (!attachment && !ambiguousExportPublication(error)) await save(s => ({ ...s, textPublication: 'failed' }));
+            throw error;
+        }
+        const replacement = sent.message_id;
+        let saved = false;
+        try {
+            saved = await save(s => !s.stopping && { ...s, replacement, ...(!attachment && { textPublication: 'done' }) });
+        } finally { if (!saved) await remove(replacement); }
+        if (!saved) return false;
+        if (replace) {
+            await check();
+            // Keep the old ID fenced if it is deleted; never retarget this attempt to the replacement.
+            if (await remove(source)) await save(s => ({ ...s, retiredSource: source }));
+            else if (!state.separate) await editSource(message.caption ?? '', message.caption_entities).catch(error => journal.error('export.origin.restore', error));
+        }
+        await check();
+        try {
+            await api.editMessageReplyMarkup({ ...target(replacement), reply_markup: sourceMarkup });
+        } catch (error) { if (!missingWorkMessage(error)) journal.error('export.origin.markup', error); }
+        return true;
+    };
+    const restoreOrigin = async () => {
+        if (!state.separate) await editSource(message.document ? message.caption ?? '' : message.text || label,
+            message.document ? message.caption_entities : message.entities);
+    };
+    const reportOrigin = async (text, failure = false) => {
+        if (!await save(s => !s.stopping && !s.textPublication && { ...s, textPublication: 'sending' })) return;
+        try {
+            const replace = state.format === 'bell' && Boolean(message.document) && !failure;
+            if (replace || state.separate) {
+                // Check again in case the source vanished during computation.
+                try { await editSource(label + '.'.repeat(state.dots ?? 0), undefined, state.separate); }
+                catch (error) { if (!editUnavailable(error)) throw error; }
+                await sendOrigin(args => api.sendMessage(args), { text }, replace);
+            } else {
+                try { await editSource(text); }
+                catch (error) {
+                    if (!editUnavailable(error)) throw error;
+                    await restoreOrigin().catch(error => { if (!editUnavailable(error)) throw error; });
+                    await sendOrigin(args => api.sendMessage(args), { text });
+                }
+                await save(s => ({ ...s, textPublication: 'done' }));
+            }
+        } catch (error) {
+            journal.error('export.origin.text', error);
+            if (state.format === 'bell' && message.document && !(error instanceof GedcomDeadline) && !state.stopping && !missingWorkMessage(error))
+                await restoreOrigin().catch(error => { if (!missingWorkMessage(error)) journal.error('export.origin.restore', error); });
+            await save(s => ({ ...s, textPublication: s.textPublication === 'sending'
+                ? ambiguousExportPublication(error) ? 'unconfirmed' : 'failed' : s.textPublication }));
+        }
+    };
     const patchFile = (index, fields, expected) => save(s => !s.stopping && (!expected || s.files[index]?.phase === expected)
         ? { ...s, files: { ...s.files, [index]: { ...s.files[index], ...fields } } } : null);
     const showError = async (panel, text) => {
+        if (origin) return reportOrigin(text, true);
         if (!panel) return;
         const tapFormat = state.kind === 'callback' && /^export:(links|csv|bell|html|pdf|epub)$/.exec(state.payload.data)?.[1];
         const command = tapFormat ? '/' + tapFormat : state.kind === 'message' && !message.reply_to_message
@@ -168,6 +338,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         }
     };
     const point = async (index, file) => {
+        if (origin) return showOrigin();
         if (file.noDots || Date.now() - (file.lastDot ?? 0) < 5000 || deadline - Date.now() < 500) return;
         const dots = Math.min(4000, (file.dots ?? 0) + 1);
         if (!await patchFile(index, { dots, lastDot: Date.now() }, file.phase)) return;
@@ -191,7 +362,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             const current = await readExportGate(chatId, id);
             const last = exportState(current);
             if (!ownsExport(last, id, step, attempt, 'running') || current.expires <= Date.now()) return;
-            const status = last.stopping ? 'cancelled' : failed ? 'failed' : 'done';
+            const status = last.stopping ? 'cancelled' : failed || origin && (last.textPublication === 'failed'
+                || Object.values(last.files).some(file => file.phase === 'failed')) ? 'failed' : 'done';
             if (await finishExport(current, journal, status, { deadline, text: failed && !last.stopping ? 'Не удалось завершить выгрузку.' : undefined })) return;
         }
     };
@@ -213,7 +385,9 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
             try {
                 if (file.retryAt) await point(index, file);
-                const bytes = file.lines ? await readExportRecords(key(state, index), file.cursor, deadline) : new Uint8Array(file.size);
+                const validate = origin && state.format === 'gedcom' ? parts => parts[0]?.startsWith('0 HEAD\n')
+                    && /(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? '') : undefined;
+                const bytes = file.lines ? await readExportRecords(key(state, index), file.cursor, deadline, validate) : new Uint8Array(file.size);
                 for (let seq = 0; !file.lines && seq * partSize < file.size; seq++) {
                     guardGedcom(deadline);
                     const offset = seq * partSize;
@@ -229,10 +403,27 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                     await schedulePublish();
                     return;
                 }
-                const sent = await api.editMessageMedia({ ...target(file.panel), reply_markup: emptyButtons,
-                    media: { type: 'document', media: new InputFile(bytes, file.name, { type: file.type }),
-                        ...(file.caption === undefined ? {} : { caption: file.caption }) } });
-                if (sent?.message_id !== file.panel) throw new Error('Unconfirmed document edit');
+                const media = { type: 'document', media: new InputFile(bytes, file.name, { type: file.type }),
+                    ...(file.caption === undefined ? {} : { caption: file.caption }) };
+                let separate = origin && state.separate;
+                if (!separate) {
+                    try {
+                        if (origin) await check();
+                        const sent = await api.editMessageMedia({ ...target(file.panel), reply_markup: origin ? sourceMarkup : emptyButtons, media });
+                        if (sent?.message_id !== file.panel) throw new Error('Unconfirmed document edit');
+                    } catch (error) {
+                        if (!origin || !editUnavailable(error)) throw error;
+                        await restoreOrigin().catch(error => { if (!editUnavailable(error)) throw error; });
+                        separate = true;
+                    }
+                }
+                if (separate) {
+                    if (state.separate) {
+                        try { await editSource('', undefined, true); }
+                        catch (error) { if (!editUnavailable(error)) throw error; }
+                    }
+                    if (!await sendOrigin(args => api.sendDocument(args), { document: media.media, caption: media.caption }, false, true)) return;
+                }
                 await save(s => ({ ...s, files: { ...s.files, [index]: { ...s.files[index], phase: 'done', confirmed: true } } }));
                 mark(index, 'sent');
             } catch (error) {
@@ -247,7 +438,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                     await save(s => ({ ...s, files: { ...s.files, [index]: { ...s.files[index], phase: 'unconfirmed' } } }));
                 } else if (state.files[index]?.phase !== 'cancelled') {
                     await patchFile(index, { phase: 'failed' });
-                    if (!state.stopping) await showError(file.panel, 'Не удалось выложить файл.');
+                    if (!state.stopping && !(origin && missingWorkMessage(error))) await showError(file.panel, 'Не удалось выложить файл.');
                 }
             }
             await schedulePublish();
@@ -278,6 +469,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             await save(s => ({ ...s, textPublication: outcome }));
         };
         const startWork = async (_chat, _message, text) => {
+            if (origin) return { message_id: source, finish: reportOrigin };
             if (!state.parent) {
                 const sent = await api.sendMessage({ chat_id: chatId, ...topic(message), text,
                     reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true } });
@@ -303,17 +495,20 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             let file = state.files[i];
             try {
                 if (!file) {
-                    const label = (format === 'gedcom' ? 'ged' : format) + '⏳';
-                    if (!await patchFile(i, { label, phase: 'creating' })) return;
-                    const sent = await api.sendMessage({ chat_id: chatId, ...topic(message), text: label,
-                        reply_parameters });
-                    if (!sent?.message_id) throw new Error('Unconfirmed file panel');
-                    if (!await patchFile(i, { panel: sent.message_id, phase: 'panel' }, 'creating')) {
-                        await api.deleteMessage(target(sent.message_id)).catch(() => {});
-                        return;
+                    if (origin) {
+                        if (!await patchFile(i, { panel: source, phase: 'panel' })) return;
+                    } else {
+                        const label = (format === 'gedcom' ? 'ged' : format) + '⏳';
+                        if (!await patchFile(i, { label, phase: 'creating' })) return;
+                        const sent = await api.sendMessage({ chat_id: chatId, ...topic(message), text: label, reply_parameters });
+                        if (!sent?.message_id) throw new Error('Unconfirmed file panel');
+                        if (!await patchFile(i, { panel: sent.message_id, phase: 'panel' }, 'creating')) {
+                            await api.deleteMessage(target(sent.message_id)).catch(() => {});
+                            return;
+                        }
+                        await api.editMessageReplyMarkup({ ...target(state.files[i].panel), reply_markup: options(state, i) });
                     }
                     file = state.files[i];
-                    await api.editMessageReplyMarkup({ ...target(file.panel), reply_markup: options(state, i) });
                 }
                 await point(i, file);
                 await refresh();
@@ -323,7 +518,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 guardGedcom(deadline);
                 if (!document) {
                     if (await patchFile(i, { phase: 'done' }, 'panel')) {
-                        if (text) await editWorkText(chatId, file.panel, text, emptyButtons);
+                        if (origin) { if (text) await reportOrigin(text); else await restoreOrigin(); }
+                        else if (text) await editWorkText(chatId, file.panel, text, emptyButtons);
                         else await api.deleteMessage(target(file.panel)).catch(() => {});
                     }
                     return;
@@ -332,7 +528,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (records) {
                     const result = await appendExportRecords({ key: key(state, i), cursor: file.cursor,
                         owner: () => exportSqlOwner(row),
-                        records, deadline, journal, stage: 'export.flat', beforeWrite: async () => {
+                        records, deadline, journal, stage: format === 'gedcom' ? 'gedcom' : 'export.flat', beforeWrite: async () => {
                             await refresh();
                             if (state.stopping || state.files[i].phase !== 'panel') throw new Error('Export cancelled');
                             await point(i, state.files[i]);
@@ -361,7 +557,12 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 journal.error('export.files.render', error);
                 if (await patchFile(i, { phase: 'failed' }, file ? 'panel' : 'creating')) {
                     const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
-                    if (file) await showError(file.panel, limit ?? (error instanceof GedcomDeadline
+                    if (origin && missingWorkMessage(error)) return;
+                    if (origin && format === 'pdf' && error.message?.includes('персоны пусты'))
+                        await showError(source, 'Нет персон с датами для диаграммы.');
+                    else if (origin && format === 'gedcom') await showError(source, error instanceof GedcomDeadline
+                        ? 'Не удалось продолжить выгрузку GEDCOM за 9 секунд.' : 'Не удалось выгрузить GEDCOM.');
+                    else if (file) await showError(file.panel, limit ?? (error instanceof GedcomDeadline
                         ? 'Не удалось подготовить файл за 9 секунд.' : 'Не удалось подготовить файл.'));
                     else await api.sendMessage({ chat_id: chatId, ...topic(message), text: `Не удалось подтвердить панель файла ${format}.` }).catch(() => {});
                 }
@@ -408,13 +609,26 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         let bellSource;
         const bellRows = () => bellSource ??= readGedcom(chatId, deadline, journal, 'export.bell', true);
         const bellText = async mmdd => {
-            const text = await streamBell(chatId, deadline, mmdd, journal);
+            const text = await streamBell(chatId, deadline, mmdd, journal, 4000, origin ? checkOriginProgress : undefined);
             await journal.checkpoint('export.bell.render');
             return text;
         };
         const bellCheck = () => guardGedcom(deadline);
         const bounds = { deadline, journal };
-        await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
+        if (origin) await showOrigin();
+        if (origin && state.format === 'gedcom') {
+            if (step === 0) {
+                const { hide } = await getSettings(chatId);
+                if (await save(s => !s.stopping && { ...s, hide })) await enqueue('build');
+                return;
+            }
+            await publishAttachment(chatId, undefined, 'gedcom', async () => {
+                const rows = await readGedcom(chatId, deadline, journal, 'gedcom', false, checkOriginProgress);
+                if (!rows.children.length && !rows.families.some(f => f.husb != null || f.wife != null)) return [null, null, 'связей пока нет'];
+                return [{ records: snapshotGedcomRecords(chatId, rows, state.hide), filename: fileBaseOf('Древо чата') + '.ged', type: 'text/plain' }];
+            });
+        } else await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
+            ...(origin && { report: reportOrigin }),
             addressedEvents: (chat, target) => addressedEvents(chat, target, bounds),
             focusEventAt: eventAt,
             familyFocusSelection: (chat, fx, radius) => familyFocusSelection(chat, fx, radius, bounds),

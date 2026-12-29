@@ -46,6 +46,7 @@ if (process.argv[2] === '--run-bundle') {
     const deleteGedcom = process.argv[3] === '--delete-gedcom';
     const largeGedcom = process.argv[3] === '--large-gedcom';
     const filePanels = process.argv[3] === '--export-panels';
+    const exportOrigin = process.argv[3] === '--export-origin';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -100,7 +101,191 @@ if (process.argv[2] === '--run-bundle') {
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     const activeGates = async () => (await db.all('SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now', { ':now': Date.now() }))[0].n;
-    if (filePanels) {
+    if (exportOrigin) {
+        const { gedExportPart } = await import(new URL('schema.js', bundle));
+        const watchdog = await load('tasks/treeWatchdog.js');
+        const calls = [], panels = new Map();
+        let serial = 100, hook;
+        const open = async () => {
+            await post({ text: '/', message_thread_id: 42 });
+            return serial;
+        };
+        const click = (panel, data, user = from, id = String(++serial)) => deliver(callback, 'callback_query',
+            { id, from: user, data, message: { ...panel } }, false);
+        const count = method => calls.filter(call => call.method === method).length;
+        const last = method => calls.findLast(call => call.method === method)?.params;
+        const next = async () => { assert.ok(pendingTasks.length); await runTask(pendingTasks.shift()); };
+        const drain = async () => { while (pendingTasks.length) await next(); };
+        const pause = method => {
+            let enter, release;
+            const entered = new Promise(resolve => { enter = resolve; });
+            const blocked = new Promise(resolve => { release = resolve; });
+            hook = async name => { if (name === method) { hook = undefined; enter(); await blocked; } };
+            return { entered, release };
+        };
+        await withBotApi(async (method, params) => {
+            calls.push({ method, params });
+            await hook?.(method, params);
+            if (method === 'getChatMember') return { status: 'administrator' };
+            if (method === 'answerCallbackQuery') { assert.ok(params.text); return true; }
+            if (method === 'sendMessage' || method === 'sendDocument') {
+                const panel = { ...params, chat, message_id: ++serial, reply_to_message: params.reply_parameters && { message_id: params.reply_parameters.message_id, chat } };
+                panels.set(panel.message_id, panel);
+                return panel;
+            }
+            const panel = panels.get(params.message_id);
+            if (!panel) throw new BotApiError('message to edit not found', 400);
+            if (method === 'deleteMessage') { panels.delete(params.message_id); return true; }
+            if (method === 'editMessageText' && panel.document) throw new BotApiError('there is no text in the message to edit', 400);
+            if (method === 'editMessageCaption' && !panel.document) throw new BotApiError('there is no caption in the message to edit', 400);
+            if (method === 'editMessageMedia') {
+                panel.document = params.media.media;
+                panel.caption = params.media.caption;
+                delete panel.text;
+            }
+            Object.assign(panel, params);
+            return panel;
+        }, async () => {
+            const empty = await open();
+            const originalMarkup = panels.get(empty).reply_markup;
+            for (const [format, icon] of Object.entries({ gedcom: '🧬', links: '🔗', csv: '🧾', html: '🌐', epub: '📖', pdf: '🖨️', bell: '🔔' })) {
+                const start = calls.length;
+                await click(panels.get(empty), 'export:' + format);
+                assert.equal(calls.length, start + 1, 'The callback queues without opening a separate progress post');
+                await drain();
+                assert.equal(calls[start + 1].params.text, icon + '⏳');
+                assert.equal(panels.get(empty).text, format === 'bell' ? 'Событий нет' : 'связей пока нет');
+                assert.deepEqual(panels.get(empty).reply_markup, originalMarkup);
+            }
+            assert.equal(count('sendMessage'), 1);
+
+            await post({ text: '-Анна 1970-01-07\n--Борис 2000-01-07' });
+            const source = await open();
+            const sourcePanel = panels.get(source);
+            sourcePanel.reply_to_message = { message_id: 11, chat };
+            const files = [['gedcom', '.ged'], ['links', '.ged.txt'], ['csv', '.ged.csv'], ['html', '.html'], ['epub', '.epub'], ['pdf', '.pdf']];
+            for (const [format, ext] of files) {
+                const start = count('sendMessage');
+                await click(sourcePanel, 'export:' + format);
+                await drain();
+                assert.equal(last('editMessageMedia').message_id, source);
+                assert.ok(sourcePanel.document.filename.endsWith(ext));
+                assert.ok(sourcePanel.document.bytes.length);
+                assert.deepEqual(sourcePanel.reply_markup, originalMarkup);
+                assert.equal(count('sendMessage'), start);
+                assert.equal(count('sendDocument'), 0);
+                if (format === 'gedcom') assert.match(new TextDecoder().decode(sourcePanel.document.bytes), /^0 HEAD\n[\s\S]+Анна[\s\S]+0 TRLR$/);
+            }
+            const beforeBell = calls.length;
+            await click(sourcePanel, 'bell');
+            await drain();
+            assert.equal(calls[beforeBell + 1].params.caption, '🔔⏳');
+            assert.equal(last('sendMessage').message_thread_id, 42);
+            assert.deepEqual(last('sendMessage').reply_parameters, { message_id: 11 });
+            assert.match(last('sendMessage').text, /Анна/);
+            assert.equal(last('deleteMessage').message_id, source);
+            assert.ok(calls.findLastIndex(row => row.method === 'sendMessage') < calls.findLastIndex(row => row.method === 'deleteMessage'));
+            assert.deepEqual(panels.get(serial).reply_markup, originalMarkup);
+            await click(sourcePanel, 'export:links');
+            assert.match(last('answerCallbackQuery').text, /занято/);
+            assert.equal(pendingTasks.length, 0, 'A delayed callback on the retired document cannot reopen it');
+
+            const documentPanel = async () => {
+                const panel = panels.get(await open());
+                await click(panel, 'export:links');
+                await drain();
+                assert.ok(panel.document);
+                return panel;
+            };
+            const noQuote = await documentPanel();
+            hook = method => { if (method === 'editMessageCaption') throw new BotApiError('message can\'t be edited', 400); };
+            await click(noQuote, 'export:bell');
+            await drain();
+            hook = undefined;
+            assert.equal(last('sendMessage').reply_parameters, undefined);
+            assert.equal(last('sendMessage').message_thread_id, 42);
+            assert.ok(!panels.has(noQuote.message_id));
+
+            const lostList = await documentPanel();
+            const lostCount = count('sendMessage');
+            hook = method => { if (method === 'sendMessage') throw new Error('Lost replacement response'); };
+            await click(lostList, 'export:bell');
+            await drain();
+            hook = undefined;
+            assert.equal(count('sendMessage'), lostCount + 1);
+            assert.ok(lostList.document && panels.has(lostList.message_id));
+
+            const abortList = await documentPanel();
+            await click(abortList, 'export:bell');
+            const send = pause('sendMessage');
+            const listTask = next();
+            await send.entered;
+            await click(abortList, 'close');
+            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
+            send.release();
+            await listTask;
+            assert.ok(!panels.has(abortList.message_id) && !panels.has(serial));
+
+            const refused = panels.get(await open());
+            await click(refused, 'export:links');
+            await next();
+            hook = method => { if (method === 'editMessageMedia') throw new BotApiError('message can\'t be edited', 400); };
+            await drain();
+            hook = undefined;
+            assert.equal(last('sendDocument').message_thread_id, 42);
+            assert.deepEqual(last('sendDocument').reply_parameters, { message_id: refused.message_id });
+            assert.match(last('sendDocument').document.filename, /ged\.txt$/);
+            assert.deepEqual(panels.get(serial).reply_markup, originalMarkup);
+
+            const lost = panels.get(await open());
+            await click(lost, 'export:links');
+            await next();
+            const sends = count('sendMessage') + count('sendDocument');
+            hook = method => { if (method === 'editMessageMedia') throw new Error('Lost upload response'); };
+            await drain();
+            assert.equal(count('sendMessage') + count('sendDocument'), sends);
+            hook = undefined;
+
+            await click(lost, 'export:links');
+            await next();
+            const upload = pause('editMessageMedia');
+            const task = next();
+            await upload.entered;
+            await click(lost, 'export:bell');
+            assert.match(last('answerCallbackQuery').text, /занято/);
+            await click(lost, 'close', { id: 9 });
+            assert.equal(last('answerCallbackQuery').text, 'Только инициатор операции');
+            await click(lost, 'close');
+            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
+            upload.release();
+            await task;
+            assert.ok(!panels.has(lost.message_id));
+            assert.equal(count('sendMessage') + count('sendDocument'), sends);
+
+            const missing = panels.get(await open());
+            await click(missing, 'export:bell');
+            panels.delete(missing.message_id);
+            const beforeMissing = count('sendMessage');
+            await drain();
+            assert.equal(count('sendMessage'), beforeMissing);
+
+            const stale = panels.get(await open());
+            await click(stale, 'export:gedcom');
+            await next();
+            const old = pendingTasks.shift();
+            const clock = Date.now;
+            Date.now = () => clock() + 61000;
+            try {
+                await click(stale, 'export:links');
+                await drain();
+                const beforeReplay = calls.length;
+                await watchdog({}, { task: { name: 'treeWatchdog' } });
+                await runTask(old);
+                assert.equal(calls.length, beforeReplay, 'Old task and watchdog cannot alter the current result');
+            } finally { Date.now = clock; }
+            assert.equal(await db.$count(gedExportPart), 0);
+        });
+    } else if (filePanels) {
         const { gedExportPart, indi, fam, chil, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const readLog = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
@@ -571,7 +756,7 @@ if (process.argv[2] === '--run-bundle') {
                 return run.run();
             } };
         } });
-        let role = 'member', failLog = false, tapId = 0, appendDuringLog = '', ambiguousLog = false;
+        let role = 'member', failLog = false, tapId = 0, appendDuringLog = '', ambiguousLog = false, refuseLogEdit = false;
         await withBotApi(async (method, params) => {
             trace.push({ method, params });
             if (method === 'getChatMember') return { status: role };
@@ -581,15 +766,20 @@ if (process.argv[2] === '--run-bundle') {
                 'UPDATE runtime_journal SET content=substr(content||:suffix,-64000) WHERE chat_id=:chat',
                 { ':chat': params.chat_id, ':suffix': appendDuringLog });
             if (method === 'editMessageMedia') {
+                if (params.media.media.filename === 'log.txt') {
+                    if (ambiguousLog) return {};
+                    if (refuseLogEdit) throw new BotApiError("message can't be edited", 400);
+                    return { message_id: params.message_id };
+                }
                 assert.match(await log(1), /gedcom\.read\.indi[\s\S]+gedcom\.read\.chil[\s\S]+gedcom\.read\.fam[\s\S]+gedcom\.built from=0 cursor=\d+[\s\S]+gedcom\.upload bytes=\d+\n$/);
                 exportSeen = true;
                 return { message_id: params.message_id };
             }
-            return { message_id: 100 + trace.length };
+            return { message_id: method.startsWith('editMessage') ? params.message_id : 100 + trace.length };
         }, async () => {
-            const tap = (data, messageId = 35, author = from, target = chat) => deliver(callback, 'callback_query', {
+            const tap = (data, messageId = 35, author = from, target = chat, extra) => deliver(callback, 'callback_query', {
                 id: `delete${++tapId}`, from: author, data, message: { chat: target, message_id: messageId, message_thread_id: 42,
-                    caption: 'Existing caption', document: { file_id: 'existing' } },
+                    caption: 'Existing caption', document: { file_id: 'existing' }, ...extra },
             });
             const toast = () => trace.findLast(row => row.method === 'answerCallbackQuery').params.text;
             const prompt = async (target = chat, author = from) => {
@@ -742,6 +932,60 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 0);
             assert.match(await log(1), /delete\.command\.clear\.done[\s\S]+delete\.command\.done/);
             assert.doesNotMatch(await log(1), /gedcom\.read|SQLITE_BUSY/);
+
+            await command(tree);
+            await command('/');
+            const menu = trace.findLast(row => row.method === 'sendMessage');
+            const slashMenu = { text: menu.params.text, document: undefined, reply_markup: menu.params.reply_markup };
+            assert.deepEqual(slashMenu.reply_markup.inline_keyboard.map(row => row.length), [4, 4, 3, 3]);
+            assert.match(slashMenu.text, /09:00 МСК/);
+            const mark = { reply_markup: slashMenu.reply_markup };
+            const beforeCalendar = trace.length;
+            await tap('rel:orth:shown', 48, from, other, mark);
+            await tap('rel:orth:shown', 48, { ...from, id: 2 }, chat, mark);
+            assert.ok(trace.slice(beforeCalendar).filter(row => row.method === 'answerCallbackQuery').every(row => /только в личном чате/.test(row.params.text)));
+            assert.ok(!trace.slice(beforeCalendar).some(row => /^(?:editMessage|sendMessage)/.test(row.method)));
+            await tap('rel:orth', 48, from, chat, slashMenu);
+            const calendar = trace.at(-1).params;
+            assert.equal(calendar.message_id, 48);
+            assert.match(calendar.text, /^☦️ Православные дни/);
+            assert.equal(JSON.parse((await db.select().from(settings).where(eq(settings.chatId, chat.id)).get()).config).orth, undefined);
+            await tap('rel:orth:shown', 48, from, chat, { ...slashMenu, text: calendar.text, reply_markup: calendar.reply_markup });
+            assert.equal(JSON.parse((await db.select().from(settings).where(eq(settings.chatId, chat.id)).get()).config).orth, true);
+
+            const beforeLostLog = trace.length;
+            ambiguousLog = true;
+            await tap('tree:delete', 50, from, chat, slashMenu);
+            ambiguousLog = false;
+            assert.ok(!trace.slice(beforeLostLog).some(row => /^send(?:Message|Document)$/.test(row.method)));
+            assert.ok((await log(1)).length > 0);
+            const rejectedBinding = trace.findLast(row => row.method === 'editMessageMedia').params.reply_markup;
+            await tap(rejectedBinding.inline_keyboard[0][0].callback_data, 50);
+            assert.match(toast(), /устарел/);
+
+            const beforeOrigin = trace.length;
+            await tap('tree:delete', 51, from, chat, slashMenu);
+            const result = trace.findLast(row => row.method === 'editMessageMedia').params;
+            assert.equal(result.message_id, 51);
+            assert.equal(result.media.media.filename, 'log.txt');
+            assert.equal(await log(1), '');
+            await tap(result.reply_markup.inline_keyboard[0][1].callback_data, 51);
+            assert.match(trace.at(-1).params.caption, /Удаление отменено/);
+            assert.equal(trace.at(-1).params.message_id, 51);
+            await tap('tree:delete', 52, from, chat, slashMenu);
+            const confirmation = trace.findLast(row => row.method === 'editMessageMedia').params.reply_markup.inline_keyboard[0][0].callback_data;
+            await tap(confirmation, 52);
+            assert.match(trace.at(-1).params.caption, /Древо чата удалено/);
+            assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 0);
+            assert.ok(!trace.slice(beforeOrigin).some(row => /^send(?:Message|Document)$/.test(row.method)));
+
+            const beforeAlt = trace.length;
+            refuseLogEdit = true;
+            await tap('tree:delete', 53, from, chat, slashMenu);
+            refuseLogEdit = false;
+            const alt = trace.slice(beforeAlt).find(row => row.method === 'sendDocument');
+            assert.equal(alt.params.message_thread_id, 42);
+            assert.equal(alt.params.document.filename, 'log.txt');
         });
     } else if (watchdog) {
         const tick = await load('tasks/treeWatchdog.js');
@@ -1384,6 +1628,14 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud publishes unfocused slash menu exports on their source panel', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-export-origin-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--export-origin'], {
+            cwd: repo, encoding: 'utf8', timeout: 35000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+    });
+
     test('built tgcloud retries and cancels individual export panels, preserving text and binary files', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-export-files-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));

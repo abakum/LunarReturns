@@ -25,18 +25,18 @@ const sources = {
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
 };
 
-export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false) {
+export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, beforePage) {
     const rows = {};
     for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
         const list = rows[kind] = [];
-        for await (const page of readTreePages(chatId, deadline, table, fields, { journal, stage })) list.push(...page);
+        for await (const page of readTreePages(chatId, deadline, table, fields, { journal, stage, beforePage })) list.push(...page);
     }
     journal.step(`${stage}.snapshot persons=${rows.people.length} families=${rows.families.length} children=${rows.children?.length ?? 0}`);
     return rows;
 }
 
 export async function* readTreePages(chatId, deadline, table, fields, { journal, stage, tracePage, joins = '', extra = '', filter = '', params = {},
-    cursor = 0, pageRows = treeReadPageRows, pageNumber = 1, onPage } = {}) {
+    cursor = 0, pageRows = treeReadPageRows, pageNumber = 1, onPage, beforePage } = {}) {
     const stageTable = `${stage}.read.${table}`;
     if (journal) await journal.checkpoint(stageTable);
     const qualifier = joins ? `${table}.` : '';
@@ -45,6 +45,7 @@ export async function* readTreePages(chatId, deadline, table, fields, { journal,
     const tableStarted = tracePage && Date.now();
     let size = pageRows, count = 0;
     for (let after = cursor, number = pageNumber;;) {
+        if (beforePage) await beforePage();
         guardGedcom(deadline);
         const label = tracePage && `${stageTable}.page number=${number} after=${after} limit=${size}`;
         if (tracePage) {

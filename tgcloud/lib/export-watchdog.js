@@ -68,13 +68,14 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
         finalStatus = 'done';
     }
     const panelIds = [state.panelId, state.parent, ...files.map(file => file.panel)].filter(Number.isSafeInteger);
-    const panels = [...new Set([state.confirmed ? null : state.panelId, state.parent,
+    const panels = state.origin ? [] : [...new Set([state.confirmed ? null : state.panelId, state.parent,
         ...files.filter(file => file.phase !== 'done' || !file.confirmed).map(file => file.panel)].filter(Number.isSafeInteger))];
-    const { chatId, id, step, attempt, threadId, status, exportWatchdog } = state;
+    const { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource } = state;
     const started = expired || deadline <= Date.now() ? 0 : Date.now() + runningMs;
-    const claimed = await changeExport(row, { chatId, id, step, attempt, threadId, status, exportWatchdog,
+    const claimed = await changeExport(row, { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource,
         lifecycle: 'cleanup_pending', finalStatus, panels, replyTo: panels[0] ?? panelIds[0] ?? state.resultPanel,
-        text: text ?? (expired && !(state.status === 'today' && finalStatus === 'done') ? state.text ?? interrupted : undefined),
+        // A menu panel can already belong to a newer attempt while this one is being reaped.
+        text: state.origin ? undefined : text ?? (expired && !(state.status === 'today' && finalStatus === 'done') ? state.text ?? interrupted : undefined),
         ...(started && { cleanupLease: started }) }, 0, !expired);
     if (!claimed) return null;
     const line = `tree.RO.clear operation=${status === 'export' ? 'gedcom' : status === 'today' ? 'today' : 'export-files'} id=${id}${expired ? ` watchdog=${state.lifecycle} step=${step}` : ''}`;
@@ -131,8 +132,8 @@ async function serviceExport(row, journal, deadline) {
             if (!await change({ notice: 'unconfirmed' })) return;
         }
     }
-    const { id, attempt, step, finalStatus, exportWatchdog } = state;
-    await changeExport(row, { id, attempt, step, exportWatchdog, lifecycle: finalStatus,
+    const { id, attempt, step, finalStatus, exportWatchdog, retiredSource } = state;
+    await changeExport(row, { id, attempt, step, exportWatchdog, retiredSource, lifecycle: finalStatus,
         ...(state.notice && { notice: state.notice === 'sending' ? 'unconfirmed' : state.notice }), retainUntil: Date.now() + retentionMs }, 0, false);
 }
 
@@ -157,8 +158,8 @@ export async function sweepExportWatchdog(journal, deadline = Date.now() + gedco
         } catch (error) { journal.error('export.watchdog', error); }
     }
     if (Date.now() < deadline) await db.run(`DELETE FROM ged_export_job WHERE job_key IN (
-        SELECT job_key FROM ged_export_job WHERE job_key>='read:' AND job_key<'read;'
+        SELECT job_key FROM ged_export_job WHERE (job_key>='read:' AND job_key<'read;'
             AND json_extract(progress,'$.exportWatchdog')=1 AND json_extract(progress,'$.lifecycle') IN ('done','cancelled','failed','closed')
-            AND json_extract(progress,'$.retainUntil')<=:now LIMIT 16
+            AND json_extract(progress,'$.retainUntil')<=:now) OR (job_key>='panel:' AND job_key<'panel;' AND expires<=:now) LIMIT 16
     )`, { ':now': Date.now() });
 }
