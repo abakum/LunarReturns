@@ -151,10 +151,11 @@ globalThis.__tgdev = {
                 console.log(`[${m.n}] клавиатура убрана`);
             }
             return { message_id: m.n, reply_markup: m.markup };
-        } else if (method === 'editMessageCaption' && WB) {
+        } else if (method === 'editMessageCaption' && localSQLite) {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) throw new BotApiError('message to edit not found', 400);
             if (!m.document) throw new BotApiError('there is no media in the message to edit', 400);
+            if (!WB && params.caption?.length > 1024) throw new BotApiError('message caption is too long', 400);
             m.caption = params.caption;
             if (params.reply_markup !== undefined) {
                 m.markup = params.reply_markup;
@@ -176,7 +177,7 @@ globalThis.__tgdev = {
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             if (m.flat.length) { console.log('    клавиатура →'); showButtons(m); }
             else if (hadButtons) console.log('    клавиатура убрана');
-            if (WB) return { message_id: m.n, text: m.text, reply_markup: m.markup };
+            if (localSQLite) return { message_id: m.n, text: m.text, reply_markup: m.markup };
         } else if (method === 'deleteMessage') {
             const i = messages.findIndex(x => x.n === params.message_id);
             if (i < 0) throw new BotApiError('message to delete not found', 400);
@@ -197,6 +198,7 @@ globalThis.__tgdev = {
             const doc = (replacing ? params.media?.media : params.document) || {};
             const size = doc.bytes ? doc.bytes.length : 0;
             const caption = replacing ? params.media.caption : params.caption;
+            if (localSQLite && !WB && caption?.length > 1024) throw new BotApiError('message caption is too long', 400);
             const content = { text: `[файл ${doc.filename || '?'} (${size} байт)]`, caption, entities: [], markup: params.reply_markup,
                 flat: flatButtons(params.reply_markup), document: doc };
             if (m) Object.assign(m, content);
@@ -328,7 +330,7 @@ const press = async (n, m, uid, replay) => {
         from: { id: uid || 1, first_name: 'dev' },
         data: btn.data,
         message: { ...msg.updateMsg, message_id: n, text: msg.text, entities: msg.entities || [], reply_markup: msg.markup,
-            ...(WB && msg.document ? { document: { file_name: msg.document.filename }, caption: msg.caption } : {}),
+            ...(localSQLite && msg.document ? { document: { file_name: msg.document.filename }, caption: msg.caption } : {}),
             ...(source ? { reply_to_message: { ...source.updateMsg, message_id: source.n } } : {}) },
     }), id: String(++updSeq) };
     if (WB && cq.data?.startsWith('doc:')) cq.message = { chat: cq.message.chat, message_id: cq.message.message_id };

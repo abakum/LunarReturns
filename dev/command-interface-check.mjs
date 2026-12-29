@@ -360,15 +360,18 @@ for (const platform of Object.keys(platforms)) {
         finally { db.close(); }
     });
 
-    test(`${platform}: empty bell keeps the help panel and does not change settings`, async t => {
+    test(`${platform}: empty bell keeps the source panel and does not change settings`, async t => {
         const { sent, trace, dbPath } = await run(t, platform, '/\n/2 8\n');
         const panel = sent('Отправьте событие');
         const callbacks = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method));
         assert.equal(callbacks.length, 1);
         assert.ok(callbacks.every(({ params }) => (params.event_data ?? params.text).trim()));
-        if (platform === 'tg') assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
-            && [panel.message_id, panel.global_id].includes(Number(row.params.message_id ?? row.params.conversation_message_id))
-            && !(row.params.message ?? row.params.text).startsWith('Отправьте событие')));
+        if (platform === 'tg') {
+            const result = trace.find(row => row.method === 'editMessageText' && row.params.text === 'Событий нет');
+            assert.equal(result?.params.message_id, panel.message_id);
+            assert.deepEqual(result.params.reply_markup, trace.find(row => row.method === 'sendMessage'
+                && row.params.text.startsWith('Отправьте событие')).params.reply_markup);
+        }
         assert.ok(trace.some(row => (row.params?.message ?? row.params?.text) === 'Событий нет'));
         const db = new DatabaseSync(dbPath, { readOnly: true });
         try { assert.equal(db.prepare('SELECT count(*) AS n FROM settings').get().n, 0); }
@@ -540,17 +543,37 @@ for (const platform of Object.keys(platforms)) {
         if (platform === 'vk') {
             assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment
                 && Number(row.params.conversation_message_id) === menu.message_id).length, 3);
-        } else if (platform === 'tg') {
-            const panels = trace.filter(row => row.method === 'sendMessage' && row.params.reply_parameters?.message_id === menu.message_id);
-            assert.equal(panels.length, 3);
-            assert.ok(panels.every(row => row.params.reply_markup.inline_keyboard[0][0].text === '❌'));
-            assert.ok(docs.every(row => row.method === 'editMessageMedia' && !row.caption));
-            assert.equal(new Set(docs.map(row => row.params.message_id)).size, 3);
         } else {
             assert.ok(!trace.some(row => row.method === 'sendMessage' && row.params.reply_parameters?.message_id === menu.message_id));
             assert.ok(docs.every(row => row.method === 'editMessageMedia' && Number(row.params.message_id) === menu.message_id && !row.caption));
+            if (platform === 'tg') {
+                const original = trace.find(row => row.method === 'sendMessage' && row.params.text.startsWith('Отправьте событие'));
+                for (const doc of docs) assert.deepEqual(doc.params.reply_markup, original.params.reply_markup);
+                assert.deepEqual(trace.filter(row => row.method === 'editMessageCaption' && /^[🔗🧾]⏳$/u.test(row.params.caption))
+                    .map(row => row.params.caption), ['🔗⏳', '🧾⏳']);
+            }
         }
         assert.equal(trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
             && (row.params.event_data ?? row.params.text)?.trim()).length, 3);
+    });
+
+    if (platform === 'tg') test('tg: slash menu publishes all seven exports and replaces the final attachment with Bell', async t => {
+        const { trace, sent } = await run(t, platform,
+            '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n/4 5\n/4 6\n/4 7\n/4 8\n');
+        const panel = sent('Отправьте событие');
+        const files = trace.filter(row => row.method === 'editMessageMedia');
+        assert.deepEqual(files.map(row => row.file), ['.ged', '.ged.txt', '.ged.csv', '.html', '.epub', '.pdf']
+            .map(ext => 'Древо чата' + ext));
+        assert.ok(files.every(row => row.params.message_id === panel.message_id));
+        assert.match(Buffer.from(files[3].base64, 'base64').toString(), /Анна/);
+        assert.equal(Buffer.from(files[4].base64, 'base64').subarray(0, 2).toString(), 'PK');
+        assert.equal(Buffer.from(files[5].base64, 'base64').subarray(0, 4).toString(), '%PDF');
+        assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text), Array(7).fill('Готовлю выгрузку…'));
+        const send = trace.findIndex(row => row.method === 'sendMessage' && row.params.reply_markup?.inline_keyboard && /Анна/.test(row.params.text)
+            && /Борис/.test(row.params.text) && !row.params.text.startsWith('Отправьте событие'));
+        const deletion = trace.findIndex(row => row.method === 'deleteMessage' && row.params.message_id === panel.message_id);
+        assert.ok(send > 0 && deletion > send);
+        assert.equal(trace[send].params.reply_parameters, undefined);
+        assert.deepEqual(trace[send].params.reply_markup, files[0].params.reply_markup);
     });
 }

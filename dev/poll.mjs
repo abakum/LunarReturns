@@ -14,6 +14,7 @@ import { runRuntime, validateUpdates, startProcess } from '../runtime/local-bot.
 import { downloadDocument } from '../runtime/download-document.cjs';
 
 const root = new URL('../', import.meta.url);
+const editError = /^(?:Bad Request: |Forbidden: |Not Found: )?(?:message (?:to (?:edit|delete|be replied) )?not found|message is not modified|message (?:can't|can not|cannot) be edited|there is no (?:text|media|caption) in the message to edit|(?:can't|cannot|not allowed to) (?:add|change|replace) (?:media|document|attachment)|(?:unknown|unsupported) method|method not found)\b/i;
 
 export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log = console, loadHandlers, daily = true }) {
     if (!token) throw new Error('Set TG_TOKEN before starting local Telegram');
@@ -39,7 +40,9 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
             const limited = code === 429 || response?.status === 429;
             if (!limited && code >= 400 && code < 500) {
                 const hint = code === 409 ? ': another poller or webhook is active' : '';
-                throw Object.assign(new Error(`Telegram ${method} failed (${code})${hint}`), { code });
+                // Keep only known provider reasons; arbitrary response text may contain credentials or user data.
+                const description = typeof body?.description === 'string' && editError.exec(body.description)?.[0];
+                throw Object.assign(new Error(`Telegram ${method} failed (${code})${hint}`), { code, description: description || undefined });
             }
             const seconds = body?.parameters?.retry_after;
             const ms = limited && Number.isSafeInteger(seconds) && seconds > 0 ? Math.min(seconds * 1000, 2147483647) : delay;

@@ -20,6 +20,14 @@ const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
 const fileProgress = format => `${format === 'gedcom' ? 'ged' : format}⏳`;
+const tgSourceFormat = data => /^export:(gedcom|html|epub|pdf|links|csv|bell)$/.exec(data)?.[1]
+    ?? (['bell', 'bell:help'].includes(data) ? 'bell' : undefined);
+const tgSourceVersion = msg => JSON.stringify([msg.edit_date, msg.document?.file_id, msg.text, msg.caption, msg.reply_markup]);
+const tgCaption = text => {
+    if (text.length <= 1024) return text;
+    return text.slice(0, 1023).replace(/[\uD800-\uDBFF]$/, '') + '…';
+};
+const apiDescription = err => err.description || err.message;
 
 export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool, log }) {
     const { openState } = await import('sdk/db');
@@ -31,6 +39,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
     const backups = new Map();
     const exports = new Map();
     const standalone = new Map();
+    const tgOrigins = new Map(), recentOrigins = new Map();
     const activeGedcom = new Set();
     const panelKey = query => `${query.message?.chat?.id}:${query.message?.message_id}`;
     const exportToClose = query => {
@@ -50,6 +59,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             return true;
         }
         if (importOnly) return false;
+        const origin = platform === 'tg' && query && tgOrigins.get(panelKey(query));
+        if (origin && query.data === 'close') return origin.cancel(query);
         if (!work && /^work:cancel:\d+:[a-f0-9]{24}$/.test(query?.data ?? '')) {
             if (urgentOnly) return false;
             await call('answerCallbackQuery', { callback_query_id: query.id, text: 'Запрос устарел или недоступен' }).catch(() => {});
@@ -359,7 +370,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             flush: () => tail,
         };
     }
-    async function publish(args, file, signal, onRetry, onConfirmed, onSource = false) {
+    async function publish(args, file, signal, onRetry, onConfirmed, onSource = false, safeOnly = false) {
         const body = multipart(args, file);
         let uncertain = false;
         for (let attempt = 1;; attempt++) {
@@ -371,6 +382,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 throw new Error('Document edit not confirmed');
             } catch (err) {
                 signal.throwIfAborted();
+                if (safeOnly && err.code !== 429) throw err;
                 if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)
                     && !/message is not modified/i.test(err.description ?? err.message)) {
                     if (onSource && uncertain) throw new Error('Document edit not confirmed', { cause: err });
@@ -391,6 +403,21 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const incoming = update.message ?? update.callback_query?.message;
         const thread = incoming?.message_thread_id;
         const cq = update.callback_query;
+        const tgKey = platform === 'tg' && state && cq && panelKey(cq);
+        if (tgKey && tgOrigins.has(tgKey)) {
+            if (cq.data === 'close') return state.cancelWork(cq);
+            return call('answerCallbackQuery', { callback_query_id: cq.id, text: 'Выгрузка уже выполняется' });
+        }
+        if (tgKey) {
+            const recent = recentOrigins.get(tgKey);
+            if (recent && recent.expires > Date.now()) {
+                const label = exportIcons[recent.format] + '⏳';
+                const body = incoming.caption ?? incoming.text ?? '';
+                const fromProgress = body.startsWith(label) && /^\.*$/.test(body.slice(label.length));
+                if (recent.closed || recent.format === tgSourceFormat(cq.data) && (fromProgress || recent.version === tgSourceVersion(incoming)))
+                    return call('answerCallbackQuery', { callback_query_id: cq.id, text: 'Запрос уже обработан' });
+            }
+        }
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
@@ -436,6 +463,191 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const result = await call(method, { ...source, ...params }, signal, true);
             if (result !== true && result?.message_id !== source.message_id) throw new Error('Source panel edit not confirmed');
         };
+        let tgOrigin;
+        async function runSourceExport(format, run) {
+            const chat_id = incoming.chat.id, message_id = incoming.message_id;
+            const origin = { chat_id, message_id };
+            const document = Boolean(incoming.document);
+            const editMethod = document ? 'editMessageCaption' : 'editMessageText';
+            const field = document ? 'caption' : 'text';
+            const label = exportIcons[format] + '⏳';
+            const topic = thread > 0 ? { message_thread_id: thread } : {};
+            const quoted = incoming.reply_to_message;
+            const reply = Number.isSafeInteger(quoted?.message_id) && quoted.message_id > 0 && quoted.message_id !== message_id
+                && (quoted.chat?.id == null || quoted.chat.id === chat_id) ? { reply_parameters: { message_id: quoted.message_id } } : {};
+            const controller = new AbortController();
+            const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
+            const user = cq.from?.id;
+            const button = `work:cancel:${user}:${randomBytes(12).toString('hex')}`;
+            const cancelMarkup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
+            let target = origin, dots, fallbackKey, inPlace = false, attempted = false, closed = false;
+            let cancelDone;
+            const stop = state.watchWork?.();
+            const discard = async panel => {
+                try {
+                    if (await call('deleteMessage', panel, undefined, true) !== true) throw new Error('deleteMessage not confirmed');
+                } catch (err) {
+                    if (!missingWorkMessage(new BotApiError(apiDescription(err), err.code))) throw err;
+                }
+            };
+            const edit = async (method, panel, params, editSignal = signal) => {
+                try {
+                    const result = await call(method, { ...panel, ...params }, editSignal, true);
+                    editSignal.throwIfAborted();
+                    if (result !== true && result?.message_id !== panel.message_id) throw new Error('Source panel edit not confirmed');
+                    return result;
+                } catch (err) {
+                    if (!(err.code === 400 && /message is not modified/i.test(apiDescription(err)))) throw err;
+                }
+            };
+            const restore = () => edit(editMethod, origin, { [field]: incoming[field] ?? '', reply_markup: sourceMarkup }).catch(() => {});
+            const send = async (text, reply_markup, newReply) => {
+                signal.throwIfAborted();
+                // Read the confirmation even if the user closes while sending, so we can remove a late send.
+                const result = await call('sendMessage', { chat_id, text, reply_markup, ...topic, ...newReply }, state.pollSignal, true);
+                if (!Number.isSafeInteger(result?.message_id) || result.message_id <= 0 || result.message_id === message_id)
+                    throw new Error('Export panel not confirmed');
+                if (controller.signal.aborted) await discard({ chat_id, message_id: result.message_id }).catch(() => {});
+                signal.throwIfAborted();
+                return result;
+            };
+            const fallback = async willReplace => {
+                const panel = await send(label, cancelMarkup, willReplace ? reply
+                    : { reply_parameters: { message_id, allow_sending_without_reply: false } });
+                inPlace = false;
+                target = { chat_id, message_id: panel.message_id };
+                fallbackKey = `${chat_id}:${panel.message_id}`;
+                standalone.set(fallbackKey, { controller, user, button });
+                dots = indicator(target, label, cancelMarkup, signal);
+            };
+            async function finish(text) {
+                if (attempted || signal.aborted) return;
+                attempted = true;
+                await dots.flush();
+                signal.throwIfAborted();
+                const failed = /^(?:💥|Не удалось)/.test(text);
+                if (format === 'bell' && document && !failed) {
+                    if (inPlace) {
+                        // A deleted document must not turn into an unsolicited list after the render completes.
+                        try { await edit(editMethod, origin, { caption: label + '.', reply_markup: sourceMarkup }); }
+                        catch (error) {
+                            if (!canFallback(error)) throw error;
+                            await fallback(true);
+                        }
+                    }
+                    try {
+                        if (inPlace) await send(text, sourceMarkup, reply);
+                        else await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
+                    } catch (error) {
+                        if (inPlace && !signal.aborted) await restore();
+                        throw error;
+                    }
+                    closed = true;
+                    try { await discard(origin); }
+                    catch (err) {
+                        closed = false;
+                        log.warn('Telegram local: could not remove the previous file message');
+                        if (inPlace && !signal.aborted) await restore();
+                    }
+                } else if (inPlace) {
+                    try { await edit(editMethod, origin, { [field]: document ? tgCaption(text) : text, reply_markup: sourceMarkup }); }
+                    catch (error) {
+                        if (!canFallback(error)) throw error;
+                        await restore();
+                        await fallback(false);
+                        await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
+                    }
+                } else {
+                    await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
+                }
+                return true;
+            }
+            const close = async (panel, notify) => {
+                try { await discard(panel); }
+                catch {
+                    if (panel === origin) closed = false;
+                    if (notify) await call('sendMessage', { chat_id, text: 'Не удалось удалить сообщение.', ...topic }, undefined, true).catch(() => {});
+                }
+            };
+            tgOrigin = {
+                signal, origin,
+                cancel(query) {
+                    const valid = Number.isSafeInteger(user) && user > 0 && user === query.from?.id && !signal.aborted && !closed;
+                    if (valid) { closed = true; controller.abort(); }
+                    const cancelling = (async () => {
+                        await call('answerCallbackQuery', { callback_query_id: query.id,
+                            text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+                        if (valid) {
+                            await close(origin, true);
+                            if (target !== origin) await close(target, false);
+                        }
+                        return true;
+                    })();
+                    if (valid) cancelDone = cancelling;
+                    return cancelling;
+                },
+                finish,
+                async attachment(_chat, _reply, fileFormat, make, measure = (_stage, fn) => fn()) {
+                    signal.throwIfAborted();
+                    const [file, caption, text] = await make(signal, () => dots.show());
+                    signal.throwIfAborted();
+                    if (!file) return text ? finish(text) : restore();
+                    await dots.flush();
+                    const upload = () => publish({ ...target, reply_markup: sourceMarkup,
+                        media: { type: 'document', media: file, caption: caption == null ? undefined : tgCaption(caption) } },
+                    file, signal, () => dots.show(true), undefined, true, true);
+                    try {
+                        const result = await measure('upload_publish', async () => {
+                            try { return await upload(); }
+                            catch (error) { if (!inPlace || !canFallback(error)) throw error; }
+                            await restore();
+                            await fallback(false);
+                            return upload();
+                        }, Boolean, { format: fileFormat, bytes: file.bytes.length });
+                        attempted = true;
+                        return result;
+                    } catch (error) {
+                        if (!signal.aborted && (!(error.code >= 400 && error.code < 500) || error.code === 408
+                            || /message is not modified/i.test(apiDescription(error)))) {
+                            // A lost response may already have attached a file. Do not overwrite it or send a duplicate.
+                            attempted = true;
+                        } else if (!signal.aborted && !missingWorkMessage(new BotApiError(apiDescription(error), error.code))) {
+                            await finish('Не удалось выложить файл.').catch(() => {});
+                        } else attempted = true;
+                        throw error;
+                    }
+                },
+            };
+            tgOrigins.set(tgKey, tgOrigin);
+            try {
+                try {
+                    await edit(editMethod, origin, { [field]: label, reply_markup: sourceMarkup });
+                    inPlace = true;
+                    dots = indicator(origin, label, sourceMarkup, signal, undefined, document);
+                } catch (error) {
+                    if (!canFallback(error)) throw error;
+                    await fallback(document && format === 'bell');
+                }
+                await dots.show();
+                signal.throwIfAborted();
+                return await run();
+            } catch (err) {
+                if ([401, 409].includes(err.code)) throw err;
+                if (!signal.aborted && !missingWorkMessage(new BotApiError(apiDescription(err), err.code)))
+                    log.warn('Telegram local: source export failed' + (Number.isSafeInteger(err.code) ? ` (${err.code})` : ''));
+            } finally {
+                await dots?.flush();
+                await cancelDone;
+                if (fallbackKey) standalone.delete(fallbackKey);
+                tgOrigins.delete(tgKey);
+                tgOrigin = undefined;
+                const recent = { format, closed, version: tgSourceVersion(incoming), expires: Date.now() + (closed ? 60000 : 3000) };
+                recentOrigins.delete(tgKey);
+                recentOrigins.set(tgKey, recent);
+                if (recentOrigins.size > 256) recentOrigins.delete(recentOrigins.keys().next().value);
+                stop?.();
+            }
+        }
         const dna = state && ['tree', 'foctree', 'dateless:tree', 'flat', 'focflat', 'dateless:flat'].includes(action) && cq.message?.message_id > 0
             ? { controller: new AbortController() } : null;
         let dnaProgress;
@@ -649,7 +861,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return { content: '\uFEFF' + csv, name: fileBaseOf(title) + '.ged.csv', type: 'text/csv', title };
             } finally { lease.release(); }
         };
-        const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv, publishAttachment,
+        const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv,
+            get publishAttachment() { return tgOrigin?.attachment ?? publishAttachment; },
+            ...(tgKey && { runSourceExport }),
             startImport, async publishBackup(chat, makeFile, caption, measure) {
             const id = randomBytes(12).toString('hex');
             const controller = new AbortController();
@@ -747,6 +961,13 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             let body = args;
             const file = method === 'sendDocument' ? args.document : method === 'editMessageMedia' ? args.media?.media : null;
             try {
+                if (tgOrigin && args.chat_id === tgOrigin.origin.chat_id) {
+                    tgOrigin.signal.throwIfAborted();
+                    // Adapt the shared Bell work panel and empty/error notices, not other callbacks or commands.
+                    if (method === 'sendMessage') return args.text === '🔔⏳'
+                        && args.reply_parameters?.message_id === tgOrigin.origin.message_id ? tgOrigin.origin : tgOrigin.finish(args.text);
+                    if (method === 'editMessageText' && args.message_id === tgOrigin.origin.message_id) return tgOrigin.finish(args.text);
+                }
                 exportSignal?.throwIfAborted();
                 exportWork?.signal.throwIfAborted();
                 if (dna && method === 'sendDocument' && file instanceof InputFile) {
@@ -880,7 +1101,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
             catch (err) {
                 if (exportWork?.controller.signal.aborted) throw new BotApiError('message to edit not found', 400);
-                throw new BotApiError(err.message, err.code);
+                const menuEdit = platform === 'tg' && /^(?:rel:|tree:delete)/.test(action ?? '') && /^editMessage/.test(method);
+                throw new BotApiError(tgOrigin || menuEdit ? apiDescription(err) : err.message, err.code);
             }
         }, async () => {
             const timer = cq?.id && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);

@@ -61,10 +61,11 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
                 return ok(result);
             }
             replies.push([method, body]);
-            await onReply?.(method, body, options.signal);
+            const injected = await onReply?.(method, body, options.signal);
+            if (injected) return injected;
             if (method === 'sendMessage' && rejectPanel && body.text.includes(rejectPanel))
                 return Response.json({ ok: false, error_code: 403, description: 'Panel refused' }, { status: 403 });
-            return ok(method === 'deleteMessage' ? true : { message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
+            return ok(method === 'deleteMessage' ? true : { message_id: method.startsWith('editMessage') ? Number(body.message_id) : 100 + replies.length });
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
@@ -276,4 +277,227 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     const csv = checks.find(([method]) => method === 'editMessageMedia');
     assert.match(csv?.[1].file.name, /\.ged\.csv$/);
     assert.doesNotMatch(checks.map(([, args]) => args.reply_parameters?.message_id).join(','), /1002/);
+
+    const slash = message(1003, 44, '/');
+    slash.message.message_thread_id = 42;
+    const exportTree = new DatabaseSync(file);
+    try { exportTree.exec(`INSERT INTO indi(chat,xref,name,birt_d) VALUES(44,'P2','Ребёнок','2000-12-28');
+        INSERT INTO fam(chat,xref,husb) VALUES(44,'F1','P1');
+        INSERT INTO chil(chat,fam,indi) VALUES(44,'F1','P2');
+        INSERT INTO links(chat,p,c) VALUES(44,'Юбиляр <&> 1980-12-28','Ребёнок 2000-12-28');`); }
+    finally { exportTree.close(); }
+    await run({ updates: [slash] });
+    const menu = replies.at(-1)[1];
+    const markup = menu.reply_markup;
+    const source = { message_id: 10000, chat: slash.message.chat, message_thread_id: 42,
+        text: menu.text, reply_markup: markup };
+    assert.equal(menu.message_thread_id, 42);
+    const media = (quote = true) => ({ ...source, text: undefined, document: { file_id: 'existing-file' }, caption: 'Earlier caption',
+        reply_to_message: quote ? { message_id: 500, chat: source.chat } : undefined });
+    let updateId = 1004;
+    const originTap = (format, panel = source, from = 44) => ({ update_id: updateId++, callback_query: {
+        id: `source-${updateId - 1}`, data: format === 'close' || format.includes(':') || format === 'bell' ? format : `export:${format}`,
+        from: { id: from }, message: panel } });
+    const sendFailure = (description, code = 400) => Response.json({ ok: false, error_code: code, description }, { status: code });
+    function sourceCalls(start, ...taps) {
+        const calls = replies.slice(start);
+        const toasts = calls.filter(([method]) => method === 'answerCallbackQuery').map(([, args]) => args);
+        assert.deepEqual(toasts.map(args => args.callback_query_id).sort(), taps.map(tap => tap.callback_query.id).sort());
+        assert.ok(toasts.every(args => args.text.trim()));
+        return calls.filter(([method]) => method !== 'answerCallbackQuery');
+    }
+
+    let start = replies.length;
+    const exportTap = originTap('gedcom'), repeat = originTap('gedcom'), repeatProgress = originTap('gedcom', { ...source, text: '🧬⏳.' });
+    await run({ updates: [exportTap, repeat, repeatProgress] });
+    let calls = sourceCalls(start, exportTap, repeat, repeatProgress);
+    assert.ok(calls.every(([method, args]) => method.startsWith('editMessage') && Number(args.message_id) === source.message_id));
+    assert.deepEqual(calls.slice(0, 2).map(([, args]) => args.text), ['🧬⏳', '🧬⏳.']);
+    assert.equal(calls.filter(([method]) => method === 'editMessageMedia').length, 1, JSON.stringify(calls));
+    assert.match(await calls.at(-1)[1].file.text(), /0 HEAD/);
+    assert.deepEqual(JSON.parse(calls.at(-1)[1].reply_markup), markup);
+
+    for (const quote of [true, false]) {
+        start = replies.length;
+        const bell = originTap(quote ? 'export:bell' : 'bell', media(quote));
+        await run({ updates: [bell] });
+        calls = sourceCalls(start, bell);
+        assert.deepEqual(calls.slice(0, 2).map(([method, args]) => [method, args.caption, args.reply_markup]),
+            [['editMessageCaption', '🔔⏳', markup], ['editMessageCaption', '🔔⏳.', markup]]);
+        const [[send, list], [remove, removed]] = calls.slice(-2);
+        assert.equal(send, 'sendMessage');
+        assert.match(list.text, /Юбиляр/, JSON.stringify(calls));
+        assert.equal(list.message_thread_id, 42);
+        assert.deepEqual(list.reply_parameters, quote ? { message_id: 500 } : undefined);
+        assert.deepEqual(list.reply_markup, markup);
+        assert.equal(remove, 'deleteMessage');
+        assert.equal(removed.message_id, source.message_id);
+        source.message_id++;
+    }
+
+    start = replies.length;
+    const refusedCaption = originTap('export:bell', media());
+    await run({ updates: [refusedCaption], onReply: (method, args) => method === 'editMessageCaption' && args.caption === '🔔⏳'
+        && sendFailure("Bad Request: message can't be edited") });
+    calls = sourceCalls(start, refusedCaption);
+    const [, temporary] = calls[1];
+    assert.equal(calls[1][0], 'sendMessage');
+    assert.equal(temporary.message_thread_id, 42);
+    assert.deepEqual(temporary.reply_parameters, { message_id: 500 });
+    assert.match(temporary.reply_markup.inline_keyboard[0][0].callback_data, /^work:cancel:44:/);
+    assert.deepEqual(calls.at(-2)[1].reply_markup, markup);
+    assert.equal(calls.at(-1)[0], 'deleteMessage');
+    source.message_id++;
+
+    start = replies.length;
+    const lost = originTap('export:bell', media());
+    await run({ updates: [lost], onReply: (method, args) => method === 'sendMessage' && /Юбиляр/.test(args.text) && ok(true) });
+    calls = sourceCalls(start, lost);
+    assert.equal(calls.filter(([method]) => method === 'sendMessage').length, 1);
+    assert.equal(calls.at(-1)[1].caption, 'Earlier caption');
+    assert.ok(!calls.some(([method]) => method === 'deleteMessage'));
+    source.message_id++;
+
+    start = replies.length;
+    const missing = originTap('export:bell', media());
+    await run({ updates: [missing], onReply: method => method === 'editMessageCaption' && sendFailure('Bad Request: message to edit not found') });
+    assert.deepEqual(sourceCalls(start, missing).map(([method]) => method), ['editMessageCaption']);
+    source.message_id++;
+
+    start = replies.length;
+    const removedWhileRendering = originTap('export:bell', media());
+    let captionEdits = 0;
+    await run({ updates: [removedWhileRendering], onReply: method => method === 'editMessageCaption' && ++captionEdits === 3
+        && sendFailure('Bad Request: message to edit not found') });
+    assert.deepEqual(sourceCalls(start, removedWhileRendering).map(([method]) => method), Array(3).fill('editMessageCaption'));
+    source.message_id++;
+
+    start = replies.length;
+    const invalidMedia = originTap('gedcom');
+    await run({ updates: [invalidMedia], onReply: method => method === 'editMessageMedia'
+        && sendFailure('Bad Request: file is too big') });
+    calls = sourceCalls(start, invalidMedia);
+    assert.match(calls.at(-1)[1].text, /Не удалось выложить файл/);
+    assert.deepEqual(calls.at(-1)[1].reply_markup, markup);
+    assert.ok(!calls.some(([method]) => method === 'sendMessage'));
+    source.message_id++;
+
+    start = replies.length;
+    const refusedMedia = originTap('gedcom');
+    await run({ updates: [refusedMedia], onReply: (method, args) => method === 'editMessageMedia'
+        && Number(args.message_id) === source.message_id && sendFailure("Bad Request: message can't be edited") });
+    calls = sourceCalls(start, refusedMedia);
+    assert.deepEqual(calls.map(([method]) => method),
+        ['editMessageText', 'editMessageText', 'editMessageMedia', 'editMessageText', 'sendMessage', 'editMessageMedia']);
+    const [, fallback] = calls.at(-2);
+    assert.deepEqual(fallback.reply_parameters, { message_id: source.message_id, allow_sending_without_reply: false });
+    assert.equal(fallback.message_thread_id, 42);
+    assert.equal(calls.at(-1)[1].file.size, calls[2][1].file.size);
+    assert.deepEqual(JSON.parse(calls.at(-1)[1].reply_markup), markup);
+    source.message_id++;
+
+    start = replies.length;
+    const lostUpload = originTap('gedcom');
+    await run({ updates: [lostUpload], onReply: method => method === 'editMessageMedia' && ok(true) });
+    calls = sourceCalls(start, lostUpload);
+    assert.deepEqual(calls.map(([method]) => method), ['editMessageText', 'editMessageText', 'editMessageMedia']);
+    source.message_id++;
+
+    start = replies.length;
+    const longTree = new DatabaseSync(file);
+    try {
+        const add = longTree.prepare("INSERT INTO indi(chat,xref,name,birt_d) VALUES(44,?,?, '1970-04-01')");
+        for (let i = 0; i < 20; i++) add.run('long' + i, `Длинное имя ${i} ${'Ю'.repeat(75)}`);
+    } finally { longTree.close(); }
+    const longBell = originTap('export:bell', media());
+    await run({ updates: [longBell] });
+    calls = sourceCalls(start, longBell);
+    assert.ok(calls.filter(([method]) => method === 'editMessageCaption').every(([, args]) => args.caption.length <= 1024));
+    assert.ok(calls.find(([method]) => method === 'sendMessage')[1].text.length > 1024);
+    assert.equal(calls.at(-1)[0], 'deleteMessage');
+    source.message_id++;
+
+    for (const during of ['progress', 'upload']) {
+        start = replies.length;
+        const job = originTap('gedcom'), stranger = originTap('close', source, 55), owner = originTap('close');
+        const entered = Promise.withResolvers(), deleted = Promise.withResolvers();
+        await run({ updates: [job], async next(offset) {
+            if (offset !== stranger.update_id) return;
+            await entered.promise;
+            return [stranger, owner];
+        }, async onReply(method, args, callSignal) {
+            if (method === 'deleteMessage') deleted.resolve();
+            if (during === 'progress' ? method === 'editMessageText' && args.text === '🧬⏳.' : method === 'editMessageMedia') {
+                entered.resolve();
+                await deleted.promise;
+                assert.ok(callSignal.aborted);
+                // Simulate a provider response arriving late, despite the caller's abort.
+                return ok({ message_id: source.message_id });
+            }
+        } });
+        calls = sourceCalls(start, job, stranger, owner);
+        assert.equal(calls.at(-1)[0], 'deleteMessage');
+        assert.equal(calls.filter(([method]) => method === 'deleteMessage').length, 1);
+        assert.equal(calls.filter(([method]) => method === 'editMessageMedia').length, during === 'upload' ? 1 : 0);
+        assert.ok(!calls.some(([method]) => method === 'sendMessage'));
+        assert.match(replies.find(([, args]) => args.callback_query_id === stranger.callback_query.id)[1].text, /недоступен/);
+        source.message_id++;
+    }
+
+    start = replies.length;
+    const replacing = originTap('export:bell', media()), closeDuringSend = originTap('close', media());
+    const enteredSend = Promise.withResolvers(), removedOld = Promise.withResolvers();
+    await run({ updates: [replacing], async next(offset) {
+        if (offset !== closeDuringSend.update_id) return;
+        await enteredSend.promise;
+        return [closeDuringSend];
+    }, async onReply(method, args) {
+        if (method === 'deleteMessage' && args.message_id === source.message_id) removedOld.resolve();
+        if (method === 'sendMessage') {
+            enteredSend.resolve();
+            await removedOld.promise;
+            return ok({ message_id: 20000 });
+        }
+    } });
+    calls = sourceCalls(start, replacing, closeDuringSend);
+    assert.deepEqual(calls.filter(([method]) => method === 'deleteMessage').map(([, args]) => args.message_id), [source.message_id, 20000]);
+
+    source.message_id++;
+    start = replies.length;
+    const rejectedCalendar = originTap('rel:orth', source, 55);
+    const calendarInGroup = originTap('rel:orth', { ...source, chat: { id: 44, type: 'supergroup' } });
+    const openCalendar = originTap('rel:orth');
+    await run({ updates: [rejectedCalendar, calendarInGroup, openCalendar] });
+    const [[calendarEdit, calendarPanel]] = sourceCalls(start, rejectedCalendar, calendarInGroup, openCalendar);
+    assert.equal(calendarEdit, 'editMessageText');
+    assert.equal(calendarPanel.message_id, source.message_id);
+    assert.match(calendarPanel.text, /^☦️ Православные дни/);
+    assert.match(replies.find(([, args]) => args.callback_query_id === rejectedCalendar.callback_query.id)[1].text, /только в личном чате/);
+    const religion = calendarPanel.reply_markup.inline_keyboard.flat().find(button => button.callback_data === 'rel:orth:shown');
+    start = replies.length;
+    const unchanged = originTap(religion.callback_data, { ...source, text: calendarPanel.text, reply_markup: calendarPanel.reply_markup });
+    await run({ updates: [unchanged], onReply: method => method === 'editMessageText' && sendFailure('Bad Request: message is not modified') });
+    assert.deepEqual(sourceCalls(start, unchanged).map(([method]) => method), ['editMessageText']);
+
+    for (const accept of [false, true]) {
+        source.message_id++;
+        start = replies.length;
+        const trash = originTap('tree:delete');
+        await run({ updates: [trash] });
+        const [[edit, stats]] = sourceCalls(start, trash);
+        assert.equal(edit, 'editMessageText');
+        assert.equal(stats.message_id, source.message_id);
+        assert.match(stats.text, /Удалить всё древо чата\?/);
+        const confirm = stats.reply_markup.inline_keyboard[0][accept ? 0 : 1].callback_data;
+        start = replies.length;
+        const choice = originTap(confirm, { ...source, text: stats.text, reply_markup: stats.reply_markup });
+        await run({ updates: [choice] });
+        const [[resultEdit, report]] = sourceCalls(start, choice);
+        assert.equal(resultEdit, 'editMessageText');
+        assert.equal(report.message_id, source.message_id);
+        assert.match(report.text, accept ? /Древо чата удалено/ : /Удаление отменено/);
+        const db = new DatabaseSync(file, { readOnly: true });
+        try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=44').get().n, accept ? 0 : 22); }
+        finally { db.close(); }
+    }
 });
