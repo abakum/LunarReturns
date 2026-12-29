@@ -4,7 +4,7 @@ import { focusView, gedExportPart } from '../schema.js';
 import { acquireSourcePanel, hasOtherReaders, readExportGate, releaseGate, retireSourcePanel, sourceExportGates } from './chat-gate.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport,
     ownsExport, wakeExport } from './export-watchdog.js';
-import { VIEW_AGE, branchFlatText, cutLines, edgeKids, editWorkText, flatRowsFrom, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
+import { VIEW_AGE, branchFlatText, cutLines, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
 import { fileBaseOf } from './chart.cjs';
 import { exportIcons, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
@@ -69,7 +69,8 @@ export async function queueFileExport(kind, source, format, journal, answer, { o
                 return await answer('Карточка устарела. Откройте фокус заново.');
             const rec = await eventForFocusCard(chatId, message, focus);
             if (rec === null) return await answer('Карточка устарела. Откройте фокус заново.');
-            const saved = await changeExport(row, { ...state, focus: { pkey: focus.pkey, radius: focus.radius, xref: rec?.xref, fx: rec?.fx } });
+            const saved = await changeExport(row, { ...state, focus: { pkey: focus.pkey, radius: focus.radius, xref: rec?.xref, fx: rec?.fx,
+                ...(origin && { head: focusHead(focus.pkey, focus.radius, rec?.dd, rec?.dabt) }) } });
             if (!saved) return await onBusy();
             row = saved;
         }
@@ -214,7 +215,12 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const origin = state.origin;
     const source = state.source;
     const sourceMarkup = message.reply_markup ?? emptyButtons;
-    const label = origin && exportIcons[state.format] + '⏳';
+    const icon = exportIcons[state.format] + '⏳';
+    const dotsLimit = 30;
+    const head = state.focus?.head ?? (state.focus && focusHead(state.focus.pkey, state.focus.radius));
+    const headLimit = (message.document ? 1024 : 4096) - icon.length - dotsLimit - 1;
+    const progressHead = head?.length > headLimit ? head.slice(0, headLimit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : head;
+    const label = progressHead ? `${progressHead}\n${icon}` : icon;
     const quotedId = message.reply_to_message?.message_id;
     const originalReply = confirmedId(message.reply_to_message) && quotedId !== source
         && (message.reply_to_message.chat?.id == null || message.reply_to_message.chat.id === chatId) ? { message_id: quotedId } : undefined;
@@ -224,22 +230,23 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         if (state.stopping) throw new Error('Export cancelled');
         guardGedcom(deadline);
     };
-    const editSource = async (text, entities, probe = false) => {
+    const editSource = async (text, entities, probe = false, plain = false) => {
         await check();
         try {
             const args = { ...target(source), reply_markup: sourceMarkup };
             const sent = probe ? await api.editMessageReplyMarkup(args)
-                : message.document ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, 1024, 0, false), caption_entities: entities })
+                : message.document && !plain ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, 1024, 0, false), caption_entities: entities })
                 : await api.editMessageText({ ...args, text, entities });
-            if (sent !== true && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
+            if ((plain || sent !== true) && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
+            return sent;
         } catch (error) {
-            if (!(error?.code === 400 && /message is not modified/i.test(error.description ?? error.message))) throw error;
+            if (plain || !(error?.code === 400 && /message is not modified/i.test(error.description ?? error.message))) throw error;
         }
     };
     const showOrigin = async () => {
         const now = Date.now();
         if (state.separate || now - (state.lastDot ?? -Infinity) < 5000 || deadline - now < 500) return;
-        const dots = Math.min(30, (state.dots ?? -1) + 1);
+        const dots = Math.min(dotsLimit, (state.dots ?? -1) + 1);
         if (!await save(s => !s.stopping && { ...s, dots, lastDot: now })) return;
         try { await editSource(label + '.'.repeat(dots)); }
         catch (error) {
@@ -300,8 +307,27 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     };
     const reportOrigin = async (text, failure = false) => {
         if (!await save(s => !s.stopping && !s.textPublication && { ...s, textPublication: 'sending' })) return;
+        const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && Boolean(message.document) && !failure;
+        let directUnconfirmed = false;
         try {
-            const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && Boolean(message.document) && !failure;
+            if (replace && !state.separate) {
+                await journal.checkpoint('export.origin.text.edit');
+                try {
+                    const edited = await editSource(text, undefined, false, true);
+                    if (edited?.document) journal.step('export.origin.text.document_retained');
+                    else {
+                        if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.text.confirmed');
+                        return;
+                    }
+                } catch (error) {
+                    if (!editUnavailable(error)) {
+                        directUnconfirmed = ambiguousExportPublication(error);
+                        if (directUnconfirmed) journal.step('export.origin.text.unconfirmed');
+                        throw error;
+                    }
+                    journal.step('export.origin.text.refused');
+                }
+            }
             if (replace || state.separate) {
                 // Check again in case the source vanished during computation.
                 try { await editSource(label + '.'.repeat(state.dots ?? 0), undefined, state.separate); }
@@ -318,7 +344,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
         } catch (error) {
             journal.error('export.origin.text', error);
-            if ((state.format === 'bell' || state.format === 'links' && state.focus) && message.document
+            if (replace && !directUnconfirmed
                 && !(error instanceof GedcomDeadline) && !state.stopping && !missingWorkMessage(error))
                 await restoreOrigin().catch(error => { if (!missingWorkMessage(error)) journal.error('export.origin.restore', error); });
             await save(s => ({ ...s, textPublication: s.textPublication === 'sending'

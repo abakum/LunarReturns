@@ -137,7 +137,7 @@ if (process.argv[2] === '--run-bundle') {
         };
         let msgId = 100;
         const sent = [], edits = [], toasts = [], deleted = [];
-        let refuseRadius = false;
+        let refuseRadius = false, textEditError, retainDocument = false, ackWithoutMessage = false;
         const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
         const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
         const view = id => db.select().from(focusView).where(eq(focusView.chatId, chat.id), eq(focusView.messageId, id)).get();
@@ -152,8 +152,11 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'deleteMessage') { deleted.push(params); return true; }
             if (['editMessageText', 'editMessageCaption', 'editMessageMedia', 'editMessageReplyMarkup'].includes(method)) {
                 if (refuseRadius && method === 'editMessageText') throw new BotApiError('message can\'t be edited', 400);
+                if (method === 'editMessageCaption') assert.ok(params.caption.length <= 1024);
+                if (method === 'editMessageText' && textEditError) throw textEditError;
+                if (method === 'editMessageText' && ackWithoutMessage) return true;
                 edits.push({ ...params, method });
-                return { message_id: params.message_id };
+                return { message_id: params.message_id, ...(retainDocument && method === 'editMessageText' && { document: { file_id: 'ged' } }) };
             }
             return true;
         }, async () => {
@@ -206,6 +209,7 @@ if (process.argv[2] === '--run-bundle') {
                 const edit = edits.slice(editStart).findLast(p => p.message_id === current.message_id);
                 if (edit) current = { ...current, ...edit };
                 if (edit?.method === 'editMessageMedia') current = { ...current, text: undefined, document: { file_id: 'ged' }, caption: edit.media.caption };
+                if (edit?.method === 'editMessageText') current = { ...current, document: undefined, caption: undefined };
             };
             await tap('👀');
             assert.doesNotMatch(current.text, /<tg-spoiler>/);
@@ -229,17 +233,50 @@ if (process.argv[2] === '--run-bundle') {
             await tap('🔗');
             assert.equal(current.message_id, source);
             assert.match(current.text, /^2 Анна & 1950-01-07[\s\S]*Борис/);
-            assert.ok(edits.some(p => p.text === '🔗⏳' && p.message_id === source));
+            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🔗⏳' && p.message_id === source));
             await tap('🧬');
             assert.equal(sent.length, beforeFiles, 'Focused exports must not send new panels');
-            assert.ok(edits.some(p => p.text === '🧬⏳' && p.message_id === source));
+            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🧬⏳' && p.message_id === source));
             assert.equal(current.media.media.filename.endsWith('.ged'), true);
             assert.equal(current.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
             await tap('3');
             assert.equal(edits.at(-1).method, 'editMessageReplyMarkup');
             assert.equal((await view(source)).radius, 3);
             current.reply_to_message = { message_id: quoted, chat };
+            const trace = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
+            await tap('🔗');
+            assert.equal(sent.length, beforeFiles);
+            assert.equal(current.document, undefined);
+            assert.match(current.text, /^3 Анна & 1950-01-07[\s\S]*Борис/);
+            await tap('🧬');
             await tap('🔔');
+            assert.equal(current.document, undefined);
+            assert.match(current.text, /^3 Анна & 1950-01-07[\s\S]*Борис/);
+            assert.equal(sent.length, beforeFiles);
+            assert.equal(deleted.length, 0);
+            assert.ok(edits.some(p => p.caption === '3 Анна & 1950-01-07\n🔔⏳' && p.message_id === source));
+            assert.equal((await view(source)).radius, 3);
+            assert.match(await trace(), /export\.origin\.text\.edit[\s\S]*export\.origin\.text\.confirmed/);
+
+            await tap('🧬');
+            textEditError = new Error('Lost text edit acknowledgement');
+            const beforeLost = edits.length;
+            await tap('🔔');
+            assert.equal(sent.length, beforeFiles);
+            assert.equal(deleted.length, 0);
+            assert.ok(current.document);
+            assert.deepEqual(edits.slice(beforeLost).map(p => p.method), ['editMessageCaption'], 'A lost edit is not restored via another edit');
+            assert.match(await trace(), /export\.origin\.text\.unconfirmed/);
+
+            textEditError = undefined;
+            ackWithoutMessage = true;
+            await tap('🔔');
+            ackWithoutMessage = false;
+            assert.equal(sent.length, beforeFiles, 'A bare acknowledgement cannot prove removal of the document');
+            assert.equal(deleted.length, 0);
+            textEditError = new BotApiError('there is no text in the message to edit', 400);
+            await tap('🔔');
+            textEditError = undefined;
             const replaced = sent.at(-1);
             assert.notEqual(replaced.message_id, source);
             assert.equal(replaced.reply_parameters.message_id, quoted);
@@ -248,9 +285,32 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(deleted.at(-1).message_id, source);
             assert.equal(await view(source), null);
             assert.equal((await view(replaced.message_id)).radius, 3);
+            assert.match(await trace(), /export\.origin\.text\.refused/);
             current = { ...replaced, reply_markup: edits.at(-1).reply_markup };
             await tap('2', true);
             assert.equal((await view(replaced.message_id)).radius, 2);
+
+            await tap('🧬');
+            retainDocument = true;
+            await tap('🔔');
+            retainDocument = false;
+            assert.equal(deleted.at(-1).message_id, replaced.message_id);
+            assert.notEqual(sent.at(-1).message_id, replaced.message_id);
+            assert.equal((await view(sent.at(-1).message_id)).radius, 2);
+            assert.match(await trace(), /export\.origin\.text\.document_retained/);
+
+            const longName = 'Длинное имя ' + '🌳'.repeat(600), longKey = longName + ' 1960-01-07';
+            await db.insert(indi).values({ chatId: chat.id, xref: 'LONG', name: longName, birtD: '1960-01-07' }).run();
+            await db.insert(focusView).values({ chatId: chat.id, messageId: 900, pkey: longKey, radius: 1, ts: Date.now() }).run();
+            current = { message_id: 900, chat, from: bot, caption: '', document: { file_id: 'long-ged' }, reply_markup: {
+                inline_keyboard: [[{ text: '👀', callback_data: 'foc:det:LONG' }, { text: '🔔', callback_data: 'foc:export:bell' }]],
+            } };
+            const longStart = edits.length;
+            await tap('🔔');
+            const progress = edits.slice(longStart).find(p => p.method === 'editMessageCaption').caption;
+            assert.ok(progress.length <= 1024);
+            assert.ok(progress.isWellFormed());
+            assert.match(progress, /^1 Длинное имя [\s\S]+…\n🔔⏳$/);
             await send('/Тёзка');
             assert.match(current.text, /Тёзка[\s\S]*Тёзка/);
             assert.doesNotMatch(current.text, /<tg-spoiler>/);
@@ -411,6 +471,19 @@ if (process.argv[2] === '--run-bundle') {
             send.release();
             await listTask;
             assert.ok(!panels.has(abortList.message_id) && !panels.has(serial));
+
+            const abortEdit = await documentPanel();
+            const beforeDirectCancel = count('sendMessage');
+            await click(abortEdit, 'export:bell');
+            const editing = pause('editMessageText');
+            const editTask = next();
+            await editing.entered;
+            await click(abortEdit, 'close');
+            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
+            editing.release();
+            await editTask;
+            assert.ok(!panels.has(abortEdit.message_id));
+            assert.equal(count('sendMessage'), beforeDirectCancel, 'A cancelled direct edit must not publish a replacement');
 
             const refused = panels.get(await open());
             await click(refused, 'export:links');
