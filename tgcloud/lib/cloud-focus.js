@@ -39,17 +39,20 @@ export async function eventAt(chatId, xref, kind) {
 }
 
 // undefined means the panel has no explicit focus identity (legacy markup).
-export async function eventForFocusCard(chatId, message, row) {
+export async function eventForFocusCard(chatId, message, row, useStoredKey = false) {
     const buttons = (message.reply_markup?.inline_keyboard ?? []).flat();
     const refs = new Set(buttons.map(button =>
         /^foc:(?:det|mon):(.+)$/.exec(button.callback_data ?? '')?.[1]).filter(Boolean));
-    if (!refs.size && row && buttons.some(b => b.callback_data?.startsWith('foc:export:')))
-        return resolveReplyRecord(await addressedEvents(chatId, row.pkey), message.text ?? message.caption, true, row);
+    const text = message.text ?? message.caption;
+    if (!refs.size && row && (useStoredKey || buttons.some(b => b.callback_data?.startsWith('foc:export:')))) {
+        const hits = (await addressedEvents(chatId, row.pkey)).filter(rec => `${rec.n} ${rec.d}` === row.pkey);
+        if (message.document && !text && row.ts >= Date.now() - VIEW_AGE) return hits.length === 1 ? hits[0] : null;
+        return resolveReplyRecord(hits, text, true, row);
+    }
     if (!refs.size) return undefined;
     if (refs.size !== 1 || !row) return null;
     const [xref] = refs;
     const records = (await Promise.all(['person', 'family'].map(kind => eventAt(chatId, xref, kind)))).filter(Boolean);
-    const text = message.text ?? message.caption;
     if (replyHeader(text, true)) return resolveReplyRecord(records, text, true, row);
     // A long jubilee can be a text file without a caption. The stored panel and
     // button still have to identify exactly one current record in this chat.

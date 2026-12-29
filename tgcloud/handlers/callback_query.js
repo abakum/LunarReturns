@@ -50,6 +50,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
         await api.answerCallbackQuery({ callback_query_id: cq.id, text });
     };
     const data = cq.data ?? '';
+    const focusEdit = /^(?:foc[1-5]$|foc:(?:det|mon):)/.test(data);
     const run = () => handleCallback(cq, ctx, journal);
     let runPanel = run;
     if (!ctx?.local && cq.message?.chat?.id != null) {
@@ -58,7 +59,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
         if (/^xf:[\da-z]+:(?:all|\d+)$/.test(cq.data ?? '')) return cancelFileExport(cq, answer, journal);
         const tapped = exportTap.exec(cq.data ?? '');
         if (tapped) {
-            if (!tapped[1] && origin) return queueFileExport('callback', cq, tapped[2], journal, answer, { origin: true });
+            if (tapped[1] || origin) return queueFileExport('callback', cq, tapped[2], journal, answer, { origin: true });
             if (!tapped[1] && tapped[2] === 'gedcom')
                 return queueGedcomExport(cq.message, journal, { id: cq.id, user: cq.from?.id, answer });
             return queueFileExport('callback', cq, tapped[2], journal, answer);
@@ -78,7 +79,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     };
     if (!/^(?:doc:yes:|job:(?:yes|resume|no):|ged:|tree:delete:yes:|del1:|dateless:delete$|rel:)/.test(cq.data ?? ''))
         return withChatReader(cq.message.chat.id, `callback:${cq.id}`, busy,
-            async () => !await importBlocksEdit(cq.message.chat.id) ? handleCallback(cq, ctx, journal) : busy(), journal);
+            async () => await importBlocksEdit(cq.message.chat.id) ? busy() : focusEdit ? runPanel() : run(), journal);
     return withChatGate(cq.message.chat.id, cq.id, busy, () => /^(?:rel:|tree:delete:yes:)/.test(data) ? runPanel() : run(), journal,
         /^(?:doc:yes:|job:(?:yes|resume|no):)/.test(cq.data ?? '') ? 'import-admission' : 'mutation');
 });
@@ -792,14 +793,55 @@ export async function handleCallback(cq, ctx, journal) {
     }
 
     // фокус-сообщение: радиус родни 1–5, 🔔/🧬 в радиусе; «-+=» — ветвь героя
+    if (!ctx?.local && /^foc[1-5]$/.test(data)) {
+        const want = Number(data.slice(3));
+        const point = async name => { journal?.step(name); await journal?.flush(); };
+        await point(`focus.radius.start panel=${cq.message.message_id} want=${want} markup=${+Boolean(cq.message.reply_markup)}`);
+        const row = await fvOf();
+        if (!row || isDatelessView(row) || row.ts < Date.now() - VIEW_AGE) {
+            journal?.step('focus.radius.stale panel');
+            return answer('Карточка устарела. Откройте фокус заново.');
+        }
+        let rec, radius, depth;
+        try {
+            rec = await eventForFocusCard(chatId, cq.message, row, true);
+            if (!rec) {
+                journal?.step('focus.radius.stale record');
+                return answer('Карточка устарела. Откройте фокус заново.');
+            }
+            await point('focus.radius.depth');
+            depth = Math.max(1, await focusCardDepth(chatId, row.pkey, journal));
+            radius = normalizeFocusRadius(want, depth);
+        } catch (error) {
+            journal?.error('focus.radius.resolve', error);
+            return answer('Не удалось рассчитать радиус');
+        }
+        if (radius !== want) return answer('Этот радиус недоступен');
+        await answer(focusLabel(radius));
+        const detail = focusMarkupState(cq.message.reply_markup).detail;
+        const markup = focusMarkup(cq.message.chat, chatId, null, radius, depth, rec.xref ?? rec.fx, detail);
+        const utf8 = new TextEncoder();
+        markup.inline_keyboard = markup.inline_keyboard.map(buttons => buttons.filter(b => utf8.encode(b.callback_data).length <= 64)).filter(buttons => buttons.length);
+        const target = { chat_id: chatId, message_id: cq.message.message_id, reply_markup: markup };
+        try {
+            await point(`focus.radius.edit radius=${radius}`);
+            try {
+                const result = cq.message.document ? await api.editMessageReplyMarkup(target)
+                    : await api.editMessageText({ ...target, text: focusHead(row.pkey, radius, rec.dd, rec.dabt) });
+                if (!confirmedEdit(result, target.message_id)) throw new Error('Radius panel edit not confirmed');
+            } catch (error) { if (!notModified(error)) throw error; }
+            const saved = await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id), eq(focusView.radius, row.radius)).run();
+            journal?.step(`focus.radius.done saved=${saved.rowsAffected}`);
+        } catch (error) { journal?.error('focus.radius.edit', error); }
+        return;
+    }
     if (/^foc[1-5]$/.test(data) || data === "focbell" || data === "foctree" || data === "focflat") {
         const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : await fvOf();
         if (!row || isDatelessView(row)) { await answer("сообщение устарело — ответьте «/» на триггер заново"); return; }
         const focus = ctx?.local ?? fileExport;
         const source = data === 'focbell' && !focus?.focusBell ? await fileExport?.bellRows() : undefined;
         const people = source && await personRows(chatId, source);
-        const identified = !ctx?.local && /^foc[1-5]$/.test(data) ? await eventForFocusCard(chatId, cq.message, row) : undefined;
-        const rec = selected ?? (identified !== undefined ? identified : people ? people.find(r => r.n + ' ' + r.d === row.pkey)
+        const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey)
             : data === 'focbell' && focus?.addressedEvents ? (await focus.addressedEvents(chatId, row.pkey))[0]
                 : await recordOf(chatId, row.pkey));
         if (!rec) { await answer("персона не найдена"); return; }

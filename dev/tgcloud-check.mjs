@@ -136,7 +136,8 @@ if (process.argv[2] === '--run-bundle') {
             return all(sql, args);
         };
         let msgId = 100;
-        const sent = [], edits = [], toasts = [];
+        const sent = [], edits = [], toasts = [], deleted = [];
+        let refuseRadius = false;
         const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
         const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
         const view = id => db.select().from(focusView).where(eq(focusView.chatId, chat.id), eq(focusView.messageId, id)).get();
@@ -148,7 +149,12 @@ if (process.argv[2] === '--run-bundle') {
                 sent.push(m);
                 return m;
             }
-            if (method === 'editMessageText') { edits.push(params); return { message_id: params.message_id }; }
+            if (method === 'deleteMessage') { deleted.push(params); return true; }
+            if (['editMessageText', 'editMessageCaption', 'editMessageMedia', 'editMessageReplyMarkup'].includes(method)) {
+                if (refuseRadius && method === 'editMessageText') throw new BotApiError('message can\'t be edited', 400);
+                edits.push({ ...params, method });
+                return { message_id: params.message_id };
+            }
             return true;
         }, async () => {
             let current;
@@ -187,29 +193,64 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(initialLog, /jubilee\.search\.snapshot\.read\.indi[\s\S]*jubilee\.search\.match\.start/);
             assert.match(initialLog, /jubilee\.depth: SQLITE_BUSY[\s\S]*jubilee\.depth\.done available=0/);
             assert.match(initialLog, /jubilee\.bind\.done/);
-            const tap = async label => {
+            const tap = async (label, omitMarkup = false) => {
                 const button = current.reply_markup.inline_keyboard.flat().find(b => b.text === label);
                 assert.ok(button);
                 const before = toasts.length;
+                const editStart = edits.length;
                 await deliver(callback, 'callback_query', { id: 'jub' + updateId, from, data: button.callback_data,
-                    message: { ...current, text: current.text.replace(/<\/?tg-spoiler>/g, '').replaceAll('&amp;', '&') } });
+                    message: { ...current, text: current.text?.replace(/<\/?tg-spoiler>/g, '').replaceAll('&amp;', '&'),
+                        ...(omitMarkup && { reply_markup: undefined }) } });
                 assert.equal(toasts.length, before + 1);
                 assert.ok(toasts.at(-1).text.trim());
-                const edit = edits.findLast(p => p.message_id === current.message_id);
+                const edit = edits.slice(editStart).findLast(p => p.message_id === current.message_id);
                 if (edit) current = { ...current, ...edit };
+                if (edit?.method === 'editMessageMedia') current = { ...current, text: undefined, document: { file_id: 'ged' }, caption: edit.media.caption };
             };
             await tap('👀');
             assert.doesNotMatch(current.text, /<tg-spoiler>/);
             await tap('🌙');
             assert.equal(current.text, original.text);
+            limitReads = true;
+            refuseRadius = true;
             await tap('2');
+            assert.equal((await view(current.message_id)).radius, 1, 'Failed panel edit must not save the radius');
+            refuseRadius = false;
+            await tap('2', true);
             assert.equal((await view(current.message_id)).radius, 2);
+            limitReads = false;
             await tap('👀');
             await tap('🌙');
             assert.match(current.text, /<tg-spoiler>/);
             assert.equal((await view(current.message_id)).radius, 2);
             await tap('🔔');
             assert.match(edits.at(-1)?.text, /^2 Анна & 1950-01-07[\s\S]+Борис/);
+            const beforeFiles = sent.length, source = current.message_id, quoted = current.reply_parameters.message_id;
+            await tap('🔗');
+            assert.equal(current.message_id, source);
+            assert.match(current.text, /^2 Анна & 1950-01-07[\s\S]*Борис/);
+            assert.ok(edits.some(p => p.text === '🔗⏳' && p.message_id === source));
+            await tap('🧬');
+            assert.equal(sent.length, beforeFiles, 'Focused exports must not send new panels');
+            assert.ok(edits.some(p => p.text === '🧬⏳' && p.message_id === source));
+            assert.equal(current.media.media.filename.endsWith('.ged'), true);
+            assert.equal(current.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
+            await tap('3');
+            assert.equal(edits.at(-1).method, 'editMessageReplyMarkup');
+            assert.equal((await view(source)).radius, 3);
+            current.reply_to_message = { message_id: quoted, chat };
+            await tap('🔔');
+            const replaced = sent.at(-1);
+            assert.notEqual(replaced.message_id, source);
+            assert.equal(replaced.reply_parameters.message_id, quoted);
+            assert.equal(replaced.message_thread_id, 41);
+            assert.match(replaced.text, /^3 Анна & 1950-01-07[\s\S]+Борис/);
+            assert.equal(deleted.at(-1).message_id, source);
+            assert.equal(await view(source), null);
+            assert.equal((await view(replaced.message_id)).radius, 3);
+            current = { ...replaced, reply_markup: edits.at(-1).reply_markup };
+            await tap('2', true);
+            assert.equal((await view(replaced.message_id)).radius, 2);
             await send('/Тёзка');
             assert.match(current.text, /Тёзка[\s\S]*Тёзка/);
             assert.doesNotMatch(current.text, /<tg-spoiler>/);

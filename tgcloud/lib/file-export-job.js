@@ -44,7 +44,7 @@ function payloadOf(kind, source, format, origin) {
             payload.reply_to_message = { message_id, chat: chat && { id: chat.id } };
         }
     }
-    return { id: source.id, from: source.from, data: origin ? `export:${format}` : source.data, message: payload };
+    return { id: source.id, from: source.from, data: origin && !source.data.startsWith('foc:export:') ? `export:${format}` : source.data, message: payload };
 }
 
 export async function queueFileExport(kind, source, format, journal, answer, { origin = false } = {}) {
@@ -74,6 +74,7 @@ export async function queueFileExport(kind, source, format, journal, answer, { o
             row = saved;
         }
         if (answer) await answer('Готовлю выгрузку…');
+        journal.step(`export.files.route origin=${+origin} focus=${+Boolean(exportState(row).focus)} format=${format ?? 'legacy'}`);
         journal.step(`export.files.accept id=${state.id}`);
         await journal.flush(!await hasOtherReaders(chatId, row));
         queued = true;
@@ -271,12 +272,20 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         let saved = false;
         try {
             saved = await save(s => !s.stopping && { ...s, replacement, ...(!attachment && { textPublication: 'done' }) });
+            if (saved && state.focus) {
+                const { pkey, radius } = state.focus;
+                await check();
+                await db.insert(focusView).values({ chatId, messageId: replacement, pkey, radius, ts: Date.now() }).run();
+            }
         } finally { if (!saved) await remove(replacement); }
         if (!saved) return false;
         if (replace) {
             await check();
             // Keep the old ID fenced if it is deleted; never retarget this attempt to the replacement.
-            if (await remove(source)) await save(s => ({ ...s, retiredSource: source }));
+            if (await remove(source)) {
+                await save(s => ({ ...s, retiredSource: source }));
+                if (state.focus) await db.delete(focusView).where(eq(focusView.chatId, chatId), eq(focusView.messageId, source)).run();
+            }
             else if (!state.separate) await editSource(message.caption ?? '', message.caption_entities).catch(error => journal.error('export.origin.restore', error));
         }
         await check();
@@ -292,7 +301,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const reportOrigin = async (text, failure = false) => {
         if (!await save(s => !s.stopping && !s.textPublication && { ...s, textPublication: 'sending' })) return;
         try {
-            const replace = state.format === 'bell' && Boolean(message.document) && !failure;
+            const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && Boolean(message.document) && !failure;
             if (replace || state.separate) {
                 // Check again in case the source vanished during computation.
                 try { await editSource(label + '.'.repeat(state.dots ?? 0), undefined, state.separate); }
@@ -309,7 +318,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
         } catch (error) {
             journal.error('export.origin.text', error);
-            if (state.format === 'bell' && message.document && !(error instanceof GedcomDeadline) && !state.stopping && !missingWorkMessage(error))
+            if ((state.format === 'bell' || state.format === 'links' && state.focus) && message.document
+                && !(error instanceof GedcomDeadline) && !state.stopping && !missingWorkMessage(error))
                 await restoreOrigin().catch(error => { if (!missingWorkMessage(error)) journal.error('export.origin.restore', error); });
             await save(s => ({ ...s, textPublication: s.textPublication === 'sending'
                 ? ambiguousExportPublication(error) ? 'unconfirmed' : 'failed' : s.textPublication }));
@@ -618,7 +628,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         const bellCheck = () => guardGedcom(deadline);
         const bounds = { deadline, journal };
         if (origin) await showOrigin();
-        if (origin && state.format === 'gedcom') {
+        if (origin && state.format === 'gedcom' && !state.focus) {
             if (step === 0) {
                 const { hide } = await getSettings(chatId);
                 if (await save(s => !s.stopping && { ...s, hide })) await enqueue('build');
