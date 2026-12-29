@@ -422,6 +422,7 @@ export async function handleCallback(cq, ctx, journal) {
             }
         }
         await answer('Готовлю выгрузку…');
+        if (focused && ctx?.local?.platform === 'wb') ctx.local.setFocusExportHead?.(focusHead(`${rec.n} ${rec.d}`, radius, rec.dd, rec.dabt));
         const { chat, message_id, message_thread_id } = cq.message;
         const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
             publishAttachment: ctx?.local?.publishAttachment }, rec, radius, ctx, journal);

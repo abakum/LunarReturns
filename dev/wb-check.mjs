@@ -276,8 +276,9 @@ test(`WB updates focused Bell dots and can cancel while the worker is busy: ${vi
         if (method === editMethod && p.message_id === 88) {
             if (via !== 'command') assert.deepEqual(p.reply_markup, markup);
             const label = p.text ?? p.caption;
-            if (via !== 'command' && label === '🔔⏳') return ok({ message_id: 88 });
-            assert.match(label, /^🔔⏳\.+$/u, 'Cancelled Bell must not publish its list');
+            const base = via === 'command' ? '🔔⏳' : '1 Анна 1970-01-07\n🔔⏳';
+            if (via !== 'command' && label === base) return ok({ message_id: 88 });
+            assert.ok(label.startsWith(base) && /^\.+$/.test(label.slice(base.length)), 'Cancelled Bell must not publish its list');
             assert.equal(Atomics.load(running, 0), 1);
             if (via === 'command') assert.deepEqual(p.reply_markup, panel.reply_markup);
             dots.resolve();
@@ -1565,6 +1566,8 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
         calls.push([method, params]);
         if (method === 'editMessageCaption' && scenario === 'caption refused')
             return Response.json({ ok: false, error_code: 400, description: 'there is no caption in the message to edit' }, { status: 400 });
+        if (method === 'editMessageText' && params.message_id === source)
+            return Response.json({ ok: false, error_code: 400, description: 'there is no text in the message to edit' }, { status: 400 });
         if (method === 'sendMessage' && params.text === content && scenario === 'unconfirmed send')
             throw new Error('lost response after text send');
         if (method === 'deleteMessage') {
@@ -1576,7 +1579,8 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
     const changes = calls.filter(([method]) => method === 'editMessageCaption').map(([, params]) => params);
     assert.deepEqual(changes.map(p => p.caption), ['delete refused', 'unconfirmed send'].includes(scenario) ? ['🔔⏳', caption] : ['🔔⏳']);
     assert.ok(changes.every(p => p.message_id === source && JSON.stringify(p.reply_markup) === JSON.stringify(markup)));
-    assert.ok(!calls.some(([method, params]) => method === 'editMessageText' && params.message_id === source));
+    assert.equal(calls.filter(([method, params]) => method === 'editMessageText' && params.message_id === source).length,
+        scenario === 'caption refused' ? 0 : 1);
     assert.ok(!calls.some(([method]) => ['editMessageMedia', 'sendDocument'].includes(method)));
     const result = calls.filter(([method, params]) => method === (scenario === 'caption refused' ? 'editMessageText' : 'sendMessage') && params.text === content);
     assert.equal(result.length, 1);
@@ -1588,6 +1592,75 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
     const deleted = calls.filter(([method]) => method === 'deleteMessage');
     assert.deepEqual(deleted.map(([, params]) => params.message_id), scenario === 'unconfirmed send' ? [] : [source]);
     if (deleted.length) assert.ok(calls.indexOf(deleted[0]) > calls.indexOf(result[0]));
+});
+
+for (const scenario of ['success', 'refused', 'unconfirmed', 'old pixel'])
+test(`WB focused Bell tries a text edit on the same media post: ${scenario}`, async t => {
+    const s = await setup(t);
+    const source = 90, name = 'Анна 1970-01-07', head = `1 ${name}`;
+    const markup = cards.pollingMarkup({ inline_keyboard: [[{ text: '🧬', callback_data: 'foc:export:gedcom' },
+        { text: '🔔', callback_data: 'foc:export:bell' }, { text: '❌', callback_data: 'close' }]] },
+    cards.cardRecord(55, { n: 'Анна', d: '1970-01-07', xref: 'P1' }, 1, { focus: true }));
+    let media = {}, status = 0;
+    const documentReady = Promise.withResolvers(), textReady = Promise.withResolvers();
+    const calls = [];
+    const tap = (id, index) => ({ update_id: id, callback_query: { id: `media-${id}`, from: { id: 11 },
+        data: markup.inline_keyboard[0][index].callback_data, message: { message_id: source, message_thread_id: 42,
+            chat: { id: 55, type: 'private' }, reply_to_message: { message_id: 80 }, reply_markup: markup, ...media } } });
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), tap(2, 0)]);
+            if (params.offset === 3) {
+                await documentReady.promise;
+                if (scenario === 'old pixel') media = { photo: [{ file_id: 'pixel', width: 1, height: 1 }], caption: media.caption };
+                return ok([tap(3, 1)]);
+            }
+            if (params.offset === 4 && scenario === 'success') { await textReady.promise; return ok([tap(4, 1)]); }
+            await stop.abort();
+            return ok([]);
+        }
+        if (method === 'editMessageMedia') {
+            assert.equal(Number(params.get('message_id')), source);
+            assert.deepEqual(JSON.parse(params.get('reply_markup')), markup);
+            const input = JSON.parse(params.get('media'));
+            calls.push([method, input.type]);
+            assert.equal(input.type, 'document');
+            media = { document: { file_id: 'gedcom' }, caption: input.caption };
+            documentReady.resolve();
+            return ok({ message_id: source, ...media });
+        }
+        calls.push([method, params]);
+        if (method === 'editMessageText' && params.message_id === source && params.text.includes('Борис') && (media.document || media.photo)) {
+            status++;
+            assert.deepEqual(params.reply_markup, markup);
+            if (scenario === 'refused') return Response.json({ ok: false, error_code: 400, description: 'there is no text in the message to edit' }, { status: 400 });
+            if (scenario === 'unconfirmed') throw new Error('lost edit acknowledgement');
+            media = { text: params.text };
+            textReady.resolve();
+        }
+        return ok(method === 'deleteMessage' ? true : { message_id: params.message_id ?? 100 });
+    }, { wait: async () => {} });
+    assert.equal(status, 1, JSON.stringify({ calls, logs: s.logs }));
+    const stages = s.logs.filter(line => line.startsWith('WB Chat: bell ')).map(line => JSON.parse(line.slice('WB Chat: bell '.length)));
+    assert.deepEqual(stages.map(({ stage, panel }) => [stage, panel]), [['text.edit', source], [scenario === 'refused' ? 'text.refused'
+        : scenario === 'unconfirmed' ? 'text.unconfirmed' : 'text.confirmed', source]]);
+    assert.deepEqual(calls.filter(([method]) => method === 'editMessageMedia').map(([, kind]) => kind), ['document']);
+    const edits = calls.filter(([method]) => method === 'editMessageText' || method === 'editMessageCaption').map(([, params]) => params);
+    assert.ok(edits.some(p => p.text === `${head}\n🧬⏳` && p.message_id === source));
+    assert.ok(edits.some(p => p.caption === `${head}\n🔔⏳` && p.message_id === source));
+    if (scenario === 'success' || scenario === 'old pixel') {
+        assert.match(media.text, /^1 Анна 1970-01-07[\s\S]+Борис/);
+        assert.equal(edits.filter(p => p.text?.includes('Борис') && p.message_id === source).length, scenario === 'success' ? 2 : 1);
+    }
+    const sent = calls.filter(([method, p]) => method === 'sendMessage' && p.text.startsWith(head));
+    const removed = calls.filter(([method]) => method === 'deleteMessage');
+    assert.equal(sent.length, scenario === 'refused' ? 1 : 0);
+    assert.equal(removed.length, sent.length);
+    if (sent.length) {
+        assert.equal(sent[0][1].reply_parameters.message_id, 80);
+        assert.equal(sent[0][1].message_thread_id, 42);
+        assert.ok(calls.indexOf(removed[0]) > calls.indexOf(sent[0]));
+    }
 });
 
 for (const scenario of ['unsupported media', 'unconfirmed edit', 'deleted source'])

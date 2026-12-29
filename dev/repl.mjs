@@ -154,7 +154,7 @@ globalThis.__tgdev = {
         } else if (method === 'editMessageCaption' && localSQLite) {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) throw new BotApiError('message to edit not found', 400);
-            if (!m.document) throw new BotApiError('there is no media in the message to edit', 400);
+            if (!m.document && !m.photo) throw new BotApiError('there is no media in the message to edit', 400);
             if (!WB && params.caption?.length > 1024) throw new BotApiError('message caption is too long', 400);
             m.caption = params.caption;
             if (params.reply_markup !== undefined) {
@@ -166,7 +166,10 @@ globalThis.__tgdev = {
         } else if (method === 'editMessageText') {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) throw new BotApiError('message to edit not found', 400);
-            if (m.document) throw new BotApiError('there is no text in the message to edit', 400);
+            if (m.document || m.photo) {
+                if (!WB) throw new BotApiError('there is no text in the message to edit', 400);
+                m.document = m.photo = m.caption = undefined;
+            }
             const r = tgRender(params.text);
             const hadButtons = m.flat.length > 0;
             m.text = r.text;

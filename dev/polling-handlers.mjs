@@ -344,14 +344,15 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         }
         return body;
     }
-    async function progress(target, label, markup, signal, dots, caption) {
-        const count = Math.min(dots, (caption ? 1024 : 4096) - label.length);
+    async function progress(target, label, markup, signal, dots, caption, limit) {
+        const count = Math.min(dots, limit - label.length);
         if (count <= 0) return;
         await call(caption ? 'editMessageCaption' : 'editMessageText',
             { ...target, [caption ? 'caption' : 'text']: label + '.'.repeat(count), reply_markup: markup }, signal, true);
     }
     function indicator(target, label, markup, signal, onError = err => console.warn('worker progress: dots disabled for this operation:', err.message), caption = false) {
-        const next = workDots(() => (caption ? 1024 : 4096) - label.length);
+        const limit = caption && platform !== 'wb' ? 1024 : 4096;
+        const next = workDots(() => limit - label.length);
         let tail = Promise.resolve(), disabled = false;
         return {
             show(retry = false) {
@@ -359,7 +360,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 const count = next(retry);
                 if (count) tail = tail.then(async () => {
                     if (signal.aborted || disabled) return;
-                    try { await progress(target, label, markup, signal, count, caption); }
+                    try { await progress(target, label, markup, signal, count, caption, limit); }
                     catch (err) {
                         disabled = true;
                         if (!signal.aborted) onError(err);
@@ -451,8 +452,18 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const source = platform === 'wb' && state && tappedFormat && incoming?.message_id > 0
             ? { chat_id: incoming.chat.id, message_id: incoming.message_id } : null;
         const sourceMarkup = incoming?.reply_markup ?? { inline_keyboard: [] };
+        let focusHead;
         const sourceLabel = source && exportIcons[tappedFormat] + '⏳';
-        const bellReplacesFile = source && tappedFormat === 'bell' && incoming.document;
+        // Previously published 1x1 placeholders can also be replaced with plain text.
+        const focusPhoto = source && /^(?:foc:export:|focbell$)/.test(action ?? '') && incoming.photo?.length > 0;
+        const sourceMedia = source && (incoming.document || focusPhoto);
+        const bellReplacesFile = sourceMedia && tappedFormat === 'bell';
+        const progressLabel = () => {
+            if (!focusHead) return sourceLabel;
+            const limit = 4096 - sourceLabel.length - 6;
+            const head = focusHead.length <= limit ? focusHead : focusHead.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+            return `${head}\n${sourceLabel}`;
+        };
         const quoted = bellReplacesFile ? incoming.reply_to_message : undefined;
         const quotedId = quoted?.message_id;
         const originalReply = Number.isSafeInteger(quotedId) && quotedId > 0 && quotedId !== source.message_id
@@ -712,7 +723,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const started = performance.now();
             let target, key, stop, dots, inPlace = false;
             try {
-                const label = sourceLabel || fileProgress(format);
+                const label = progressLabel() || fileProgress(format);
                 const usePanel = panel => {
                     if (key) standalone.delete(key);
                     target = panel;
@@ -720,7 +731,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     inPlace = panel === source;
                     standalone.set(key, { controller, user, button, source: inPlace });
                     dots = indicator(target, label, inPlace ? sourceMarkup : markup, signal,
-                        err => mark('progress.error', { code: err.code ?? null }), inPlace && Boolean(incoming.document));
+                        err => mark('progress.error', { code: err.code ?? null }), inPlace && Boolean(sourceMedia));
                 };
                 const openReply = async () => {
                     const panel = await call('sendMessage', { chat_id, reply_parameters, text: label, reply_markup: markup,
@@ -730,7 +741,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 };
                 if (source && chat_id === source.chat_id && reply_parameters?.message_id === source.message_id) {
                     try {
-                        if (incoming.document) await editSource('editMessageCaption', { caption: label, reply_markup: sourceMarkup }, signal);
+                        if (sourceMedia) await editSource('editMessageCaption', { caption: label, reply_markup: sourceMarkup }, signal);
                         else await editSource('editMessageText', { text: label, reply_markup: sourceMarkup }, signal);
                         usePanel(source);
                     } catch (error) { if (!canFallback(error)) throw error; }
@@ -741,7 +752,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 const [document, caption, text] = await make(signal, () => dots.show());
                 signal.throwIfAborted();
                 await dots.flush();
-                const restore = () => incoming.document
+                const restore = () => sourceMedia
                     ? call('editMessageCaption', { ...source, caption: incoming.caption ?? '', reply_markup: sourceMarkup }, signal, true)
                     : call('editMessageText', { ...source, text: incoming.text || label, reply_markup: sourceMarkup }, signal, true);
                 const fallback = async () => {
@@ -753,7 +764,10 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     if (text) {
                         if (inPlace) {
                             try {
-                                return await call('editMessageText', { ...target, text, reply_markup: sourceMarkup }, signal, true);
+                                mark('text.edit', { panel: target.message_id });
+                                await editSource('editMessageText', { text, reply_markup: sourceMarkup }, signal);
+                                mark('text.confirmed', { panel: target.message_id });
+                                return;
                             } catch (error) { if (!canFallback(error)) throw error; }
                             await fallback();
                         }
@@ -862,6 +876,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             } finally { lease.release(); }
         };
         const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv,
+            ...(source && { setFocusExportHead: head => { focusHead = head; } }),
             get publishAttachment() { return tgOrigin?.attachment ?? publishAttachment; },
             ...(tgKey && { runSourceExport }),
             startImport, async publishBackup(chat, makeFile, caption, measure) {
@@ -951,10 +966,11 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const args = { ...params };
             const isExportPanel = state && (update.message || tappedFormat) && method === 'sendMessage' && /^(?:🧬|🖨️|📖|🌐|🔗|🧾|🔔)⏳$/m.test(args.text ?? '')
                 && args.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === `work:cancel:${(cq?.from ?? incoming.from)?.id}`;
-            if (isExportPanel && !args.text.endsWith('🔔⏳')) {
+            if (isExportPanel && source) args.text = progressLabel();
+            else if (isExportPanel && !args.text.endsWith('🔔⏳')) {
                 const command = incoming.text?.trim() ?? '';
                 const format = platform === 'wb' && (tappedFormat ?? addressedExport(command)?.format ?? TREE_EXPORT_COMMAND.exec(command)?.[1].toLowerCase());
-                args.text = sourceLabel || (format ? fileProgress(format) : '⏳');
+                args.text = format ? fileProgress(format) : '⏳';
             }
             if (['sendMessage', 'sendDocument'].includes(method) && args.chat_id === incoming?.chat?.id
                 && Number.isSafeInteger(thread) && thread > 0) args.message_thread_id ??= thread;
@@ -1006,6 +1022,26 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         if (work.finishAttempted) return;
                         work.finishAttempted = true;
                         const failed = /^(?:💥|Не удалось)/.test(args.text);
+                        if (work.source && !failed) {
+                            const mark = (stage, fields = {}) => log.log('WB Chat: bell ' + JSON.stringify({ stage, panel: source.message_id, ...fields }));
+                            try {
+                                mark('text.edit');
+                                await editSource('editMessageText', { text: args.text, reply_markup: sourceMarkup }, work.signal);
+                                work.signal.throwIfAborted();
+                                mark('text.confirmed');
+                                standalone.delete(work.key);
+                                work.status = 'ok';
+                                return;
+                            } catch (error) {
+                                work.signal.throwIfAborted();
+                                const fallback = canFallback(error);
+                                mark(fallback ? 'text.refused' : 'text.unconfirmed', { code: error.code ?? null });
+                                if (!fallback) {
+                                    work.status = 'error';
+                                    throw error;
+                                }
+                            }
+                        }
                         if (!work.source) {
                             const changed = await call('editMessageText', { ...args, reply_markup: sourceMarkup }, work.signal, true);
                             if (changed !== true && changed?.message_id !== work.messageId) throw new Error('Bell result not confirmed');
@@ -1045,12 +1081,17 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         work.finishAttempted = true;
                         try {
                             work.status = /(?:💥|Не удалось)/.test(args.text) ? 'error' : 'ok';
-                            return await editSource('editMessageText', { text: args.text, reply_markup: sourceMarkup }, work.signal);
+                            return await editSource(sourceMedia ? 'editMessageCaption' : 'editMessageText', {
+                                [sourceMedia ? 'caption' : 'text']: args.text, reply_markup: sourceMarkup,
+                            }, work.signal);
                         } catch (error) {
                             if (error.code === 400 && /not modified/i.test(error.description ?? error.message)) return;
                             work.status = 'error';
                             if (!canFallback(error)) throw new BotApiError(error.description ?? error.message, error.code);
-                            await editSource('editMessageText', { text: incoming.text || sourceLabel, reply_markup: sourceMarkup }, work.signal).catch(() => {});
+                            await editSource(sourceMedia ? 'editMessageCaption' : 'editMessageText', {
+                                [sourceMedia ? 'caption' : 'text']: sourceMedia ? incoming.caption ?? '' : incoming.text || sourceLabel,
+                                reply_markup: sourceMarkup,
+                            }, work.signal).catch(() => {});
                             work.signal.throwIfAborted();
                             const sent = await call('sendMessage', { chat_id: source.chat_id, text: args.text,
                                 reply_parameters: { message_id: source.message_id, allow_sending_without_reply: false },
@@ -1067,7 +1108,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 let result, inPlace = false;
                 if (isExportPanel && source && tappedFormat === 'bell') {
                     try {
-                        if (incoming.document) await editSource('editMessageCaption', { caption: args.text, reply_markup: sourceMarkup }, state.pollSignal);
+                        if (sourceMedia) await editSource('editMessageCaption', { caption: args.text, reply_markup: sourceMarkup }, state.pollSignal);
                         else await editSource('editMessageText', { text: args.text, reply_markup: sourceMarkup }, state.pollSignal);
                         result = { message_id: source.message_id };
                         inPlace = true;
@@ -1090,7 +1131,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     exportWork = { controller, signal, key, user: (cq?.from ?? incoming.from).id, button: args.reply_markup.inline_keyboard[0][0].callback_data,
                         messageId: result.message_id, markup, source: inPlace,
                         progress: indicator({ chat_id: args.chat_id, message_id: result.message_id }, args.text, markup, signal,
-                            undefined, inPlace && Boolean(incoming.document)),
+                            undefined, inPlace && Boolean(sourceMedia)),
                         status: 'error', timing: createExportTiming({ platform, chat: args.chat_id,
                             message_id: result.message_id, scope: tappedFormat ? 'callback' : 'command',
                             command: tappedFormat ? '/' + tappedFormat : incoming.text?.trim().split(/\s/, 1)[0] }) };
