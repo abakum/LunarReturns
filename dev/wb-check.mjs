@@ -1546,17 +1546,18 @@ test('WB publishes one HTML from a button and one full register from /links', as
     assert.doesNotMatch(JSON.stringify(stages), /Анна|Длинное тестовое имя/);
 });
 
-for (const scenario of ['success', 'caption refused', 'unconfirmed send', 'delete refused'])
+for (const scenario of ['success', 'caption refused', 'no original reply', 'unconfirmed send', 'delete refused'])
 test(`WB Bell replaces a file post only after text delivery is confirmed: ${scenario}`, async t => {
     const s = await setup(t);
-    const source = 90, caption = 'Прежний экспорт', content = 'Анна 1970-01-07';
+    const source = 90, quoted = 80, caption = 'Прежний экспорт', content = 'Анна 1970-01-07';
     const markup = { inline_keyboard: [[{ text: '🔔', callback_data: 'export:bell' }, { text: '❌', callback_data: 'close' }]] };
     const calls = [];
     await s.run(async (method, params, stop) => {
         if (method === 'getUpdates') {
             if (params.offset === 0) return ok([message(1, content), { update_id: 2, callback_query: {
                 id: 'file-bell', data: 'export:bell', from: { id: 11 }, message: { message_id: source, message_thread_id: 42,
-                    chat: { id: 55, type: 'private' }, document: { file_id: 'previous' }, caption, reply_markup: markup },
+                    chat: { id: 55, type: 'private' }, document: { file_id: 'previous' }, caption, reply_markup: markup,
+                    ...(scenario !== 'no original reply' && { reply_to_message: { message_id: quoted, chat: { id: 55 } } }) },
             } }]);
             await stop.abort();
             return ok([]);
@@ -1581,8 +1582,9 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
     assert.equal(result.length, 1);
     assert.deepEqual(result[0][1].reply_markup, markup);
     const panel = calls.find(([method, params]) => method === 'sendMessage' && params.text === '🔔⏳');
-    if (scenario === 'caption refused') assert.equal(panel[1].message_thread_id, 42);
-    else assert.equal(result[0][1].message_thread_id, 42);
+    const sent = scenario === 'caption refused' ? panel[1] : result[0][1];
+    assert.equal(sent.message_thread_id, 42);
+    assert.deepEqual(sent.reply_parameters, scenario === 'no original reply' ? undefined : { message_id: quoted });
     const deleted = calls.filter(([method]) => method === 'deleteMessage');
     assert.deepEqual(deleted.map(([, params]) => params.message_id), scenario === 'unconfirmed send' ? [] : [source]);
     if (deleted.length) assert.ok(calls.indexOf(deleted[0]) > calls.indexOf(result[0]));

@@ -425,6 +425,11 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             ? { chat_id: incoming.chat.id, message_id: incoming.message_id } : null;
         const sourceMarkup = incoming?.reply_markup ?? { inline_keyboard: [] };
         const sourceLabel = source && exportIcons[tappedFormat] + '⏳';
+        const bellReplacesFile = source && tappedFormat === 'bell' && incoming.document;
+        const quoted = bellReplacesFile ? incoming.reply_to_message : undefined;
+        const quotedId = quoted?.message_id;
+        const originalReply = Number.isSafeInteger(quotedId) && quotedId > 0 && quotedId !== source.message_id
+            && (quoted.chat?.id == null || quoted.chat.id === source.chat_id) ? { message_id: quotedId } : undefined;
         const canFallback = error => [400, 403, 404].includes(error.code)
             && /(?:can(?:\s*not|'t)|not allowed to) edit|message can(?:\s*not|'t) be edited|no (?:text|media|caption) in the message|(?:can't|cannot|not allowed to) (?:add|change|replace) (?:media|document|attachment)|editing .*not supported|(?:unknown|unsupported) method|method not found/i.test(error.description ?? '');
         const editSource = async (method, params, signal) => {
@@ -776,7 +781,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     const work = exportWork;
                     await work.progress.flush();
                     work.signal.throwIfAborted();
-                    if (source && tappedFormat === 'bell' && incoming.document) {
+                    if (bellReplacesFile) {
                         if (work.finishAttempted) return;
                         work.finishAttempted = true;
                         const failed = /^(?:💥|Не удалось)/.test(args.text);
@@ -788,6 +793,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         } else {
                             try {
                                 const sent = await call('sendMessage', { chat_id: source.chat_id, text: args.text, reply_markup: sourceMarkup,
+                                    reply_parameters: originalReply,
                                     ...(thread > 0 ? { message_thread_id: thread } : {}) }, work.signal, true);
                                 if (!Number.isSafeInteger(sent?.message_id) || sent.message_id <= 0 || sent.message_id === source.message_id)
                                     throw new Error('Bell result not confirmed');
@@ -846,7 +852,10 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         inPlace = true;
                     } catch (error) { if (!canFallback(error)) throw error; }
                 }
-                if (!inPlace) result = await call(method, body, exportSignal || exportWork?.signal, Boolean(isExportPanel && publishAttachment));
+                if (!inPlace) {
+                    if (isExportPanel && bellReplacesFile) args.reply_parameters = originalReply;
+                    result = await call(method, body, exportSignal || exportWork?.signal, Boolean(isExportPanel && publishAttachment));
+                }
                 if (exportWork && method === 'editMessageText' && args.message_id === exportWork.messageId && !args.text?.endsWith('⏳'))
                     exportWork.status = /(?:💥|Не удалось)/.test(args.text ?? '') ? 'error' : 'ok';
                 if (dna && method === 'editMessageText' && args.message_id === incoming.message_id && args.text?.endsWith('⏳')) {
