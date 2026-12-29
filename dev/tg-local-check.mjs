@@ -324,38 +324,37 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         calls = sourceCalls(start, bell);
         assert.deepEqual(calls.slice(0, 2).map(([method, args]) => [method, args.caption, args.reply_markup]),
             [['editMessageCaption', '🔔⏳', markup], ['editMessageCaption', '🔔⏳.', markup]]);
-        const [[send, list], [remove, removed]] = calls.slice(-2);
-        assert.equal(send, 'sendMessage');
-        assert.match(list.text, /Юбиляр/, JSON.stringify(calls));
-        assert.equal(list.message_thread_id, 42);
-        assert.deepEqual(list.reply_parameters, quote ? { message_id: 500 } : undefined);
+        const [method, list] = calls.at(-1);
+        assert.equal(method, 'editMessageCaption');
+        assert.match(list.caption, /Юбиляр/, JSON.stringify(calls));
         assert.deepEqual(list.reply_markup, markup);
-        assert.equal(remove, 'deleteMessage');
-        assert.equal(removed.message_id, source.message_id);
+        assert.ok(calls.every(([method, args]) => method === 'editMessageCaption' && args.message_id === source.message_id));
         source.message_id++;
     }
+
+    start = replies.length;
+    const photo = originTap('export:bell', { ...media(), document: undefined, photo: [{ file_id: 'existing-photo' }] });
+    await run({ updates: [photo] });
+    calls = sourceCalls(start, photo);
+    assert.ok(calls.every(([method, args]) => method === 'editMessageCaption' && args.message_id === source.message_id));
+    assert.match(calls.at(-1)[1].caption, /Юбиляр/);
+    source.message_id++;
 
     start = replies.length;
     const refusedCaption = originTap('export:bell', media());
     await run({ updates: [refusedCaption], onReply: (method, args) => method === 'editMessageCaption' && args.caption === '🔔⏳'
         && sendFailure("Bad Request: message can't be edited") });
     calls = sourceCalls(start, refusedCaption);
-    const [, temporary] = calls[1];
-    assert.equal(calls[1][0], 'sendMessage');
-    assert.equal(temporary.message_thread_id, 42);
-    assert.deepEqual(temporary.reply_parameters, { message_id: 500 });
-    assert.match(temporary.reply_markup.inline_keyboard[0][0].callback_data, /^work:cancel:44:/);
-    assert.deepEqual(calls.at(-2)[1].reply_markup, markup);
-    assert.equal(calls.at(-1)[0], 'deleteMessage');
+    assert.deepEqual(calls.map(([method]) => method), ['editMessageCaption']);
     source.message_id++;
 
     start = replies.length;
     const lost = originTap('export:bell', media());
-    await run({ updates: [lost], onReply: (method, args) => method === 'sendMessage' && /Юбиляр/.test(args.text) && ok(true) });
+    await run({ updates: [lost], onReply: (method, args) => method === 'editMessageCaption' && /Юбиляр/.test(args.caption) && ok({}) });
     calls = sourceCalls(start, lost);
-    assert.equal(calls.filter(([method]) => method === 'sendMessage').length, 1);
-    assert.equal(calls.at(-1)[1].caption, 'Earlier caption');
-    assert.ok(!calls.some(([method]) => method === 'deleteMessage'));
+    assert.equal(calls.filter(([method, args]) => method === 'editMessageCaption' && /Юбиляр/.test(args.caption)).length, 1);
+    assert.ok(calls.every(([method]) => method === 'editMessageCaption'));
+    assert.notEqual(calls.at(-1)[1].caption, 'Earlier caption');
     source.message_id++;
 
     start = replies.length;
@@ -412,9 +411,8 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     const longBell = originTap('export:bell', media());
     await run({ updates: [longBell] });
     calls = sourceCalls(start, longBell);
-    assert.ok(calls.filter(([method]) => method === 'editMessageCaption').every(([, args]) => args.caption.length <= 1024));
-    assert.ok(calls.find(([method]) => method === 'sendMessage')[1].text.length > 1024);
-    assert.equal(calls.at(-1)[0], 'deleteMessage');
+    assert.ok(calls.every(([method, args]) => method === 'editMessageCaption' && args.caption.length <= 1024 && args.caption.isWellFormed()));
+    assert.match(calls.at(-1)[1].caption, /…$/);
     source.message_id++;
 
     for (const during of ['progress', 'upload']) {
@@ -445,22 +443,24 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     }
 
     start = replies.length;
-    const replacing = originTap('export:bell', media()), closeDuringSend = originTap('close', media());
-    const enteredSend = Promise.withResolvers(), removedOld = Promise.withResolvers();
+    const replacing = originTap('export:bell', media()), closeDuringEdit = originTap('close', media());
+    const enteredEdit = Promise.withResolvers(), removedOld = Promise.withResolvers();
     await run({ updates: [replacing], async next(offset) {
-        if (offset !== closeDuringSend.update_id) return;
-        await enteredSend.promise;
-        return [closeDuringSend];
-    }, async onReply(method, args) {
+        if (offset !== closeDuringEdit.update_id) return;
+        await enteredEdit.promise;
+        return [closeDuringEdit];
+    }, async onReply(method, args, signal) {
         if (method === 'deleteMessage' && args.message_id === source.message_id) removedOld.resolve();
-        if (method === 'sendMessage') {
-            enteredSend.resolve();
+        if (method === 'editMessageCaption' && !args.caption.startsWith('🔔⏳')) {
+            enteredEdit.resolve();
             await removedOld.promise;
-            return ok({ message_id: 20000 });
+            assert.ok(signal.aborted);
+            return ok({ message_id: source.message_id });
         }
     } });
-    calls = sourceCalls(start, replacing, closeDuringSend);
-    assert.deepEqual(calls.filter(([method]) => method === 'deleteMessage').map(([, args]) => args.message_id), [source.message_id, 20000]);
+    calls = sourceCalls(start, replacing, closeDuringEdit);
+    assert.deepEqual(calls.filter(([method]) => method === 'deleteMessage').map(([, args]) => args.message_id), [source.message_id]);
+    assert.ok(calls.every(([method]) => ['editMessageCaption', 'deleteMessage'].includes(method)));
 
     source.message_id++;
     start = replies.length;

@@ -13,20 +13,16 @@ import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.cjs';
 import { addressedEvents, eventAt, focusBell, familyFocusSelection } from '../tgcloud/lib/local-focus.cjs';
-import { addressedExport, TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
+import { addressedExport, telegramCaption, TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
 import { exportIcons } from '../tgcloud/lib/menu-layout.cjs';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
 const fileProgress = format => `${format === 'gedcom' ? 'ged' : format}⏳`;
-const tgSourceFormat = data => /^export:(gedcom|html|epub|pdf|links|csv|bell)$/.exec(data)?.[1]
+const tgSourceFormat = data => /^(?:foc:)?export:(gedcom|html|epub|pdf|links|csv|bell)$/.exec(data)?.[1]
     ?? (['bell', 'bell:help'].includes(data) ? 'bell' : undefined);
-const tgSourceVersion = msg => JSON.stringify([msg.edit_date, msg.document?.file_id, msg.text, msg.caption, msg.reply_markup]);
-const tgCaption = text => {
-    if (text.length <= 1024) return text;
-    return text.slice(0, 1023).replace(/[\uD800-\uDBFF]$/, '') + '…';
-};
+const tgSourceVersion = msg => JSON.stringify([msg.edit_date, msg.document?.file_id, msg.photo?.at(-1)?.file_id, msg.text, msg.caption, msg.reply_markup]);
 const apiDescription = err => err.description || err.message;
 
 export async function openPollingHandlers({ bot, file, loadSnapshot, call, download, platform = 'wb', wait, pool, log }) {
@@ -478,14 +474,11 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         async function runSourceExport(format, run) {
             const chat_id = incoming.chat.id, message_id = incoming.message_id;
             const origin = { chat_id, message_id };
-            const document = Boolean(incoming.document);
-            const editMethod = document ? 'editMessageCaption' : 'editMessageText';
-            const field = document ? 'caption' : 'text';
+            const media = Boolean(incoming.document || incoming.photo?.length);
+            const editMethod = media ? 'editMessageCaption' : 'editMessageText';
+            const field = media ? 'caption' : 'text';
             const label = exportIcons[format] + '⏳';
             const topic = thread > 0 ? { message_thread_id: thread } : {};
-            const quoted = incoming.reply_to_message;
-            const reply = Number.isSafeInteger(quoted?.message_id) && quoted.message_id > 0 && quoted.message_id !== message_id
-                && (quoted.chat?.id == null || quoted.chat.id === chat_id) ? { reply_parameters: { message_id: quoted.message_id } } : {};
             const controller = new AbortController();
             const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
             const user = cq.from?.id;
@@ -522,9 +515,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 signal.throwIfAborted();
                 return result;
             };
-            const fallback = async willReplace => {
-                const panel = await send(label, cancelMarkup, willReplace ? reply
-                    : { reply_parameters: { message_id, allow_sending_without_reply: false } });
+            const fallback = async () => {
+                const panel = await send(label, cancelMarkup, { reply_parameters: { message_id, allow_sending_without_reply: false } });
                 inPlace = false;
                 target = { chat_id, message_id: panel.message_id };
                 fallbackKey = `${chat_id}:${panel.message_id}`;
@@ -536,36 +528,13 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 attempted = true;
                 await dots.flush();
                 signal.throwIfAborted();
-                const failed = /^(?:💥|Не удалось)/.test(text);
-                if (format === 'bell' && document && !failed) {
-                    if (inPlace) {
-                        // A deleted document must not turn into an unsolicited list after the render completes.
-                        try { await edit(editMethod, origin, { caption: label + '.', reply_markup: sourceMarkup }); }
-                        catch (error) {
-                            if (!canFallback(error)) throw error;
-                            await fallback(true);
-                        }
-                    }
-                    try {
-                        if (inPlace) await send(text, sourceMarkup, reply);
-                        else await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
-                    } catch (error) {
-                        if (inPlace && !signal.aborted) await restore();
-                        throw error;
-                    }
-                    closed = true;
-                    try { await discard(origin); }
-                    catch (err) {
-                        closed = false;
-                        log.warn('Telegram local: could not remove the previous file message');
-                        if (inPlace && !signal.aborted) await restore();
-                    }
-                } else if (inPlace) {
-                    try { await edit(editMethod, origin, { [field]: document ? tgCaption(text) : text, reply_markup: sourceMarkup }); }
+                if (inPlace) {
+                    try { await edit(editMethod, origin, { [field]: media ? telegramCaption(text) : text, reply_markup: sourceMarkup }); }
                     catch (error) {
                         if (!canFallback(error)) throw error;
                         await restore();
-                        await fallback(false);
+                        if (media) throw error;
+                        await fallback();
                         await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
                     }
                 } else {
@@ -605,14 +574,14 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     if (!file) return text ? finish(text) : restore();
                     await dots.flush();
                     const upload = () => publish({ ...target, reply_markup: sourceMarkup,
-                        media: { type: 'document', media: file, caption: caption == null ? undefined : tgCaption(caption) } },
+                        media: { type: 'document', media: file, caption: caption == null ? undefined : telegramCaption(caption) } },
                     file, signal, () => dots.show(true), undefined, true, true);
                     try {
                         const result = await measure('upload_publish', async () => {
                             try { return await upload(); }
                             catch (error) { if (!inPlace || !canFallback(error)) throw error; }
                             await restore();
-                            await fallback(false);
+                            await fallback();
                             return upload();
                         }, Boolean, { format: fileFormat, bytes: file.bytes.length });
                         attempted = true;
@@ -634,10 +603,11 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 try {
                     await edit(editMethod, origin, { [field]: label, reply_markup: sourceMarkup });
                     inPlace = true;
-                    dots = indicator(origin, label, sourceMarkup, signal, undefined, document);
+                    dots = indicator(origin, label, sourceMarkup, signal, undefined, media);
                 } catch (error) {
                     if (!canFallback(error)) throw error;
-                    await fallback(document && format === 'bell');
+                    if (media && (format === 'bell' || format === 'links' && cq.data.startsWith('foc:'))) throw error;
+                    await fallback();
                 }
                 await dots.show();
                 signal.throwIfAborted();

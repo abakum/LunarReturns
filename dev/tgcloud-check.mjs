@@ -137,8 +137,7 @@ if (process.argv[2] === '--run-bundle') {
         };
         let msgId = 100;
         const sent = [], edits = [], toasts = [], deleted = [];
-        let refuseRadius = false, textEditError, retainDocument = false, ackWithoutMessage = false;
-        let photoOutcome = 'refused', photoAttempts = 0;
+        let refuseRadius = false, captionError;
         const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
         const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
         const view = id => db.select().from(focusView).where(eq(focusView.chatId, chat.id), eq(focusView.messageId, id)).get();
@@ -153,24 +152,12 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'deleteMessage') { deleted.push(params); return true; }
             if (['editMessageText', 'editMessageCaption', 'editMessageMedia', 'editMessageReplyMarkup'].includes(method)) {
                 if (refuseRadius && method === 'editMessageText') throw new BotApiError('message can\'t be edited', 400);
-                if (method === 'editMessageCaption') assert.ok(params.caption.length <= 1024);
-                if (method === 'editMessageText' && textEditError) throw textEditError;
-                if (method === 'editMessageText' && ackWithoutMessage) return true;
-                if (method === 'editMessageMedia' && params.media.type === 'photo') {
-                    photoAttempts++;
-                    assert.equal(params.media.media.filename, 'pixel.png');
-                    const png = params.media.media.bytes;
-                    const header = new DataView(png.buffer, png.byteOffset, png.byteLength);
-                    assert.deepEqual([header.getUint32(16), header.getUint32(20)], [1, 1]);
-                    assert.equal(params.media.show_caption_above_media, true);
-                    assert.ok(params.media.caption.length <= 1024);
-                    if (photoOutcome === 'refused') throw new BotApiError('PHOTO_INVALID_DIMENSIONS', 400);
-                    if (photoOutcome === 'lost') throw new Error('Lost photo response');
-                    edits.push({ ...params, method });
-                    return { message_id: params.message_id, photo: [{ file_id: 'pixel' }] };
+                if (method === 'editMessageCaption') {
+                    assert.ok(params.caption.length <= 1024 && params.caption.isWellFormed());
+                    if (captionError && params.caption.includes('Борис')) throw captionError;
                 }
                 edits.push({ ...params, method });
-                return { message_id: params.message_id, ...(retainDocument && method === 'editMessageText' && { document: { file_id: 'ged' } }) };
+                return { message_id: params.message_id };
             }
             return true;
         }, async () => {
@@ -260,87 +247,44 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal((await view(source)).radius, 3);
             current.reply_to_message = { message_id: quoted, chat };
             const trace = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
-            await tap('🔗');
-            assert.equal(sent.length, beforeFiles);
-            assert.equal(current.document, undefined);
-            assert.match(current.text, /^3 Анна & 1950-01-07[\s\S]*Борис/);
-            await tap('🧬');
-            await tap('🔔');
-            assert.equal(current.document, undefined);
-            assert.match(current.text, /^3 Анна & 1950-01-07[\s\S]*Борис/);
+            for (const label of ['🔗', '🔔']) {
+                const attachment = current.document;
+                const markup = current.reply_markup;
+                const before = edits.length;
+                await tap(label);
+                assert.equal(current.message_id, source);
+                assert.equal(current.document, attachment);
+                assert.equal(current.reply_to_message.message_id, quoted);
+                assert.deepEqual(current.reply_markup, markup);
+                assert.match(current.caption, /^3 Анна & 1950-01-07[\s\S]*Борис/);
+                assert.ok(edits.slice(before).every(p => p.method === 'editMessageCaption'));
+            }
             assert.equal(sent.length, beforeFiles);
             assert.equal(deleted.length, 0);
             assert.ok(edits.some(p => p.caption === '3 Анна & 1950-01-07\n🔔⏳' && p.message_id === source));
             assert.equal((await view(source)).radius, 3);
-            assert.match(await trace(), /export\.origin\.text\.edit[\s\S]*export\.origin\.text\.confirmed/);
+            assert.match(await trace(), /export\.origin\.caption\.edit[\s\S]*export\.origin\.caption\.confirmed/);
 
             await tap('🧬');
-            textEditError = new Error('Lost text edit acknowledgement');
-            const beforeLost = edits.length;
-            await tap('🔔');
-            assert.equal(sent.length, beforeFiles);
-            assert.equal(deleted.length, 0);
-            assert.ok(current.document);
-            assert.deepEqual(edits.slice(beforeLost).map(p => p.method), ['editMessageCaption'], 'A lost edit is not restored via another edit');
-            assert.match(await trace(), /export\.origin\.text\.unconfirmed/);
-
-            textEditError = undefined;
-            ackWithoutMessage = true;
-            await tap('🔔');
-            ackWithoutMessage = false;
-            assert.equal(sent.length, beforeFiles, 'A bare acknowledgement cannot prove removal of the document');
-            assert.equal(deleted.length, 0);
-            textEditError = new BotApiError('there is no text in the message to edit', 400);
-            await tap('🔔');
-            textEditError = undefined;
-            const replaced = sent.at(-1);
-            assert.notEqual(replaced.message_id, source);
-            assert.equal(replaced.reply_parameters.message_id, quoted);
-            assert.equal(replaced.message_thread_id, 41);
-            assert.match(replaced.text, /^3 Анна & 1950-01-07[\s\S]+Борис/);
-            assert.equal(deleted.at(-1).message_id, source);
-            assert.equal(await view(source), null);
-            assert.equal((await view(replaced.message_id)).radius, 3);
-            assert.match(await trace(), /export\.origin\.text\.refused/);
-            current = { ...replaced, reply_markup: edits.at(-1).reply_markup };
-            await tap('2', true);
-            assert.equal((await view(replaced.message_id)).radius, 2);
-
-            await tap('🧬');
-            retainDocument = true;
-            await tap('🔔');
-            retainDocument = false;
-            assert.equal(deleted.at(-1).message_id, replaced.message_id);
-            assert.notEqual(sent.at(-1).message_id, replaced.message_id);
-            assert.equal((await view(sent.at(-1).message_id)).radius, 2);
-            assert.match(await trace(), /export\.origin\.text\.document_retained/);
-
-            current = { ...sent.at(-1), reply_markup: edits.at(-1).reply_markup };
-            const pixelSource = current.message_id, beforePixel = sent.length, beforeRemoval = deleted.length;
-            await tap('🧬');
-            textEditError = new BotApiError('there is no text in the message to edit', 400);
-            photoOutcome = 'lost';
-            await tap('🔔');
-            assert.match(await trace(), /export\.origin\.photo\.unconfirmed/);
-            assert.equal(sent.length, beforePixel);
-            assert.equal(deleted.length, beforeRemoval);
-            assert.ok(current.document);
-            photoOutcome = 'success';
-            await tap('🔔');
-            textEditError = undefined;
-            assert.equal(current.message_id, pixelSource);
-            assert.ok(current.photo && !current.document);
-            assert.match(current.caption, /^2 Анна & 1950-01-07[\s\S]*Борис/);
-            assert.match(await trace(), /export\.origin\.photo\.confirmed/);
-            const beforeRepeatPhoto = photoAttempts;
-            await tap('3');
-            assert.equal(edits.at(-1).method, 'editMessageReplyMarkup');
+            for (const error of [new Error('Lost caption acknowledgement'), new BotApiError('message can\'t be edited', 400)]) {
+                captionError = error;
+                const before = edits.length;
+                await tap('🔔');
+                assert.equal(sent.length, beforeFiles);
+                assert.equal(deleted.length, 0);
+                assert.ok(current.document);
+                assert.ok(edits.slice(before).every(p => p.method === 'editMessageCaption'));
+                if (!error.code) assert.equal(edits.length, before + 1, 'Do not overwrite an unconfirmed caption');
+            }
+            captionError = undefined;
+            const photo = [{ file_id: 'existing-photo' }];
+            current = { ...current, document: undefined, photo, caption: '3 Анна & 1950-01-07' };
             await tap('🔔');
             assert.match(current.caption, /^3 Анна & 1950-01-07/);
-            assert.equal(photoAttempts, beforeRepeatPhoto, 'Repeat Bell updates the caption without uploading another photo');
-            assert.equal(sent.length, beforePixel);
-            assert.equal(deleted.length, beforeRemoval);
-            photoOutcome = 'refused';
+            assert.equal(current.photo, photo);
+            assert.equal(edits.at(-1).method, 'editMessageCaption');
+            assert.equal(sent.length, beforeFiles);
+            assert.equal(deleted.length, 0);
 
             const longName = 'Длинное имя ' + '🌳'.repeat(600), longKey = longName + ' 1960-01-07';
             await db.insert(indi).values({ chatId: chat.id, xref: 'LONG', name: longName, birtD: '1960-01-07' }).run();
@@ -349,15 +293,14 @@ if (process.argv[2] === '--run-bundle') {
                 inline_keyboard: [[{ text: '👀', callback_data: 'foc:det:LONG' }, { text: '🔔', callback_data: 'foc:export:bell' }]],
             } };
             const longStart = edits.length;
-            const beforeLong = photoAttempts;
-            textEditError = new BotApiError('there is no text in the message to edit', 400);
             await tap('🔔');
-            textEditError = undefined;
-            assert.equal(photoAttempts, beforeLong, 'An oversized caption skips the photo trial');
             const progress = edits.slice(longStart).find(p => p.method === 'editMessageCaption').caption;
             assert.ok(progress.length <= 1024);
             assert.ok(progress.isWellFormed());
             assert.match(progress, /^1 Длинное имя [\s\S]+…\n🔔⏳$/);
+            assert.match(current.caption, /…$/);
+            assert.equal(current.document.file_id, 'long-ged');
+            assert.equal(sent.length, beforeFiles);
             await send('/Тёзка');
             assert.match(current.text, /Тёзка[\s\S]*Тёзка/);
             assert.doesNotMatch(current.text, /<tg-spoiler>/);
@@ -470,18 +413,19 @@ if (process.argv[2] === '--run-bundle') {
                 if (format === 'gedcom') assert.match(new TextDecoder().decode(sourcePanel.document.bytes), /^0 HEAD\n[\s\S]+Анна[\s\S]+0 TRLR$/);
             }
             const beforeBell = calls.length;
+            const lastAttachment = sourcePanel.document;
+            const sentBeforeBell = count('sendMessage'), mediaBeforeBell = count('editMessageMedia');
             await click(sourcePanel, 'bell');
             await drain();
             assert.equal(calls[beforeBell + 1].params.caption, '🔔⏳');
-            assert.equal(last('sendMessage').message_thread_id, 42);
-            assert.deepEqual(last('sendMessage').reply_parameters, { message_id: 11 });
-            assert.match(last('sendMessage').text, /Анна/);
-            assert.equal(last('deleteMessage').message_id, source);
-            assert.ok(calls.findLastIndex(row => row.method === 'sendMessage') < calls.findLastIndex(row => row.method === 'deleteMessage'));
-            assert.deepEqual(panels.get(serial).reply_markup, originalMarkup);
-            await click(sourcePanel, 'export:links');
-            assert.match(last('answerCallbackQuery').text, /занято/);
-            assert.equal(pendingTasks.length, 0, 'A delayed callback on the retired document cannot reopen it');
+            assert.equal(last('editMessageCaption').message_id, source);
+            assert.match(last('editMessageCaption').caption, /Анна/);
+            assert.equal(sourcePanel.document, lastAttachment);
+            assert.deepEqual(sourcePanel.reply_to_message, { message_id: 11, chat });
+            assert.deepEqual(sourcePanel.reply_markup, originalMarkup);
+            assert.equal(count('sendMessage'), sentBeforeBell);
+            assert.equal(count('editMessageMedia'), mediaBeforeBell);
+            assert.equal(count('deleteMessage'), 0);
 
             const documentPanel = async () => {
                 const panel = panels.get(await open());
@@ -491,38 +435,27 @@ if (process.argv[2] === '--run-bundle') {
                 return panel;
             };
             const noQuote = await documentPanel();
+            const beforeRefusedCaption = count('sendMessage');
             hook = method => { if (method === 'editMessageCaption') throw new BotApiError('message can\'t be edited', 400); };
             await click(noQuote, 'export:bell');
             await drain();
             hook = undefined;
-            assert.equal(last('sendMessage').reply_parameters, undefined);
-            assert.equal(last('sendMessage').message_thread_id, 42);
-            assert.ok(!panels.has(noQuote.message_id));
+            assert.equal(count('sendMessage'), beforeRefusedCaption);
+            assert.ok(panels.has(noQuote.message_id) && noQuote.document);
 
             const lostList = await documentPanel();
             const lostCount = count('sendMessage');
-            hook = method => { if (method === 'sendMessage') throw new Error('Lost replacement response'); };
+            hook = (method, params) => { if (method === 'editMessageCaption' && /Анна/.test(params.caption)) throw new Error('Lost caption response'); };
             await click(lostList, 'export:bell');
             await drain();
             hook = undefined;
-            assert.equal(count('sendMessage'), lostCount + 1);
+            assert.equal(count('sendMessage'), lostCount);
             assert.ok(lostList.document && panels.has(lostList.message_id));
-
-            const abortList = await documentPanel();
-            await click(abortList, 'export:bell');
-            const send = pause('sendMessage');
-            const listTask = next();
-            await send.entered;
-            await click(abortList, 'close');
-            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
-            send.release();
-            await listTask;
-            assert.ok(!panels.has(abortList.message_id) && !panels.has(serial));
 
             const abortEdit = await documentPanel();
             const beforeDirectCancel = count('sendMessage');
             await click(abortEdit, 'export:bell');
-            const editing = pause('editMessageText');
+            const editing = pause('editMessageCaption');
             const editTask = next();
             await editing.entered;
             await click(abortEdit, 'close');

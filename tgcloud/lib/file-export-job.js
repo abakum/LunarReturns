@@ -4,7 +4,7 @@ import { focusView, gedExportPart } from '../schema.js';
 import { acquireSourcePanel, hasOtherReaders, readExportGate, releaseGate, retireSourcePanel, sourceExportGates } from './chat-gate.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport,
     ownsExport, wakeExport } from './export-watchdog.js';
-import { VIEW_AGE, branchFlatText, cutLines, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
+import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
 import { fileBaseOf } from './chart.cjs';
 import { exportIcons, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
@@ -15,6 +15,7 @@ import { ambiguousExportPublication, appendExportRecords, emptyButtons, exportPu
 import { streamBell } from './event-stream.js';
 import { addressedEvents, eventAt, eventForFocusCard, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
 import { importBlocksEdit } from './import-task-state.js';
+import { telegramCaption } from './text.cjs';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
 const task = 'exportFiles';
@@ -25,15 +26,8 @@ const partSize = 32768;
 const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const confirmedId = sent => Number.isSafeInteger(sent?.message_id) && sent.message_id > 0;
 const captionLimit = 1024;
-// Transparent RGBA PNG, 1x1. Keep the experiment independent of external URLs.
-const previewPhoto = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
-    8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
-    122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 const editUnavailable = error => [400, 403, 404].includes(error?.code) && !missingWorkMessage(error)
     && /message can(?:not|'t) be edited|(?:can(?:not|'t)|not allowed to) (?:edit|add|change|replace)|no (?:text|media|caption) in the message|editing .*not supported|(?:unknown|unsupported) method|method not found/i
-        .test(error.description ?? error.message ?? '');
-const photoUnavailable = error => editUnavailable(error) || error?.code === 400 && !missingWorkMessage(error)
-    && /(?:unsupported|invalid) (?:media type|photo|image)|photo_invalid_dimensions|(?:photo|image) dimensions|caption (?:is )?too long|wrong (?:file|type)|failed to process (?:photo|image)/i
         .test(error.description ?? error.message ?? '');
 
 function payloadOf(kind, source, format, origin) {
@@ -48,10 +42,6 @@ function payloadOf(kind, source, format, origin) {
     if (origin) {
         payload.document = message.document;
         if (message.photo?.length) payload.photo = true;
-        if (message.reply_to_message) {
-            const { message_id, chat } = message.reply_to_message;
-            payload.reply_to_message = { message_id, chat: chat && { id: chat.id } };
-        }
     }
     return { id: source.id, from: source.from, data: origin && !source.data.startsWith('foc:export:') ? `export:${format}` : source.data, message: payload };
 }
@@ -231,27 +221,24 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const headLimit = (sourceMedia ? captionLimit : 4096) - icon.length - dotsLimit - 1;
     const progressHead = head?.length > headLimit ? head.slice(0, headLimit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : head;
     const label = progressHead ? `${progressHead}\n${icon}` : icon;
-    const quotedId = message.reply_to_message?.message_id;
-    const originalReply = confirmedId(message.reply_to_message) && quotedId !== source
-        && (message.reply_to_message.chat?.id == null || message.reply_to_message.chat.id === chatId) ? { message_id: quotedId } : undefined;
     const check = async () => {
         guardGedcom(deadline);
         await refresh();
         if (state.stopping) throw new Error('Export cancelled');
         guardGedcom(deadline);
     };
-    const editSource = async (text, entities, probe = false, plain = false) => {
+    const editSource = async (text, entities, probe = false) => {
         await check();
         try {
             const args = { ...target(source), reply_markup: sourceMarkup };
             const sent = probe ? await api.editMessageReplyMarkup(args)
-                : sourceMedia && !plain ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, captionLimit, 0, false),
+                : sourceMedia ? await api.editMessageCaption({ ...args, caption: text,
                     caption_entities: entities, ...(message.photo && { show_caption_above_media: true }) })
                 : await api.editMessageText({ ...args, text, entities });
-            if ((plain || sent !== true) && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
+            if (sent !== true && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
             return sent;
         } catch (error) {
-            if (plain || !(error?.code === 400 && /message is not modified/i.test(error.description ?? error.message))) throw error;
+            if (!(error?.code === 400 && /message is not modified/i.test(error.description ?? error.message))) throw error;
         }
     };
     const showOrigin = async () => {
@@ -274,13 +261,13 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         }
     };
     // Separate results are not interactive until we know their ID and can fence cancellation.
-    const sendOrigin = async (send, args, replace = false, attachment = false) => {
+    const sendOrigin = async (send, args, attachment = false) => {
         if (!attachment && !await save(s => !s.stopping && { ...s, textPublication: 'sending' })) return false;
         await check();
         let sent;
         try {
             sent = await send({ chat_id: chatId, ...topic(message), ...args,
-                reply_parameters: replace ? originalReply : { message_id: source } });
+                reply_parameters: { message_id: source } });
             if (!confirmedId(sent) || sent.message_id === source) throw new Error('Unconfirmed replacement panel');
         } catch (error) {
             if (!attachment && !ambiguousExportPublication(error)) await save(s => ({ ...s, textPublication: 'failed' }));
@@ -297,15 +284,6 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
         } finally { if (!saved) await remove(replacement); }
         if (!saved) return false;
-        if (replace) {
-            await check();
-            // Keep the old ID fenced if it is deleted; never retarget this attempt to the replacement.
-            if (await remove(source)) {
-                await save(s => ({ ...s, retiredSource: source }));
-                if (state.focus) await db.delete(focusView).where(eq(focusView.chatId, chatId), eq(focusView.messageId, source)).run();
-            }
-            else if (!state.separate) await editSource(message.caption ?? '', message.caption_entities).catch(error => journal.error('export.origin.restore', error));
-        }
         await check();
         try {
             await api.editMessageReplyMarkup({ ...target(replacement), reply_markup: sourceMarkup });
@@ -316,64 +294,18 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         if (!state.separate) await editSource(sourceMedia ? message.caption ?? '' : message.text || label,
             sourceMedia ? message.caption_entities : message.entities);
     };
-    const reportOrigin = async (text, failure = false) => {
+    const reportOrigin = async text => {
         if (!await save(s => !s.stopping && !s.textPublication && { ...s, textPublication: 'sending' })) return;
-        const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && sourceMedia && !failure;
-        let directUnconfirmed = false;
         try {
-            if (replace && !state.separate && message.photo && text.length <= captionLimit) {
-                await journal.checkpoint('export.origin.photo.caption');
-                try {
-                    await editSource(text);
-                    await save(s => !s.stopping && { ...s, textPublication: 'done' });
-                    return;
-                } catch (error) {
-                    if (!editUnavailable(error)) { directUnconfirmed = ambiguousExportPublication(error); throw error; }
-                }
-            }
-            if (replace && !state.separate && message.document) {
-                await journal.checkpoint('export.origin.text.edit');
-                try {
-                    const edited = await editSource(text, undefined, false, true);
-                    if (edited?.document || edited?.photo?.length) journal.step('export.origin.text.document_retained');
-                    else {
-                        if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.text.confirmed');
-                        return;
-                    }
-                } catch (error) {
-                    if (!editUnavailable(error)) {
-                        directUnconfirmed = ambiguousExportPublication(error);
-                        if (directUnconfirmed) journal.step('export.origin.text.unconfirmed');
-                        throw error;
-                    }
-                    journal.step('export.origin.text.refused');
-                }
-                if (state.focus && text.length <= captionLimit) {
-                    await journal.checkpoint('export.origin.photo.edit pixel');
-                    try {
-                        await check();
-                        const edited = await api.editMessageMedia({ ...target(source), reply_markup: sourceMarkup,
-                            media: { type: 'photo', media: new InputFile(Uint8Array.from(previewPhoto), 'pixel.png', { type: 'image/png' }),
-                                caption: text, show_caption_above_media: true } });
-                        if (edited?.message_id !== source || edited.document || !edited.photo?.length)
-                            throw new Error('Unconfirmed photo edit');
-                        if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.photo.confirmed');
-                        return;
-                    } catch (error) {
-                        if (!photoUnavailable(error)) {
-                            directUnconfirmed = ambiguousExportPublication(error);
-                            if (directUnconfirmed) journal.step('export.origin.photo.unconfirmed');
-                            throw error;
-                        }
-                        journal.step('export.origin.photo.refused');
-                    }
-                }
-            }
-            if (replace || state.separate) {
+            if (sourceMedia) {
+                await journal.checkpoint('export.origin.caption.edit');
+                await editSource(telegramCaption(text));
+                if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.caption.confirmed');
+            } else if (state.separate) {
                 // Check again in case the source vanished during computation.
                 try { await editSource(label + '.'.repeat(state.dots ?? 0), undefined, state.separate); }
                 catch (error) { if (!editUnavailable(error)) throw error; }
-                await sendOrigin(args => api.sendMessage(args), { text }, replace);
+                await sendOrigin(args => api.sendMessage(args), { text });
             } else {
                 try { await editSource(text); }
                 catch (error) {
@@ -385,8 +317,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
         } catch (error) {
             journal.error('export.origin.text', error);
-            if (replace && !directUnconfirmed
-                && !(error instanceof GedcomDeadline) && !state.stopping && !missingWorkMessage(error))
+            if (sourceMedia && !ambiguousExportPublication(error) && !state.stopping && !missingWorkMessage(error))
                 await restoreOrigin().catch(error => { if (!missingWorkMessage(error)) journal.error('export.origin.restore', error); });
             await save(s => ({ ...s, textPublication: s.textPublication === 'sending'
                 ? ambiguousExportPublication(error) ? 'unconfirmed' : 'failed' : s.textPublication }));
@@ -395,7 +326,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const patchFile = (index, fields, expected) => save(s => !s.stopping && (!expected || s.files[index]?.phase === expected)
         ? { ...s, files: { ...s.files, [index]: { ...s.files[index], ...fields } } } : null);
     const showError = async (panel, text) => {
-        if (origin) return reportOrigin(text, true);
+        if (origin) return reportOrigin(text);
         if (!panel) return;
         const tapFormat = state.kind === 'callback' && /^export:(links|csv|bell|html|pdf|epub)$/.exec(state.payload.data)?.[1];
         const command = tapFormat ? '/' + tapFormat : state.kind === 'message' && !message.reply_to_message
@@ -501,7 +432,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                         try { await editSource('', undefined, true); }
                         catch (error) { if (!editUnavailable(error)) throw error; }
                     }
-                    if (!await sendOrigin(args => api.sendDocument(args), { document: media.media, caption: media.caption }, false, true)) return;
+                    if (!await sendOrigin(args => api.sendDocument(args), { document: media.media, caption: media.caption }, true)) return;
                 }
                 await save(s => ({ ...s, files: { ...s.files, [index]: { ...s.files[index], phase: 'done', confirmed: true } } }));
                 mark(index, 'sent');

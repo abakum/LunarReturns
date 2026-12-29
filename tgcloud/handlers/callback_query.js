@@ -426,7 +426,8 @@ export async function handleCallback(cq, ctx, journal) {
         const { chat, message_id, message_thread_id } = cq.message;
         const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
             publishAttachment: ctx?.local?.publishAttachment }, rec, radius, ctx, journal);
-        if (!focused && ctx?.local?.runSourceExport && menuOrigin(cq.message)) return ctx.local.runSourceExport(format, run);
+        if (ctx?.local?.runSourceExport && (focused ? ['bell', 'links'].includes(format) && (cq.message.document || cq.message.photo?.length) : menuOrigin(cq.message)))
+            return ctx.local.runSourceExport(format, run);
         return run();
     }
 

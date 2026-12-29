@@ -109,6 +109,11 @@ const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
 const CHAT_SWITCH_COMMAND = /^\/(bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
 
+function telegramCaption(text) {
+    if (text.length <= 1024) return text;
+    return text.slice(0, 1023).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
 function addressedExport(text) {
     const m = /^\/(?:(bell|gedcom|html|epub|pdf)([1-9])?|(links|csv))(?:@(\w+))?[ \t]+([^\r\n\u2028\u2029]+)$/i.exec(text);
     return m && { format: (m[1] ?? m[3]).toLowerCase(), radius: Number(m[2] ?? 1), bot: m[4], target: m[5].trim() };
@@ -175,4 +180,4 @@ function jubileeText(rec, note, detail = false, year) {
 
 module.exports = { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
     TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
-    chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport };
+    chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport, telegramCaption };
