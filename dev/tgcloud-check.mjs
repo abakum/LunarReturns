@@ -138,6 +138,7 @@ if (process.argv[2] === '--run-bundle') {
         let msgId = 100;
         const sent = [], edits = [], toasts = [], deleted = [];
         let refuseRadius = false, textEditError, retainDocument = false, ackWithoutMessage = false;
+        let photoOutcome = 'refused', photoAttempts = 0;
         const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
         const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
         const view = id => db.select().from(focusView).where(eq(focusView.chatId, chat.id), eq(focusView.messageId, id)).get();
@@ -155,6 +156,19 @@ if (process.argv[2] === '--run-bundle') {
                 if (method === 'editMessageCaption') assert.ok(params.caption.length <= 1024);
                 if (method === 'editMessageText' && textEditError) throw textEditError;
                 if (method === 'editMessageText' && ackWithoutMessage) return true;
+                if (method === 'editMessageMedia' && params.media.type === 'photo') {
+                    photoAttempts++;
+                    assert.equal(params.media.media.filename, 'pixel.png');
+                    const png = params.media.media.bytes;
+                    const header = new DataView(png.buffer, png.byteOffset, png.byteLength);
+                    assert.deepEqual([header.getUint32(16), header.getUint32(20)], [1, 1]);
+                    assert.equal(params.media.show_caption_above_media, true);
+                    assert.ok(params.media.caption.length <= 1024);
+                    if (photoOutcome === 'refused') throw new BotApiError('PHOTO_INVALID_DIMENSIONS', 400);
+                    if (photoOutcome === 'lost') throw new Error('Lost photo response');
+                    edits.push({ ...params, method });
+                    return { message_id: params.message_id, photo: [{ file_id: 'pixel' }] };
+                }
                 edits.push({ ...params, method });
                 return { message_id: params.message_id, ...(retainDocument && method === 'editMessageText' && { document: { file_id: 'ged' } }) };
             }
@@ -208,8 +222,10 @@ if (process.argv[2] === '--run-bundle') {
                 assert.ok(toasts.at(-1).text.trim());
                 const edit = edits.slice(editStart).findLast(p => p.message_id === current.message_id);
                 if (edit) current = { ...current, ...edit };
-                if (edit?.method === 'editMessageMedia') current = { ...current, text: undefined, document: { file_id: 'ged' }, caption: edit.media.caption };
-                if (edit?.method === 'editMessageText') current = { ...current, document: undefined, caption: undefined };
+                if (edit?.method === 'editMessageMedia') current = { ...current, text: undefined, caption: edit.media.caption,
+                    document: edit.media.type === 'document' ? { file_id: 'ged' } : undefined,
+                    photo: edit.media.type === 'photo' ? [{ file_id: 'pixel' }] : undefined };
+                if (edit?.method === 'editMessageText') current = { ...current, document: undefined, photo: undefined, caption: undefined };
             };
             await tap('👀');
             assert.doesNotMatch(current.text, /<tg-spoiler>/);
@@ -299,6 +315,33 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal((await view(sent.at(-1).message_id)).radius, 2);
             assert.match(await trace(), /export\.origin\.text\.document_retained/);
 
+            current = { ...sent.at(-1), reply_markup: edits.at(-1).reply_markup };
+            const pixelSource = current.message_id, beforePixel = sent.length, beforeRemoval = deleted.length;
+            await tap('🧬');
+            textEditError = new BotApiError('there is no text in the message to edit', 400);
+            photoOutcome = 'lost';
+            await tap('🔔');
+            assert.match(await trace(), /export\.origin\.photo\.unconfirmed/);
+            assert.equal(sent.length, beforePixel);
+            assert.equal(deleted.length, beforeRemoval);
+            assert.ok(current.document);
+            photoOutcome = 'success';
+            await tap('🔔');
+            textEditError = undefined;
+            assert.equal(current.message_id, pixelSource);
+            assert.ok(current.photo && !current.document);
+            assert.match(current.caption, /^2 Анна & 1950-01-07[\s\S]*Борис/);
+            assert.match(await trace(), /export\.origin\.photo\.confirmed/);
+            const beforeRepeatPhoto = photoAttempts;
+            await tap('3');
+            assert.equal(edits.at(-1).method, 'editMessageReplyMarkup');
+            await tap('🔔');
+            assert.match(current.caption, /^3 Анна & 1950-01-07/);
+            assert.equal(photoAttempts, beforeRepeatPhoto, 'Repeat Bell updates the caption without uploading another photo');
+            assert.equal(sent.length, beforePixel);
+            assert.equal(deleted.length, beforeRemoval);
+            photoOutcome = 'refused';
+
             const longName = 'Длинное имя ' + '🌳'.repeat(600), longKey = longName + ' 1960-01-07';
             await db.insert(indi).values({ chatId: chat.id, xref: 'LONG', name: longName, birtD: '1960-01-07' }).run();
             await db.insert(focusView).values({ chatId: chat.id, messageId: 900, pkey: longKey, radius: 1, ts: Date.now() }).run();
@@ -306,7 +349,11 @@ if (process.argv[2] === '--run-bundle') {
                 inline_keyboard: [[{ text: '👀', callback_data: 'foc:det:LONG' }, { text: '🔔', callback_data: 'foc:export:bell' }]],
             } };
             const longStart = edits.length;
+            const beforeLong = photoAttempts;
+            textEditError = new BotApiError('there is no text in the message to edit', 400);
             await tap('🔔');
+            textEditError = undefined;
+            assert.equal(photoAttempts, beforeLong, 'An oversized caption skips the photo trial');
             const progress = edits.slice(longStart).find(p => p.method === 'editMessageCaption').caption;
             assert.ok(progress.length <= 1024);
             assert.ok(progress.isWellFormed());

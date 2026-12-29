@@ -24,8 +24,16 @@ const topic = payload => payload.message_thread_id > 0 ? { message_thread_id: pa
 const partSize = 32768;
 const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const confirmedId = sent => Number.isSafeInteger(sent?.message_id) && sent.message_id > 0;
+const captionLimit = 1024;
+// Transparent RGBA PNG, 1x1. Keep the experiment independent of external URLs.
+const previewPhoto = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+    8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
+    122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 const editUnavailable = error => [400, 403, 404].includes(error?.code) && !missingWorkMessage(error)
     && /message can(?:not|'t) be edited|(?:can(?:not|'t)|not allowed to) (?:edit|add|change|replace)|no (?:text|media|caption) in the message|editing .*not supported|(?:unknown|unsupported) method|method not found/i
+        .test(error.description ?? error.message ?? '');
+const photoUnavailable = error => editUnavailable(error) || error?.code === 400 && !missingWorkMessage(error)
+    && /(?:unsupported|invalid) (?:media type|photo|image)|photo_invalid_dimensions|(?:photo|image) dimensions|caption (?:is )?too long|wrong (?:file|type)|failed to process (?:photo|image)/i
         .test(error.description ?? error.message ?? '');
 
 function payloadOf(kind, source, format, origin) {
@@ -39,6 +47,7 @@ function payloadOf(kind, source, format, origin) {
     }
     if (origin) {
         payload.document = message.document;
+        if (message.photo?.length) payload.photo = true;
         if (message.reply_to_message) {
             const { message_id, chat } = message.reply_to_message;
             payload.reply_to_message = { message_id, chat: chat && { id: chat.id } };
@@ -218,7 +227,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const icon = exportIcons[state.format] + '⏳';
     const dotsLimit = 30;
     const head = state.focus?.head ?? (state.focus && focusHead(state.focus.pkey, state.focus.radius));
-    const headLimit = (message.document ? 1024 : 4096) - icon.length - dotsLimit - 1;
+    const sourceMedia = Boolean(message.document || message.photo);
+    const headLimit = (sourceMedia ? captionLimit : 4096) - icon.length - dotsLimit - 1;
     const progressHead = head?.length > headLimit ? head.slice(0, headLimit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : head;
     const label = progressHead ? `${progressHead}\n${icon}` : icon;
     const quotedId = message.reply_to_message?.message_id;
@@ -235,7 +245,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         try {
             const args = { ...target(source), reply_markup: sourceMarkup };
             const sent = probe ? await api.editMessageReplyMarkup(args)
-                : message.document && !plain ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, 1024, 0, false), caption_entities: entities })
+                : sourceMedia && !plain ? await api.editMessageCaption({ ...args, caption: entities ? text : cutLines(text, captionLimit, 0, false),
+                    caption_entities: entities, ...(message.photo && { show_caption_above_media: true }) })
                 : await api.editMessageText({ ...args, text, entities });
             if ((plain || sent !== true) && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
             return sent;
@@ -302,19 +313,29 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         return true;
     };
     const restoreOrigin = async () => {
-        if (!state.separate) await editSource(message.document ? message.caption ?? '' : message.text || label,
-            message.document ? message.caption_entities : message.entities);
+        if (!state.separate) await editSource(sourceMedia ? message.caption ?? '' : message.text || label,
+            sourceMedia ? message.caption_entities : message.entities);
     };
     const reportOrigin = async (text, failure = false) => {
         if (!await save(s => !s.stopping && !s.textPublication && { ...s, textPublication: 'sending' })) return;
-        const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && Boolean(message.document) && !failure;
+        const replace = (state.format === 'bell' || state.format === 'links' && state.focus) && sourceMedia && !failure;
         let directUnconfirmed = false;
         try {
-            if (replace && !state.separate) {
+            if (replace && !state.separate && message.photo && text.length <= captionLimit) {
+                await journal.checkpoint('export.origin.photo.caption');
+                try {
+                    await editSource(text);
+                    await save(s => !s.stopping && { ...s, textPublication: 'done' });
+                    return;
+                } catch (error) {
+                    if (!editUnavailable(error)) { directUnconfirmed = ambiguousExportPublication(error); throw error; }
+                }
+            }
+            if (replace && !state.separate && message.document) {
                 await journal.checkpoint('export.origin.text.edit');
                 try {
                     const edited = await editSource(text, undefined, false, true);
-                    if (edited?.document) journal.step('export.origin.text.document_retained');
+                    if (edited?.document || edited?.photo?.length) journal.step('export.origin.text.document_retained');
                     else {
                         if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.text.confirmed');
                         return;
@@ -326,6 +347,26 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                         throw error;
                     }
                     journal.step('export.origin.text.refused');
+                }
+                if (state.focus && text.length <= captionLimit) {
+                    await journal.checkpoint('export.origin.photo.edit pixel');
+                    try {
+                        await check();
+                        const edited = await api.editMessageMedia({ ...target(source), reply_markup: sourceMarkup,
+                            media: { type: 'photo', media: new InputFile(Uint8Array.from(previewPhoto), 'pixel.png', { type: 'image/png' }),
+                                caption: text, show_caption_above_media: true } });
+                        if (edited?.message_id !== source || edited.document || !edited.photo?.length)
+                            throw new Error('Unconfirmed photo edit');
+                        if (await save(s => !s.stopping && { ...s, textPublication: 'done' })) journal.step('export.origin.photo.confirmed');
+                        return;
+                    } catch (error) {
+                        if (!photoUnavailable(error)) {
+                            directUnconfirmed = ambiguousExportPublication(error);
+                            if (directUnconfirmed) journal.step('export.origin.photo.unconfirmed');
+                            throw error;
+                        }
+                        journal.step('export.origin.photo.refused');
+                    }
                 }
             }
             if (replace || state.separate) {

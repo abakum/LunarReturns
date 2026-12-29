@@ -827,7 +827,7 @@ export async function handleCallback(cq, ctx, journal) {
         try {
             await point(`focus.radius.edit radius=${radius}`);
             try {
-                const result = cq.message.document ? await api.editMessageReplyMarkup(target)
+                const result = cq.message.document || cq.message.photo?.length ? await api.editMessageReplyMarkup(target)
                     : await api.editMessageText({ ...target, text: focusHead(row.pkey, radius, rec.dd, rec.dabt) });
                 if (!confirmedEdit(result, target.message_id)) throw new Error('Radius panel edit not confirmed');
             } catch (error) { if (!notModified(error)) throw error; }
@@ -954,12 +954,14 @@ export async function handleCallback(cq, ctx, journal) {
         if (jubilee && !ctx?.local) {
             const text = jubileeText(rec, '', detail);
             const target = { chat_id: chatId, message_id: cq.message.message_id, parse_mode: 'HTML', reply_markup: markup };
-            if (text.length > (cq.message.document ? 1024 : 4000)) {
+            const media = cq.message.document || cq.message.photo?.length;
+            if (text.length > (media ? 1024 : 4000)) {
                 await answer('Юбилей не помещается при правке сообщения');
                 return;
             }
             try {
-                if (cq.message.document) await api.editMessageCaption({ ...target, caption: text });
+                if (media) await api.editMessageCaption({ ...target, caption: text,
+                    ...(cq.message.photo?.length && { show_caption_above_media: true }) });
                 else await api.editMessageText({ ...target, text });
             } catch (error) { if (!notModified(error)) throw error; }
             return;
