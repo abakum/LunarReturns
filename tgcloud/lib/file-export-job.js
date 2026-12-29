@@ -13,7 +13,7 @@ import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
 import { ambiguousExportPublication, appendExportRecords, emptyButtons, exportPublicationRetryAt, GedcomDeadline, gedcomBudget,
     guardGedcom, readExportRecords, readGedcom, writeExportPart } from './gedcom-job.js';
 import { streamBell } from './event-stream.js';
-import { addressedEvents, eventAt, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
+import { addressedEvents, eventAt, eventForFocusCard, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
 import { importBlocksEdit } from './import-task-state.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
@@ -67,7 +67,9 @@ export async function queueFileExport(kind, source, format, journal, answer, { o
                 eq(focusView.messageId, message.message_id))).get();
             if (!focus || isDatelessView(focus) || focus.ts < Date.now() - VIEW_AGE)
                 return await answer('Карточка устарела. Откройте фокус заново.');
-            const saved = await changeExport(row, { ...state, focus: { pkey: focus.pkey, radius: focus.radius } });
+            const rec = await eventForFocusCard(chatId, message, focus);
+            if (rec === null) return await answer('Карточка устарела. Откройте фокус заново.');
+            const saved = await changeExport(row, { ...state, focus: { pkey: focus.pkey, radius: focus.radius, xref: rec?.xref, fx: rec?.fx } });
             if (!saved) return await onBusy();
             row = saved;
         }

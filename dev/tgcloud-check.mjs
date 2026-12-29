@@ -47,6 +47,7 @@ if (process.argv[2] === '--run-bundle') {
     const largeGedcom = process.argv[3] === '--large-gedcom';
     const filePanels = process.argv[3] === '--export-panels';
     const exportOrigin = process.argv[3] === '--export-origin';
+    const jubileeCards = process.argv[3] === '--jubilee-cards';
     delete process.env.TG_TOKEN;
     const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
@@ -101,7 +102,110 @@ if (process.argv[2] === '--run-bundle') {
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     const activeGates = async () => (await db.all('SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now', { ':now': Date.now() }))[0].n;
-    if (exportOrigin) {
+    if (jubileeCards) {
+        const { indi, edges, fam, focusView } = await import(new URL('schema.js', bundle));
+        const { eq } = await import('./sdk-mock/db.js');
+        const root = 'Анна & 1950-01-07', bot = { id: 999, is_bot: true };
+        const people = Array.from({ length: 6 }, (_, i) => ({ chatId: chat.id, xref: `P${i + 1}`,
+            name: ['Анна &', 'Борис', 'Вера', 'Галина', 'Дарья', 'Елена'][i], birtD: `${1950 + i * 20}-01-07` }));
+        await db.insert(indi).values([...people, { chatId: chat.id, xref: 'P7', name: 'Без даты' },
+            { chatId: chat.id, xref: 'P8', name: 'Тёзка', birtD: '1985-01-07' },
+            { chatId: chat.id, xref: 'P9', name: 'Тёзка', birtD: '1990-01-07' }]).run();
+        const keyOf = p => `${p.name} ${p.birtD}`;
+        await db.insert(edges).values(people.slice(1).map((p, i) => ({ chatId: chat.id, parent: keyOf(people[i]), child: keyOf(p), who: 'm' }))).run();
+        await db.insert(fam).values({ chatId: chat.id, xref: 'F1', husb: 'P2', wife: 'P7', marrD: '2000-01-07' }).run();
+        let msgId = 100;
+        const sent = [], edits = [], toasts = [];
+        const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
+        const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
+        const view = id => db.select().from(focusView).where(eq(focusView.chatId, chat.id), eq(focusView.messageId, id)).get();
+        await withBotApi(async (method, params) => {
+            if (method === 'getMe') return bot;
+            if (method === 'answerCallbackQuery') { toasts.push(params); return true; }
+            if (method === 'sendMessage') {
+                const m = { ...params, message_id: ++msgId, chat, from: bot };
+                sent.push(m);
+                return m;
+            }
+            if (method === 'editMessageText') { edits.push(params); return { message_id: params.message_id }; }
+            return true;
+        }, async () => {
+            let current;
+            const send = async (text, reply_to_message) => {
+                const target = updateId + 1;
+                await post({ text, message_thread_id: 41, reply_to_message });
+                current = sent.at(-1);
+                return { card: current, target };
+            };
+            let original;
+            for (const request of [() => send(root), () => send('/', { ...original, text: original.text.replaceAll('&amp;', '&') }),
+                () => send('/' + root), () => send('/Анн')]) {
+                const { card, target } = await request();
+                original ??= card;
+                assert.deepEqual(labels(card), rows);
+                assert.match(card.text, /^Анна &amp; 1950-01-07[\s\S]+<tg-spoiler>/);
+                assert.equal(card.text, original.text);
+                assert.equal(card.parse_mode, 'HTML');
+                assert.equal(card.message_thread_id, 41);
+                assert.equal(card.reply_parameters.message_id, target);
+                assert.equal((await view(card.message_id)).radius, 1);
+                assert.equal(card.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
+            }
+            assert.equal(await db.$count(indi, eq(indi.name, 'Анна &')), 1);
+            const tap = async label => {
+                const button = current.reply_markup.inline_keyboard.flat().find(b => b.text === label);
+                assert.ok(button);
+                const before = toasts.length;
+                await deliver(callback, 'callback_query', { id: 'jub' + updateId, from, data: button.callback_data,
+                    message: { ...current, text: current.text.replace(/<\/?tg-spoiler>/g, '').replaceAll('&amp;', '&') } });
+                assert.equal(toasts.length, before + 1);
+                assert.ok(toasts.at(-1).text.trim());
+                const edit = edits.findLast(p => p.message_id === current.message_id);
+                if (edit) current = { ...current, ...edit };
+            };
+            await tap('👀');
+            assert.doesNotMatch(current.text, /<tg-spoiler>/);
+            await tap('🌙');
+            assert.equal(current.text, original.text);
+            await tap('2');
+            assert.equal((await view(current.message_id)).radius, 2);
+            await tap('👀');
+            await tap('🌙');
+            assert.match(current.text, /<tg-spoiler>/);
+            assert.equal((await view(current.message_id)).radius, 2);
+            await tap('🔔');
+            assert.match(edits.at(-1)?.text, /^2 Анна & 1950-01-07[\s\S]+Борис/);
+            await send('/Тёзка');
+            assert.match(current.text, /Тёзка[\s\S]*Тёзка/);
+            assert.doesNotMatch(current.text, /<tg-spoiler>/);
+            await send('/Нет');
+            assert.equal(current.text, 'Ничего не найдено');
+            await send('/Без даты');
+            assert.match(current.text, /Без даты/);
+            assert.doesNotMatch(current.text, /<tg-spoiler>/);
+            await send('/Борис+Без даты 2000-01-07');
+            assert.match(current.text, /^Борис\+Без даты 2000-01-07[\s\S]*<tg-spoiler>/);
+            assert.equal(current.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:F1');
+            assert.ok(!labels(current).flat().includes('2'));
+            await send('/', { ...original, from: { ...bot, id: 1000 } });
+            assert.match(current.text, /Не удалось найти цитируемую запись/);
+            // Even if a later row shares the old name and date, stale controls must not pick it.
+            await db.update(indi).set({ name: 'Другое имя' }).where(eq(indi.xref, 'P1')).run();
+            await db.insert(indi).values({ ...people[0], xref: 'P10' }).run();
+            await send('/', { ...original, text: original.text.replaceAll('&amp;', '&') });
+            assert.match(current.text, /Не удалось найти цитируемую запись/);
+            current = original;
+            const beforeStale = edits.length;
+            await tap('👀');
+            assert.match(toasts.at(-1).text, /не найдено/);
+            await tap('🔔');
+            assert.match(toasts.at(-1).text, /устарела/);
+            assert.equal(edits.length, beforeStale);
+            await send('/');
+            assert.match(current.text, /^Отправьте событие/);
+        });
+        console.log('jubilee-cards-ok');
+    } else if (exportOrigin) {
         const { gedExportPart } = await import(new URL('schema.js', bundle));
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
@@ -1628,6 +1732,15 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud returns jubilee cards for resolved events and preserves their controls', t => {
+        const temp = mkdtempSync(join(tmpdir(), 'lr-tgcloud-jubilee-'));
+        t.after(() => rmSync(temp, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--jubilee-cards'], {
+            env: { ...process.env, LR_DEV_DB: join(temp, 'db.json') }, encoding: 'utf8', timeout: 30000,
+        });
+        assert.match(out, /jubilee-cards-ok/);
+    });
+
     test('built tgcloud publishes unfocused slash menu exports on their source panel', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-export-origin-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));

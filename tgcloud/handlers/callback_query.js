@@ -27,6 +27,7 @@ import { localDbStats, treeRowCount, presentDbStats, deleteQuestion, emptyTree, 
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { queueGedcomExport, stopGedcomExport } from '../tasks/exportGedcom.js';
 import { cancelFileExport, queueFileExport, withFileExportOrigin } from '../lib/file-export-job.js';
+import { eventForFocusCard, focusCardDepth } from '../lib/cloud-focus.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { cancelImportTask, importActionMarkup, importBlocksEdit, importProgressText,
     importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
@@ -404,7 +405,10 @@ export async function handleCallback(cq, ctx, journal) {
                     .where(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id)).get() : null);
             if (row && !isDatelessView(row)) {
                 const lookup = (fileExport ?? ctx?.local)?.addressedEvents;
-                rec = selected ?? (lookup ? (await lookup(chatId, row.pkey))[0] : await recordOf(chatId, row.pkey));
+                if (row.xref || row.fx) {
+                    rec = await fileExport.focusEventAt(chatId, row.xref ?? row.fx, row.fx ? 'family' : 'person');
+                    if (rec && `${rec.n} ${rec.d}` !== row.pkey) rec = null;
+                } else rec = selected ?? (lookup ? (await lookup(chatId, row.pkey))[0] : await recordOf(chatId, row.pkey));
                 radius = row.radius;
             }
             if (!rec) {
@@ -727,15 +731,20 @@ export async function handleCallback(cq, ctx, journal) {
         // состояние: 👀 на сжатом, 🌙 на подробном); xref — персоны (INDI)
         // либо fam-пары (свадьба/развод)
         const [, inFocus, action, xref] = detailTap;
-        const rec = selected ?? await recordByXref(chatId, xref);
-        if (!rec) { await answer("Событие не найдено"); return; }
+        const cloudFocus = inFocus && !ctx?.local;
+        const focus = cloudFocus ? await fvOf() : undefined;
+        const record = cloudFocus ? await eventForFocusCard(chatId, cq.message, focus) : undefined;
+        const rec = selected ?? (record === undefined ? await recordByXref(chatId, xref) : record);
+        if (!rec || cloudFocus && (rec.xref ?? rec.fx) !== xref) { await answer("Событие не найдено"); return; }
         const expand = action === 'det';
-        const depth = focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), rec.n + " " + rec.d);
+        const key = `${rec.n} ${rec.d}`;
+        const depth = cloudFocus ? await focusCardDepth(chatId, key, journal)
+            : focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key);
         if (inFocus) {
-            const row = card ?? await fvOf();
+            const row = card ?? focus ?? await fvOf();
             if (!row || !card && row.pkey !== rec.n + ' ' + rec.d) { await answer('Карточка устарела'); return; }
             const radius = normalizeFocusRadius(row.radius, depth);
-            await renderFocus(rec, radius, depth, expand, ctx?.local?.platform === 'wb');
+            await renderFocus(rec, radius, depth, expand, cloudFocus || ctx?.local?.platform === 'wb');
             await answer(expand ? 'подробно' : 'сжато');
             return;
         }
@@ -789,7 +798,8 @@ export async function handleCallback(cq, ctx, journal) {
         const focus = ctx?.local ?? fileExport;
         const source = data === 'focbell' && !focus?.focusBell ? await fileExport?.bellRows() : undefined;
         const people = source && await personRows(chatId, source);
-        const rec = selected ?? (people ? people.find(r => r.n + ' ' + r.d === row.pkey)
+        const identified = !ctx?.local && /^foc[1-5]$/.test(data) ? await eventForFocusCard(chatId, cq.message, row) : undefined;
+        const rec = selected ?? (identified !== undefined ? identified : people ? people.find(r => r.n + ' ' + r.d === row.pkey)
             : data === 'focbell' && focus?.addressedEvents ? (await focus.addressedEvents(chatId, row.pkey))[0]
                 : await recordOf(chatId, row.pkey));
         if (!rec) { await answer("персона не найдена"); return; }
@@ -898,6 +908,19 @@ export async function handleCallback(cq, ctx, journal) {
     async function renderFocus(rec, radius, depth, detail, jubilee = false) {
         const head = focusHead(rec.repairLabel ?? rec.n + ' ' + rec.d, radius, rec.dd, rec.dabt);
         const markup = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, rec.xref ?? rec.fx, detail), radius);
+        if (jubilee && !ctx?.local) {
+            const text = jubileeText(rec, '', detail);
+            const target = { chat_id: chatId, message_id: cq.message.message_id, parse_mode: 'HTML', reply_markup: markup };
+            if (text.length > (cq.message.document ? 1024 : 4000)) {
+                await answer('Юбилей не помещается при правке сообщения');
+                return;
+            }
+            try {
+                if (cq.message.document) await api.editMessageCaption({ ...target, caption: text });
+                else await api.editMessageText({ ...target, text });
+            } catch (error) { if (!notModified(error)) throw error; }
+            return;
+        }
         if (jubilee) return editText(jubileeText(rec, '', detail), markup, 'HTML');
         const escaped = head.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         return editText(detail ? escaped + '\n\n' + jubileeText(rec, '', true).split('\n').slice(1).join('\n') : head,

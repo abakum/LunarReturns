@@ -300,7 +300,7 @@ export async function upsertPerson(chatId, rec, plan) {
         if (Object.keys(set).length)
             await db.update(indi).set(set)
                 .where(and(eq(indi.chatId, chatId), eq(indi.xref, existing.xref))).run();
-        return (await personRows(chatId)).find(r => r.xref === existing.xref) || null;
+        return recOfIndi({ ...existing, ...set });
     }
     const xref = plan ? plan.next('P') : await nextIndiXref(chatId, "P");
     const row = {
@@ -314,7 +314,7 @@ export async function upsertPerson(chatId, rec, plan) {
     };
     if (plan) { await plan.person(row); return recOfIndi(row); }
     await db.insert(indi).values(row).run();
-    return (await personRows(chatId)).find(r => r.xref === xref) || null;
+    return recOfIndi(row);
 }
 
 // заглушка-половина свадьбы: персона без даты (одна на все свадьбы с именем)

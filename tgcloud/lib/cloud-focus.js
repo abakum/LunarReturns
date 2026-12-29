@@ -1,5 +1,5 @@
 import { db } from 'sdk';
-import { recOfIndi } from './bot.js';
+import { recOfIndi, VIEW_AGE } from './bot.js';
 import { gedcomBudget, guardGedcom, readTreePages } from './gedcom-job.js';
 import { explicit, matches } from './event-conflicts.cjs';
 import { weddingEvent } from './event-query.cjs';
@@ -7,6 +7,7 @@ import { familyEvent } from './event-time.cjs';
 import { createFlatAnnotationScope, datelessSearchLine } from './flat.cjs';
 import { newStyleDate, oldStyleDate } from './religion.cjs';
 import { COMMAND_MAX_RADIUS, famsByGenerations, focusDepth, focusEventPrefix, focusListKeys, isExactEvent, normalizeFocusRadius } from './tree.cjs';
+import { replyHeader, resolveReplyRecord } from './text.cjs';
 
 const personFields = 'id xref name birtD birtAbt birtH birtM deatD deatAbt';
 const personDetails = personFields + ' srcH srcM deatH deatM dsrcH dsrcM sex plac deatPlac note';
@@ -35,6 +36,28 @@ export async function eventAt(chatId, xref, kind) {
     const row = await db.get(`SELECT ${selectFields(dateless ? 'xref name' : personDetails)} FROM indi
         WHERE chat_id=:chat AND xref=:xref AND birt_d IS ${dateless ? '' : 'NOT '}NULL`, params);
     return !row ? null : dateless ? { n: row.name, xref, d: null } : recOfIndi(row);
+}
+
+// undefined means the panel has no explicit focus identity (legacy markup).
+export async function eventForFocusCard(chatId, message, row) {
+    const buttons = (message.reply_markup?.inline_keyboard ?? []).flat();
+    const refs = new Set(buttons.map(button =>
+        /^foc:(?:det|mon):(.+)$/.exec(button.callback_data ?? '')?.[1]).filter(Boolean));
+    if (!refs.size && row && buttons.some(b => b.callback_data?.startsWith('foc:export:')))
+        return resolveReplyRecord(await addressedEvents(chatId, row.pkey), message.text ?? message.caption, true, row);
+    if (!refs.size) return undefined;
+    if (refs.size !== 1 || !row) return null;
+    const [xref] = refs;
+    const records = (await Promise.all(['person', 'family'].map(kind => eventAt(chatId, xref, kind)))).filter(Boolean);
+    const text = message.text ?? message.caption;
+    if (replyHeader(text, true)) return resolveReplyRecord(records, text, true, row);
+    // A long jubilee can be a text file without a caption. The stored panel and
+    // button still have to identify exactly one current record in this chat.
+    if (message.document && !text && row.ts >= Date.now() - VIEW_AGE) {
+        const hits = records.filter(rec => `${rec.n} ${rec.d}` === row.pkey);
+        if (hits.length === 1) return hits[0];
+    }
+    return null;
 }
 
 export async function addressedEvents(chatId, target, { deadline = Date.now() + gedcomBudget, journal } = {}) {
@@ -81,10 +104,10 @@ async function readEdges(chatId, deadline, options) {
     return pairs;
 }
 
-async function datedGraph(chatId, deadline, options, firstSex = false) {
+async function datedGraph(chatId, deadline, options, firstSex = false, includeSex = true) {
     const pairs = await readEdges(chatId, deadline, options);
     const sex = new Map(), spouses = [];
-    for await (const page of readTreePages(chatId, deadline, 'indi', 'id sex', { ...options,
+    if (includeSex) for await (const page of readTreePages(chatId, deadline, 'indi', 'id sex', { ...options,
         extra: `,${personKey} AS pkey`, filter: ' AND birt_d IS NOT NULL' })) {
         for (const { pkey, sex: value } of page) if (!firstSex || !sex.has(pkey)) sex.set(pkey, value || null);
     }
@@ -94,6 +117,15 @@ async function datedGraph(chatId, deadline, options, firstSex = false) {
         for (const { hk, wk } of page) spouses.push([hk, wk]);
     }
     return { pairs, spouses, sexOf: k => sex.get(k) ?? null };
+}
+
+export async function focusCardDepth(chatId, key, journal) {
+    const deadline = Date.now() + 2300;
+    const { pairs, spouses } = await datedGraph(chatId, deadline, { stage: 'focus.card', journal: journal && { checkpoint: journal.step } }, false, false);
+    guardGedcom(deadline);
+    const depth = focusDepth(pairs, spouses, key);
+    guardGedcom(deadline);
+    return depth;
 }
 
 export async function focusSelection(chatId, key, want, { deadline = Date.now() + gedcomBudget, journal, maxRadius = COMMAND_MAX_RADIUS } = {}) {
