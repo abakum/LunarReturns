@@ -56,7 +56,7 @@ async function runBot({ token, signal, cursorFile = 'updates.json', fetchApi = f
             if (!rateLimited && code >= 400 && code < 500) {
                 const hint = polling && code === 409 ? ': check for another poller or an active webhook' : '';
                 throw Object.assign(new Error(`WB Chat: ${method} failed (${code})${hint}`), { code,
-                    ...(code === 400 && /message is not modified/i.test(body?.description ?? '') ? { description: 'message is not modified' } : {}) });
+                    ...(/^editMessage/.test(method) && typeof body?.description === 'string' ? { description: body.description } : {}) });
             }
             const retryAfter = body?.parameters?.retry_after;
             const retryMs = rateLimited && Number.isSafeInteger(retryAfter) && retryAfter > 0

@@ -37,4 +37,4 @@ function focusMarkupState(markup) {
         detail: buttons.some(button => button.callback_data?.startsWith('foc:mon:')) };
 }
 
-module.exports = { exportFormats, mainLayout, focusLayout, focusMarkupState };
+module.exports = { exportFormats, exportIcons: icons, mainLayout, focusLayout, focusMarkupState };

@@ -84,14 +84,14 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
 // 👀/🌙, 🔔/🧬/-+=/❌; фок-кнопки работают через строку focus_view —
 // вставляем её по message_id отправленного сообщения (радиус 1);
 // replyTo — реплай на запрос поиска (как фокус-панель раньше)
-export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, journal) => {
+export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, journal, wb = false) => {
     const key = rec.n + " " + rec.d;
     const depth = Math.max(1, await focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
     // xref персоны, у свадьбы — fx fam-пары (recordByXref резолвит оба);
     // свадьба — сокращённый ряд [👀|🌙 👎 ❌]
     const xref = rec.xref ?? rec.fx ?? null;
     if (!xref) throw new Error("нет xref у записи");
-    let text = jubileeText(rec, note), markup = jubileeMarkup(xref, depth, false, rec.n.includes('+'));
+    let text = jubileeText(rec, note), markup = jubileeMarkup(xref, depth, false, rec.n.includes('+'), wb);
     if (cards) {
         const card = cards.cardRecord(chatId, rec, 1);
         markup = cards.pollingMarkup(markup, card);
@@ -881,7 +881,7 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
                         await api.sendMessage({ chat_id: chatId, text: "💥 " + lines[0] + "\n" + ed.error, ...reply });
                         return;
                     }
-                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo, local?.cards, journal);
+                    await sendJubilee(chatId, ed.rec, parsed.note, replyTo, local?.cards, journal, local?.platform === 'wb');
                     console.log("edit:", anchor, "->", ed.rec.n, ed.rec.d, "chat", chatId);
                     return;
                 }
@@ -900,7 +900,7 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
             if (hits.length > 1) { await listConflicts(hits); continue; }
         }
         const rec = await upsertPerson(chatId, parsed.rec);
-        await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards, journal);
+        await sendJubilee(chatId, rec, parsed.note, replyTo, local?.cards, journal, local?.platform === 'wb');
         console.log("record:", rec.n, rec.d, "xref", rec.xref, "chat", chatId);
     }
 }

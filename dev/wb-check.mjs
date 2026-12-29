@@ -165,7 +165,7 @@ test('WB addressed commands resolve in SQL, retain reply behavior and export a w
             files.push([file.name, await file.text(), targets.get(Number(params.get('message_id')))]);
             return ok({ message_id: Number(params.get('message_id')) });
         }
-        return ok({ message_id: 999 });
+        return ok({ message_id: params.message_id ?? 999 });
     });
     const editedFor = id => edited.findLast(p => targets.get(p.message_id) === id)?.text;
     assert.match(editedFor(1), /^1 Анна 1970-01-07/);
@@ -215,7 +215,8 @@ test('focused Bell prefix keeps the late nearest event and respects the whole-li
     }
 });
 
-test('WB updates focused Bell dots and can cancel while the worker is busy', { timeout: 16000 }, async t => {
+for (const via of ['command', 'button', 'file button', 'legacy button'])
+test(`WB updates focused Bell dots and can cancel while the worker is busy: ${via}`, { timeout: 16000 }, async t => {
     const s = await setup(t);
     const running = new Int32Array(new SharedArrayBuffer(4));
     const hook = 'data:text/javascript,' + encodeURIComponent(`
@@ -233,10 +234,18 @@ test('WB updates focused Bell dots and can cancel while the worker is busy', { t
     const pool = createExportPool(undefined, { execArgv: ['--import', hook], workerData: running.buffer });
     t.after(() => pool.close());
     const dots = Promise.withResolvers(), replied = Promise.withResolvers(), removed = Promise.withResolvers();
+    const editMethod = via === 'file button' ? 'editMessageCaption' : 'editMessageText';
+    const markup = cards.pollingMarkup({ inline_keyboard: [[{ text: '🔔', callback_data: via === 'legacy button' ? 'focbell' : 'foc:export:bell' },
+        { text: '❌', callback_data: 'close' }]] },
+        cards.cardRecord(55, { n: 'Анна', d: '1970-01-07', xref: 'P1' }, 1, { focus: true }));
+    const buttonTap = (id, index) => ({ id, from: { id: 11 }, data: markup.inline_keyboard[0][index].callback_data,
+        message: { message_id: 88, chat: { id: 55, type: 'private' }, reply_markup: markup,
+            ...(via === 'file button' ? { document: { file_id: 'previous' }, caption: 'Прежний результат' } : {}) } });
     let panel, otherChat = false, cancelled = false;
     await s.run(async (method, p, stop, signal) => {
         if (method === 'getUpdates') {
-            if (p.offset === 0) return ok([message(1, 'Анна 1970-01-07'), message(2, '/bell5 Анна 1970-01')]);
+            if (p.offset === 0) return ok([message(1, 'Анна 1970-01-07'), via === 'command' ? message(2, '/bell5 Анна 1970-01')
+                : { update_id: 2, callback_query: buttonTap('bell', 0) }]);
             if (p.offset === 3) {
                 await dots.promise;
                 signal.throwIfAborted();
@@ -247,7 +256,7 @@ test('WB updates focused Bell dots and can cancel while the worker is busy', { t
             if (p.offset === 4) {
                 await replied.promise;
                 signal.throwIfAborted();
-                return ok([{ update_id: 4, callback_query: { id: 'cancel-bell', from: { id: 11 },
+                return ok([{ update_id: 4, callback_query: via !== 'command' ? buttonTap('cancel-bell', 1) : { id: 'cancel-bell', from: { id: 11 },
                     data: panel.reply_markup.inline_keyboard[0][0].callback_data,
                     message: { message_id: 88, chat: { id: 55, type: 'private' } } } }]);
             }
@@ -255,21 +264,27 @@ test('WB updates focused Bell dots and can cancel while the worker is busy', { t
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && p.text === '🔔⏳') panel = p;
+        if (method === 'sendMessage' && p.text === '🔔⏳') {
+            assert.equal(via, 'command', 'A button edits the source instead of opening a reply panel');
+            panel = p;
+        }
         if (method === 'sendMessage' && p.chat_id === 56) {
             assert.equal(Atomics.load(running, 0), 1);
             otherChat = true;
             replied.resolve();
         }
-        if (method === 'editMessageText' && p.message_id === 88) {
-            assert.match(p.text, /^🔔⏳\.+$/u, 'Cancelled Bell must not publish its list');
+        if (method === editMethod && p.message_id === 88) {
+            if (via !== 'command') assert.deepEqual(p.reply_markup, markup);
+            const label = p.text ?? p.caption;
+            if (via !== 'command' && label === '🔔⏳') return ok({ message_id: 88 });
+            assert.match(label, /^🔔⏳\.+$/u, 'Cancelled Bell must not publish its list');
             assert.equal(Atomics.load(running, 0), 1);
-            assert.deepEqual(p.reply_markup, panel.reply_markup);
+            if (via === 'command') assert.deepEqual(p.reply_markup, panel.reply_markup);
             dots.resolve();
         }
         if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === 'Выгрузка отменена';
         if (method === 'deleteMessage' && p.message_id === 88) { removed.resolve(); return ok(true); }
-        return ok({ message_id: panel && p.text === '🔔⏳' ? 88 : 89 });
+        return ok({ message_id: p.message_id ?? (panel && p.text === '🔔⏳' ? 88 : 89) });
     }, { pool });
     assert.ok(cancelled);
     assert.ok(otherChat);
@@ -1247,27 +1262,35 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
     finally { database.close(); }
 });
 
-for (const [format, extension] of [['gedcom', 'ged'], ['links', 'ged.txt'], ['csv', 'ged.csv']])
+for (const [format, extension, icon] of [['gedcom', 'ged', '🧬'], ['links', 'ged.txt', '🔗'], ['csv', 'ged.csv', '🧾']])
 test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const publishing = Promise.withResolvers();
     const toasts = [], files = [], removed = [];
-    let cancel, abortedUpload = false;
+    let sawProgress = false, abortedUpload = false;
+    const markup = { inline_keyboard: [[{ text: icon, callback_data: 'export:' + format }, { text: '❌', callback_data: 'close' }]] };
     const closedSignal = Promise.withResolvers();
     const tap = (update_id, data, from = 11, message_id = 90) => ({ update_id, callback_query: {
         id: String(update_id), data, from: { id: from, is_bot: false },
-        message: { message_id, chat: { id: 55, type: 'private' } },
+        message: { message_id, chat: { id: 55, type: 'private' }, reply_markup: markup,
+            ...(format === 'csv' && { document: { file_id: 'previous' }, caption: 'Прежний результат' }) },
     } });
     await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
             if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), tap(2, 'export:' + format)]);
-            if (params.offset === 3) { await publishing.promise; return ok([tap(3, cancel, 11, 100)]); }
+            if (params.offset === 3) { await publishing.promise; return ok([tap(3, 'close', 12)]); }
             await closedSignal.promise;
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && params.text === extension + '⏳') cancel = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'sendMessage') assert.doesNotMatch(params.text, /⏳$/, 'No separate progress panel for a button');
+        if (method === (format === 'csv' ? 'editMessageCaption' : 'editMessageText') && params.message_id === 90) {
+            assert.equal(params.text ?? params.caption, icon + '⏳');
+            assert.deepEqual(params.reply_markup, markup);
+            sawProgress = true;
+        }
         if (method === 'editMessageMedia') {
+            assert.equal(Number(params.get('message_id')), 90);
             files.push(params.get('file').name);
             publishing.resolve();
             await new Promise(resolve => {
@@ -1279,12 +1302,12 @@ test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000
         }
         if (method === 'answerCallbackQuery') toasts.push([params.callback_query_id, params.text]);
         if (method === 'deleteMessage') { removed.push(params.message_id); closedSignal.resolve(); }
-        return ok(method === 'deleteMessage' ? true : { message_id: 100 });
+        return ok(method === 'deleteMessage' ? true : { message_id: params.message_id ?? 100 });
     });
-    assert.ok(abortedUpload);
+    assert.ok(sawProgress && abortedUpload);
     assert.equal(files.length, 1);
     assert.equal(files[0], 'Древо чата.' + extension);
-    assert.deepEqual(removed, [100]);
+    assert.deepEqual(removed, [90]);
     assert.deepEqual(toasts.slice(-2), [['2', 'Готовлю выгрузку…'], ['3', 'Выгрузка отменена']]);
     assert.equal((await s.cursor()).offset, 4);
 });
@@ -1483,25 +1506,34 @@ for (const progressError of [null, 429, 502]) test(`WB retries standalone GEDCOM
 test('WB publishes one HTML from a button and one full register from /links', async t => {
     const s = await setup(t);
     const log = t.mock.method(console, 'log', () => {});
-    const documents = [];
+    const documents = [], progress = [];
+    const markup = { inline_keyboard: [[{ text: '🌐', callback_data: 'export:html' }]] };
     const tree = ['-Анна 1970-01-07', ...Array.from({ length: 110 }, (_, i) =>
         `--Длинное тестовое имя для страницы ${i + 1} 2000-01-07`)].join('\n');
     await s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
             if (params.offset === 0) return ok([message(1, tree), message(2, '/links'), { update_id: 3,
                 callback_query: { id: 'dna-timing', data: 'export:html', from: { id: 11 }, message: {
-                    message_id: 90, chat: { id: 55, type: 'private' },
+                    message_id: 91, chat: { id: 55, type: 'private' }, reply_markup: markup,
                 } } }]);
             stop.abort();
             return ok([]);
         }
+        if (['sendMessage', 'editMessageText'].includes(method) && params.text.endsWith('⏳')) progress.push([method, params.text, params.message_id]);
         if (method === 'editMessageMedia') {
             documents.push(params.get('file').name);
-            if (documents.at(-1).endsWith('.html')) assert.match(await params.get('file').text(), /^<!doctype html>/i);
+            if (documents.at(-1).endsWith('.html')) {
+                assert.match(await params.get('file').text(), /^<!doctype html>/i);
+                assert.equal(Number(params.get('message_id')), 91);
+                assert.deepEqual(JSON.parse(params.get('reply_markup')), markup);
+            }
+            return ok({ message_id: Number(params.get('message_id')) });
         }
-        return ok({ message_id: 90 });
+        return ok({ message_id: params.message_id ?? 90 });
     });
     assert.deepEqual(documents.map(name => name.match(/(?:\.ged\.txt|\.html)$/)?.[0]), ['.ged.txt', '.html']);
+    assert.deepEqual(progress.filter(([, label]) => /^(?:ged\.txt|🌐)⏳$/.test(label)),
+        [['sendMessage', 'ged.txt⏳', undefined], ['editMessageText', '🌐⏳', 91]]);
     const stages = log.mock.calls.filter(({ arguments: args }) => args[0] === 'DNA export timing:')
         .map(({ arguments: args }) => {
             assert.match(args[1], /^chat:55 /);
@@ -1509,9 +1541,97 @@ test('WB publishes one HTML from a button and one full register from /links', as
         });
     assert.ok(stages.every(row => row.ms >= 0));
     assert.deepEqual(s.logs.filter(line => line.startsWith('кнопка: ')),
-        ['кнопка: chat:55 ' + JSON.stringify({ message_id: 90, callback: 'dna-timing', payload: 'export:html' })]);
+        ['кнопка: chat:55 ' + JSON.stringify({ message_id: 91, callback: 'dna-timing', payload: 'export:html' })]);
     assert.ok(stages.filter(row => row.bytes !== undefined).every(row => row.bytes > 0));
     assert.doesNotMatch(JSON.stringify(stages), /Анна|Длинное тестовое имя/);
+});
+
+for (const scenario of ['success', 'caption refused', 'unconfirmed send', 'delete refused'])
+test(`WB Bell replaces a file post only after text delivery is confirmed: ${scenario}`, async t => {
+    const s = await setup(t);
+    const source = 90, caption = 'Прежний экспорт', content = 'Анна 1970-01-07';
+    const markup = { inline_keyboard: [[{ text: '🔔', callback_data: 'export:bell' }, { text: '❌', callback_data: 'close' }]] };
+    const calls = [];
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, content), { update_id: 2, callback_query: {
+                id: 'file-bell', data: 'export:bell', from: { id: 11 }, message: { message_id: source, message_thread_id: 42,
+                    chat: { id: 55, type: 'private' }, document: { file_id: 'previous' }, caption, reply_markup: markup },
+            } }]);
+            await stop.abort();
+            return ok([]);
+        }
+        calls.push([method, params]);
+        if (method === 'editMessageCaption' && scenario === 'caption refused')
+            return Response.json({ ok: false, error_code: 400, description: 'there is no caption in the message to edit' }, { status: 400 });
+        if (method === 'sendMessage' && params.text === content && scenario === 'unconfirmed send')
+            throw new Error('lost response after text send');
+        if (method === 'deleteMessage') {
+            if (scenario === 'delete refused') return error(403);
+            return ok(true);
+        }
+        return ok({ message_id: params.message_id ?? 100 });
+    }, { wait: async () => {} });
+    const changes = calls.filter(([method]) => method === 'editMessageCaption').map(([, params]) => params);
+    assert.deepEqual(changes.map(p => p.caption), ['delete refused', 'unconfirmed send'].includes(scenario) ? ['🔔⏳', caption] : ['🔔⏳']);
+    assert.ok(changes.every(p => p.message_id === source && JSON.stringify(p.reply_markup) === JSON.stringify(markup)));
+    assert.ok(!calls.some(([method, params]) => method === 'editMessageText' && params.message_id === source));
+    assert.ok(!calls.some(([method]) => ['editMessageMedia', 'sendDocument'].includes(method)));
+    const result = calls.filter(([method, params]) => method === (scenario === 'caption refused' ? 'editMessageText' : 'sendMessage') && params.text === content);
+    assert.equal(result.length, 1);
+    assert.deepEqual(result[0][1].reply_markup, markup);
+    const panel = calls.find(([method, params]) => method === 'sendMessage' && params.text === '🔔⏳');
+    if (scenario === 'caption refused') assert.equal(panel[1].message_thread_id, 42);
+    else assert.equal(result[0][1].message_thread_id, 42);
+    const deleted = calls.filter(([method]) => method === 'deleteMessage');
+    assert.deepEqual(deleted.map(([, params]) => params.message_id), scenario === 'unconfirmed send' ? [] : [source]);
+    if (deleted.length) assert.ok(calls.indexOf(deleted[0]) > calls.indexOf(result[0]));
+});
+
+for (const scenario of ['unsupported media', 'unconfirmed edit', 'deleted source'])
+test(`WB only falls back to a reply panel after a definitive refusal: ${scenario}`, async t => {
+    const s = await setup(t);
+    const markup = { inline_keyboard: [[{ text: '🧬', callback_data: 'export:gedcom' }]] };
+    const calls = [], targets = [], files = [];
+    const source = 90;
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), { update_id: 2, callback_query: {
+                id: 'origin', data: 'export:gedcom', from: { id: 11 }, message: { message_id: source, message_thread_id: 42,
+                    chat: { id: 55, type: 'private' }, text: 'Меню', reply_markup: markup },
+            } }]);
+            await stop.abort();
+            return ok([]);
+        }
+        calls.push([method, params]);
+        if (method === 'editMessageText' && scenario === 'deleted source' && params.message_id === source)
+            return Response.json({ ok: false, error_code: 400, description: 'message to edit not found' }, { status: 400 });
+        if (method === 'editMessageMedia') {
+            const target = Number(params.get('message_id'));
+            targets.push(target);
+            files.push(await params.get('file').text());
+            if (target === source) {
+                if (scenario === 'unconfirmed edit' && targets.length === 1) throw new Error('lost response after edit');
+                return Response.json({ ok: false, error_code: 400, description: 'there is no media in the message to edit' }, { status: 400 });
+            }
+            return ok({ message_id: target });
+        }
+        return ok({ message_id: params.message_id ?? 100 });
+    }, { wait: async () => {} });
+    const extra = calls.filter(([method, params]) => method === 'sendMessage' && params.text === '🧬⏳');
+    if (scenario === 'unsupported media') {
+        assert.deepEqual(targets, [90, 100]);
+        assert.equal(files[1], files[0]);
+        assert.equal(extra.length, 1);
+        assert.equal(extra[0][1].message_thread_id, 42);
+        assert.equal(extra[0][1].reply_parameters.message_id, source);
+        assert.ok(calls.some(([method, params]) => method === 'editMessageText' && params.message_id === source
+            && params.text === 'Меню' && JSON.stringify(params.reply_markup) === JSON.stringify(markup)));
+    } else {
+        assert.deepEqual(targets, scenario === 'unconfirmed edit' ? [90, 90] : []);
+        assert.equal(extra.length, 0);
+    }
+    assert.ok(!calls.some(([method]) => method === 'sendDocument' || method === 'deleteMessage'));
 });
 
 test('WB cancels one standalone format during retry without losing the other files', { timeout: 15000 }, async t => {
@@ -1526,7 +1646,7 @@ test('WB cancels one standalone format during retry without losing the other fil
         if (method === 'getUpdates') {
             if (params.offset === 0) return ok([message(1, '-Анна 1970-01-07\n--Борис 2000-01-07'), ...['gedcom', 'epub', 'html'].map((format, i) => ({ update_id: 3 + i,
                 callback_query: { id: 'file-' + format, data: 'export:' + format, from: { id: 11 },
-                    message: { message_id: 90, message_thread_id: 42, chat: { id: 55, type: 'private' } } } }))]);
+                message: { message_id: 90, message_thread_id: 42, chat: { id: 55, type: 'private' } } } }))]);
             if (params.offset === 6) {
                 await retry.promise;
                 return ok([tap(6, panels[1], 99), tap(7, panels[1]), tap(8, panels[0])]);
@@ -1536,7 +1656,9 @@ test('WB cancels one standalone format during retry without losing the other fil
             return ok([]);
         }
         calls.push([method, params]);
-        if (method === 'sendMessage' && /^(?:ged|epub|html)⏳$/.test(params.text)) panels.push({ ...params, id: ++id });
+        if (method === 'editMessageText' && params.message_id === 90)
+            return Response.json({ ok: false, error_code: 400, description: "message can't be edited" }, { status: 400 });
+        if (method === 'sendMessage' && /^(?:🧬|📖|🌐)⏳$/.test(params.text)) panels.push({ ...params, id: ++id });
         if (method === 'editMessageMedia') {
             const target = Number(params.get('message_id'));
             const name = params.get('file').name;
@@ -1557,7 +1679,7 @@ test('WB cancels one standalone format during retry without losing the other fil
         retry.resolve();
         return delay(ms, value, { signal });
     } });
-    assert.deepEqual(panels.map(panel => panel.text), ['ged⏳', 'epub⏳', 'html⏳']);
+    assert.deepEqual(panels.map(panel => panel.text), ['🧬⏳', '📖⏳', '🌐⏳']);
     assert.ok(panels.every(p => p.reply_parameters.message_id === 90 && p.message_thread_id === 42));
     const buttons = panels.map(p => p.reply_markup.inline_keyboard[0][0].callback_data);
     assert.equal(new Set(buttons).size, 3);

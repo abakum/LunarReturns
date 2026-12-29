@@ -2599,8 +2599,7 @@ async function sendFocus(peerId, key, msgId, convMsgId, fromId, dd, dabt, rec = 
     console.log("focus:", key, "peer", peerId);
 }
 
-// сжатый юбилей + клавиатура-юбилей (единая с ТГ jubileeMarkup): триггер,
-// правка триггером, поиск одного попадания
+// A new jubilee starts with the same controls as radius-1 focus.
 async function sendJubileeMsg(peerId, rec, note, msgId, convMsgId, fromId = 0) {
     const key = rec.n + " " + rec.d;
     const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
@@ -2609,7 +2608,7 @@ async function sendJubileeMsg(peerId, rec, note, msgId, convMsgId, fromId = 0) {
         await messagesSend(peerId, jubileeText(rec, note), msgId, convMsgId, JSON.stringify({ inline: true, buttons: [] }));
         return;
     }
-    const kb = await jubileeKeyboard(peerId, fromId, key, depth, false, rec.n.includes('+'), target);
+    const kb = await focusKeyboard(peerId, fromId, key, 1, depth, target);
     const txt = jubileeText(target, note);
     await messagesSend(peerId, cardText(peerId, target, 1, txt, kb), msgId, convMsgId, kb);
     console.log("jubilee:", key, "peer", peerId);

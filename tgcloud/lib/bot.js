@@ -1221,7 +1221,8 @@ export function mmddToday() {
 // работают через строку focus_view, которую вставляет отправитель);
 // handlers/callback_query.js det:/mon:; у свадьбы (wed) цифры/🔔/🧬/🔗
 // бессмысленны (пара-заглушка) — один ряд [👀|🌙 👎 ❌]
-export function jubileeMarkup(xref, depth, detail = false, wed = false) {
+export function jubileeMarkup(xref, depth, detail = false, wed = false, wb = false) {
+    if (wb) return menuMarkup(focusLayout(1, depth, xref, detail));
     const btn = (text, data) => ({ text, callback_data: data });
     if (wed) return { inline_keyboard: [[
         btn(detail ? "🌙" : "👀", (detail ? "mon:" : "det:") + xref),

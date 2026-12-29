@@ -17,7 +17,7 @@ import {
     upcomingText, mmddToday, focusKeys, focusHasPair, focusHead, focusLabel, focusMarkup, focusMarkupState, canDeleteChatTree, splitText,
     focusWithSpouses, focusListKeys, focusSpousePairs, focusListText, focusDepth, sendGedPdf,
     applyTree, cutAndGraft, treeReport, chatFlatText, flatRows, flatRowsFrom,
-    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, editWorkText, missingWorkMessage, VIEW_AGE,
+    isDatelessView, loadDatelessView, datelessMarkup, deleteDatelessPerson, sendDatelessView, startWork, editWorkText, missingWorkMessage, VIEW_AGE,
 } from '../lib/bot.js';
 import { downloadDoc, runExportAction, sendFocus, sendJubilee } from './message.js';
 import { withUpdateLog } from '../lib/update-log.js';
@@ -283,7 +283,8 @@ export async function handleCallback(cq, ctx, journal) {
                 const snapshot = await flatRows(chatId);
                 const person = snapshot[0].find(row => row.key === card.xref);
                 if (person) await sendDatelessView(chatId, person, snapshot, cq.message.message_id, cards, card.radius);
-            } else if (selected && card.kind === 'family') await sendJubilee(chatId, selected, '', cq.message.message_id, cards);
+            } else if (selected && card.kind === 'family')
+                await sendJubilee(chatId, selected, '', cq.message.message_id, cards, journal, ctx.local.platform === 'wb');
             else if (selected) {
                 const key = selected.n + ' ' + selected.d;
                 const radius = normalizeFocusRadius(card.radius, focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
@@ -327,15 +328,18 @@ export async function handleCallback(cq, ctx, journal) {
                     .catch(error => journal?.error('callback.edit.fallback', error));
             });
 
+    const legacyWbBell = ctx?.local?.platform === 'wb' && ['bell', 'bell:help', 'focbell'].includes(data);
     const tapped = exportTap.exec(data);
-    if (tapped) {
-        const [, focused, format] = tapped;
+    if (tapped || legacyWbBell) {
+        const [, focused, format] = tapped ?? [null, data === 'focbell', 'bell'];
         let rec = null, radius = 1;
         if (focused) {
-            const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius } : fileExport?.focus;
+            const row = card ? { pkey: selected.n + ' ' + selected.d, radius: card.radius }
+                : fileExport?.focus ?? (legacyWbBell ? await db.select().from(focusView)
+                    .where(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id)).get() : null);
             if (row && !isDatelessView(row)) {
-                rec = selected ?? (fileExport?.addressedEvents ? (await fileExport.addressedEvents(chatId, row.pkey))[0]
-                    : await recordOf(chatId, row.pkey));
+                const lookup = (fileExport ?? ctx?.local)?.addressedEvents;
+                rec = selected ?? (lookup ? (await lookup(chatId, row.pkey))[0] : await recordOf(chatId, row.pkey));
                 radius = row.radius;
             }
             if (!rec) {
@@ -497,22 +501,32 @@ export async function handleCallback(cq, ctx, journal) {
                 try { expected = row.pkey.slice('dateless:'.length); [key] = JSON.parse(expected); }
                 catch { await answer(stale); return; }
             }
+            let work;
             try {
+                if (ctx?.local?.platform === 'wb') {
+                    await answer('Готовлю выгрузку…');
+                    work = await startWork(chatId, { ...cq.message, ownerId: cq.from?.id }, '🔔⏳');
+                }
                 const result = await stream(chatId, key, row.radius, {
                     mmdd: mmddToday(), chain: (await getSettings(chatId)).fynny, dateless: { expected },
                     heading: { prefix: NOT_FOR_GRAFT },
                 });
-                if (!result) { await answer(stale); return; }
+                if (!result) { if (work) await work.finish(stale); else await answer(stale); return; }
                 const { label, person, body, radius, depth, hasEvents } = result;
                 const title = NOT_FOR_GRAFT + '\n' + (label.length > 3000 ? label.slice(0, 2999) + '…' : label);
                 await answer('список ' + focusLabel(radius));
                 const text = focusListMessage(title, '\n' + focusHead(person.name, radius) + '\n' + (hasEvents ? body : '(в радиусе нет событий)'));
                 const markup = cardMarkup(datelessMarkup(radius, depth), radius);
-                if (fileExport) await fileExport.publishText(messageId, editWorkText, chatId, messageId, text, markup);
+                if (work) await work.finish(text);
+                else if (fileExport) await fileExport.publishText(messageId, editWorkText, chatId, messageId, text, markup);
                 else await api.editMessageText({ chat_id: chatId, message_id: messageId, text, reply_markup: markup }).catch(e => {
                     if (!/not modified/i.test(e.description || e.message || '')) journal?.error('dateless.edit', e);
                 });
-            } catch (e) { journal?.error('dateless.focus', e); await answer('Не удалось подготовить список'); }
+            } catch (e) {
+                journal?.error('dateless.focus', e);
+                if (work) await work.finish('Не удалось подготовить список').catch(error => journal?.error('dateless.edit', error));
+                else await answer('Не удалось подготовить список');
+            }
             return;
         }
         const view = chatId != null && messageId && (card || cq.message.date !== 0) ? await loadDatelessView(chatId, messageId, card) : null;
@@ -636,7 +650,7 @@ export async function handleCallback(cq, ctx, journal) {
             const row = card ?? await fvOf();
             if (!row || !card && row.pkey !== rec.n + ' ' + rec.d) { await answer('Карточка устарела'); return; }
             const radius = normalizeFocusRadius(row.radius, depth);
-            await renderFocus(rec, radius, depth, expand);
+            await renderFocus(rec, radius, depth, expand, ctx?.local?.platform === 'wb');
             await answer(expand ? 'подробно' : 'сжато');
             return;
         }
@@ -648,12 +662,8 @@ export async function handleCallback(cq, ctx, journal) {
             chatId, messageId: cq.message.message_id, pkey: rec.n + " " + rec.d, radius: 1, ts: Date.now(),
         }).run();
         }
-        if (expand) { // детализировать + кнопки остаются (ряд 2 с 🌙)
-             await editText(jubileeText(rec, "", true),
-                cardMarkup(jubileeMarkup(xref, depth, true, rec.n.includes("+"))), 'HTML');
-        } else { // 🌙 сворачивает обратно (как снятие реакции в VK)
-            await editText(jubileeText(rec, "", false), cardMarkup(jubileeMarkup(xref, depth, false, rec.n.includes("+"))), 'HTML');
-        }
+        await editText(jubileeText(rec, '', expand),
+            cardMarkup(jubileeMarkup(xref, depth, expand, rec.n.includes('+'), ctx?.local?.platform === 'wb')), 'HTML');
         await answer(expand ? "подробно" : "сжато");
         return;
     }
@@ -800,9 +810,10 @@ export async function handleCallback(cq, ctx, journal) {
         }
     }
 
-    async function renderFocus(rec, radius, depth, detail) {
+    async function renderFocus(rec, radius, depth, detail, jubilee = false) {
         const head = focusHead(rec.repairLabel ?? rec.n + ' ' + rec.d, radius, rec.dd, rec.dabt);
         const markup = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, rec.xref ?? rec.fx, detail), radius);
+        if (jubilee) return editText(jubileeText(rec, '', detail), markup, 'HTML');
         const escaped = head.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         return editText(detail ? escaped + '\n\n' + jubileeText(rec, '', true).split('\n').slice(1).join('\n') : head,
             markup, detail ? 'HTML' : undefined);

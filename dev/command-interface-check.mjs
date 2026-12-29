@@ -171,12 +171,36 @@ test('VK eyes reaction keeps the focus keyboard when opening or collapsing event
     const edits = trace.filter(row => row.method === 'messages.edit' && Number(row.params.conversation_message_id) === card.message_id);
     const labels = edit => JSON.parse(edit.params.keyboard).buttons.map(row => row.map(button => button.action.label));
     const focusRows = [['🔗', '2', '3', '4', '5'], ['🧬', '🌐', '🖨️', '🔔', '❌']];
+    const original = trace.find(row => row.method === 'messages.send' && row.params.message === card.text);
+    assert.deepEqual(labels(original), focusRows);
     assert.deepEqual(labels(edits[0]), focusRows);
     assert.match(edits[0].params.message, /^Анна 1950-01-07/);
     assert.ok(edits.some(edit => /^1 Анна 1950-01-07/.test(edit.params.message)), 'Bell opens the radius-1 list');
     assert.equal(edits.at(-1).params.message, card.text, 'Removing the reaction collapses only the text');
     assert.deepEqual(labels(edits.at(-1)), focusRows);
     assert.match(output, /reaction снята: сжато/);
+});
+
+test('WB jubilee starts with fourteen focus buttons and keeps them after details', async t => {
+    const { trace, sent } = await run(t, 'wb', [
+        '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 1990-01-07\\n----Галина 2010-01-07\\n-----Дарья 2030-01-07\\n------Елена 2050-01-07',
+        'Анна 1950-01-07', '/4 1', '/4 1', '/4 13', '',
+    ].join('\n'));
+    const card = sent('Анна 1950-01-07');
+    assert.ok(card);
+    const original = trace.find(({ method, params }) => method === 'sendMessage' && params.text === card.text);
+    const edits = trace.filter(({ method, params }) => method === 'editMessageText' && params.message_id === card.message_id);
+    const labels = ({ params }) => params.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
+    const rows = [['👀', '🔗', '🧾', '👎'], ['2', '3', '4', '5'], ['🧬', '🌐'], ['📖', '🖨️', '🔔', '❌']];
+    assert.deepEqual(labels(original), rows);
+    assert.deepEqual(labels(edits[0]), [['🌙', ...rows[0].slice(1)], ...rows.slice(1)]);
+    assert.deepEqual(labels(edits[1]), rows);
+    assert.match(edits[0].params.text, /#\d{4}г/);
+    assert.doesNotMatch(edits[0].params.text, /<tg-spoiler>/);
+    assert.equal(edits[1].params.text, original.params.text);
+    assert.match(edits[1].params.text, /<tg-spoiler>/);
+    assert.deepEqual(labels(edits.at(-1)), rows);
+    assert.match(edits.at(-1).params.text, /^1 Анна 1950-01-07[\s\S]*Борис/);
 });
 
 for (const platform of Object.keys(platforms)) {
@@ -342,7 +366,7 @@ for (const platform of Object.keys(platforms)) {
         const callbacks = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method));
         assert.equal(callbacks.length, 1);
         assert.ok(callbacks.every(({ params }) => (params.event_data ?? params.text).trim()));
-        if (platform !== 'vk') assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
+        if (platform === 'tg') assert.ok(!trace.some(row => ['messages.edit', 'editMessageText'].includes(row.method)
             && [panel.message_id, panel.global_id].includes(Number(row.params.message_id ?? row.params.conversation_message_id))
             && !(row.params.message ?? row.params.text).startsWith('Отправьте событие')));
         assert.ok(trace.some(row => (row.params?.message ?? row.params?.text) === 'Событий нет'));
@@ -440,8 +464,8 @@ for (const platform of Object.keys(platforms)) {
 
     test(`${platform}: focused bell uses the selected radius without changing subscriptions`, async t => {
         const { trace, dbPath } = await run(t, platform,
-            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n/6 1\n'
-                 + (platform === 'vk' ? '/6 6\n' : '/6 10\n'));
+            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n'
+                 + (platform === 'wb' ? '/6 5\n/6 10\n' : platform === 'vk' ? '/6 2\n/6 6\n' : '/6 1\n/6 10\n'));
         if (platform === 'vk') {
             const update = trace.find(row => row.method === 'messages.edit' && row.params.message === '2 Анна 1950-01-07');
             assert.deepEqual(JSON.parse(update.params.keyboard).buttons.map(row => row.map(button => button.action.label)),
@@ -516,12 +540,15 @@ for (const platform of Object.keys(platforms)) {
         if (platform === 'vk') {
             assert.equal(trace.filter(row => row.method === 'messages.edit' && row.params.attachment
                 && Number(row.params.conversation_message_id) === menu.message_id).length, 3);
-        } else {
+        } else if (platform === 'tg') {
             const panels = trace.filter(row => row.method === 'sendMessage' && row.params.reply_parameters?.message_id === menu.message_id);
             assert.equal(panels.length, 3);
             assert.ok(panels.every(row => row.params.reply_markup.inline_keyboard[0][0].text === '❌'));
             assert.ok(docs.every(row => row.method === 'editMessageMedia' && !row.caption));
             assert.equal(new Set(docs.map(row => row.params.message_id)).size, 3);
+        } else {
+            assert.ok(!trace.some(row => row.method === 'sendMessage' && row.params.reply_parameters?.message_id === menu.message_id));
+            assert.ok(docs.every(row => row.method === 'editMessageMedia' && Number(row.params.message_id) === menu.message_id && !row.caption));
         }
         assert.equal(trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
             && (row.params.event_data ?? row.params.text)?.trim()).length, 3);
