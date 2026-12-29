@@ -7,7 +7,7 @@ const tmp = fs.mkdtempSync('/tmp/kilo/lr-event-repl-');
 const root = new URL('../', import.meta.url);
 const ged = path.join(tmp, 'clock.ged');
 fs.writeFileSync(ged, '0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I@ INDI\n1 NAME Clock\n1 BIRT\n2 DATE 2 JAN 2000\n3 TIME 0:30:59.5\n2 PLAC UTC+5\n1 DEAT\n2 DATE 1 MAR 2020\n3 TIME 23:30\n2 PLAC МСК-2\n0 TRLR\n');
-for (const platform of ['tg', 'vk']) {
+for (const platform of (process.argv.includes('--vk-only') ? ['vk'] : ['tg', 'vk'])) {
     const run = (name, commands, trace, retry = false) => {
         const result = spawnSync(process.execPath, [platform === 'tg' ? 'dev/repl.mjs' : 'dev/vk-repl.mjs',
             '--fresh', ...(platform === 'tg' ? ['--private'] : [])], {
@@ -31,18 +31,22 @@ for (const platform of ['tg', 'vk']) {
         ['romanov-flat', '!txt dev/fixtures/Romanov_family.ged.txt']]) {
         const checkButton = (choice, commands) => {
             const trace = path.join(tmp, `${platform}-${name}-${choice}.jsonl`);
-            const log = run(`${name}-${choice}`, [command, `/2 ${choice}`, '/2 2', ...commands], trace, true);
-            assert.match(log, /нет кнопки \[2\.2\]/);
+            const log = run(`${name}-${choice}`, [command, `/2 ${choice}`, platform === 'vk' ? '!retap' : '/2 2', ...commands], trace, true);
+            assert.match(log, platform === 'vk' ? /toast: запрос устарел или недоступен/ : /нет кнопки \[2\.2\]/);
             if (platform === 'vk') {
                 const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-                const edits = events.filter(e => e.method === 'messages.edit');
-                assert.ok(edits.length, log);
-                assert.match(edits[0].params.message, choice === 1 ? /^Файл не добавлен/ : /^Идёт замена древа/);
-                assert.deepEqual(JSON.parse(edits[0].params.keyboard).buttons, []);
+                const downloads = events.filter(e => e.method === 'document_download');
+                assert.equal(downloads.length, choice === 1 ? 0 : 1);
+                if (choice === 1) assert.ok(events.some(e => e.method === 'messages.delete'));
+                else {
+                    const edits = events.filter(e => e.method === 'messages.edit');
+                    assert.match(edits[0].params.message, /^Идёт замена древа/);
+                    assert.deepEqual(JSON.parse(edits[0].params.keyboard).buttons[0].map(button => button.action.label), ['Нет', 'Да']);
+                }
             } else if (choice === 2) assert.match(log, /\[2\] клавиатура убрана[\s\S]*✅ древо/);
             return log;
         };
-        assert.match(checkButton(1, []), /Файл не добавлен/);
+        assert.match(checkButton(1, []), platform === 'vk' ? /toast: не добавлено/ : /Файл не добавлен/);
         const romanov = checkButton(2, ['/links', '/bell']);
         assert.match(romanov, /персон/);
         assert.doesNotMatch(romanov, /💥/);

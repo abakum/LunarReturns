@@ -39,7 +39,7 @@ let CHAT = 1; // 1 — личный чат; группы — 2000000001+
     if (i !== -1 && argv[i + 1]) CHAT = Number(argv[i + 1]) || 1;
 }
 const RAW = argv.includes('--raw');
-let USER = 1001;
+let USER = CHAT < 2000000000 ? CHAT : 1001;
 {
     const i = argv.indexOf('--user');
     if (i !== -1 && argv[i + 1]) USER = Number(argv[i + 1]) || 1001;
@@ -102,6 +102,7 @@ const srv = http.createServer((req, res) => {
     }
     if (req.url.startsWith('/file/')) {
         const i = Number(req.url.slice(6));
+        trace({ method: 'document_download', file_id: i });
         try { const b = fs.readFileSync(files[i]); res.writeHead(200); res.end(b); }
         catch (e) { res.writeHead(404); res.end('нет файла'); }
         return;
@@ -351,13 +352,13 @@ function showKb(m) {
 
 // ---- readline-репл ----
 const rl = readline.createInterface({ input: process.stdin });
-let msgId = 0, myCmid = 0; // свои сообщения: msgId/convMsgId растут независимо
+let msgId = 0; // Global IDs are independent of conversation message IDs.
 const pending = { text: '' }; // «\n» — продолжение строки, как в ТГ-репле
 
 function fail(e) { console.log('ERROR:', e.message || e); if (process.env.LR_DEBUG) { if (e.stack) console.log(e.stack); if (e.cause) console.log('cause:', e.cause); } }
 
 async function handleMessageText(text, replyMsg = null, attachments) {
-    const cmid = ++myCmid;
+    const cmid = ++cmid0;
     const n = msgs.length + 1;
     console.log(`[${n}] ты:`);
     console.log('    ' + text.split('\n').join('\n    '));
@@ -413,18 +414,19 @@ async function dropFile(kind, file, replyNum) {
         url: `http://127.0.0.1:${PORT}/file/${fileN}`,
     };
     fileN++;
-    const cmid = ++myCmid;
+    const cmid = ++cmid0;
     const replyMsg = replyNum && msgs[replyNum - 1]
         ? { peer_id: CHAT, from_id: msgs[replyNum - 1].fromBot ? -99 : USER, text: msgs[replyNum - 1].text } : null;
     console.log(`[${msgs.length + 1}] ты: 📎 ${doc.title}`);
-    msgs.push({ cmid, peer: CHAT, fromBot: false, text: '📎 ' + doc.title, kb: null });
+    const attachments = [{ type: 'doc', doc }];
+    msgs.push({ cmid, peer: CHAT, fromBot: false, text: '📎 ' + doc.title, kb: null, attachments });
     try {
         if (LONG_POLL) return await enqueue('message_new', { peer_id: CHAT, from_id: USER, text: '',
             date: Math.floor(Date.now() / 1000), id: CHAT >= 2000000000 ? 0 : ++mid0,
-            conversation_message_id: cmid, reply_message: replyMsg, attachments: [{ type: 'doc', doc }] });
+            conversation_message_id: cmid, reply_message: replyMsg, attachments });
         await Promise.race([
             T.dispatch('message_new', { peer_id: CHAT, from_id: USER, id: msgId++,
-                conversation_message_id: cmid, reply_message: replyMsg, attachments: [{ type: 'doc', doc }] }),
+                conversation_message_id: cmid, reply_message: replyMsg, attachments }),
             hang(),
         ]);
     } catch (e) { fail(e); }

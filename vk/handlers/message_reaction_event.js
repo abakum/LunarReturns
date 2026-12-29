@@ -8,7 +8,7 @@ const REACTION_EYES_ID = 32; // 👀 (детально); 👍 = 4, 👎 = 9
 
 module.exports = async (o, { deps, peerId, apply }) => {
     const {
-        deleteEventCascade, findRecordByCmid, focusSpousePairs, jubileeKeyboard, jubileeText,
+        deleteEventCascade, findRecordByCmid, focusKeyboard, focusSpousePairs, jubileeText,
         linkPairs, messagesSend, pkey, vkApi,
     } = deps;
     const cmid = o.cmid ?? o.conversation_message_id ?? o.message_id;
@@ -16,23 +16,24 @@ module.exports = async (o, { deps, peerId, apply }) => {
     const from = o.reacted_id ?? o.from_id ?? o.user_id;
     if (from <= 0) return; // реакции бота игнорируем
 
-    if (o.reaction_id === undefined) { // снятие реакции — сжать обратно
+    if (o.reaction_id === undefined || o.reaction_id === REACTION_EYES_ID) {
+        const detail = o.reaction_id === REACTION_EYES_ID;
         const rec = await findRecordByCmid(peerId, cmid);
         if (!rec) {
-            console.log("reaction снята: запись не найдена (cmid", cmid, "peer", peerId, ")");
+            console.log(`reaction ${detail ? '👀' : 'снята'}: запись не найдена (cmid`, cmid, 'peer', peerId, ')');
             return;
         }
         try {
+            const key = pkey(rec);
+            const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
             await vkApi("messages.edit", {
                 peer_id: peerId, conversation_message_id: cmid,
-                message: jubileeText(rec, ""),
-                // клавиатура-юбилей возвращается (сжатое состояние, 👀)
-                keyboard: await jubileeKeyboard(peerId, from, pkey(rec),
-                    focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(rec)), false, rec.n.includes("+"))
+                message: jubileeText(rec, '', detail),
+                keyboard: await focusKeyboard(peerId, from, key, 1, depth, rec, detail)
             });
-            console.log("reaction снята: сжато", rec.n, rec.d, "peer", peerId);
+            console.log(detail ? 'reaction 👀: детально' : 'reaction снята: сжато', rec.n, rec.d, 'peer', peerId);
         } catch (e) {
-            console.error("reaction collapse:", e.message);
+            console.error(detail ? 'reaction detail:' : 'reaction collapse:', e.message);
         }
         return;
     }
@@ -57,26 +58,6 @@ module.exports = async (o, { deps, peerId, apply }) => {
             } catch (e2) {
                 console.error("reaction reply:", e2.message);
             }
-        }
-        return;
-    }
-    if (REACTION_EYES_ID && o.reaction_id === REACTION_EYES_ID) { // 👀 — детализировать
-        const rec = await findRecordByCmid(peerId, cmid);
-        if (!rec) {
-            console.log("reaction 👀: запись не найдена (cmid", cmid, "peer", peerId, ") — возможно, событие уже удалено");
-            return;
-        }
-        try {
-            await vkApi("messages.edit", {
-                peer_id: peerId, conversation_message_id: cmid,
-                message: jubileeText(rec, "", true),
-                // клавиатура-юбилей с 🌙 (сворачивает обратно)
-                keyboard: await jubileeKeyboard(peerId, from, pkey(rec),
-                    focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(rec)), true, rec.n.includes("+"))
-            });
-            console.log("reaction 👀: детально", rec.n, rec.d, "peer", peerId);
-        } catch (e) {
-            console.error("reaction detail:", e.message);
         }
         return;
     }

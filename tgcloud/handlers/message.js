@@ -111,14 +111,6 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, jo
     return sent;
 };
 
-// «Да» автоматически резервирует прежнее древо перед заменой.
-const dropKb = (id) => ({
-    inline_keyboard: [[
-        { text: "Нет", callback_data: `ged:ign:${id}` },
-        { text: "Да", callback_data: `ged:rep:${id}` },
-    ]]
-});
-
 export async function downloadDoc(doc, ged, journal) {
     journal?.step('import.download', doc.file_size);
     const bytes = await api.getFileContent(doc.file_id);
@@ -126,45 +118,9 @@ export async function downloadDoc(doc, ged, journal) {
     return ged ? decodeGedcom(bytes) : new TextDecoder().decode(bytes);
 }
 
-async function promptImport(chatId, vals, text, local, messageId) {
-    const id = await local.imports.offer(chatId, vals.fromId, vals.fileName, vals.content);
-    const sent = await api.sendMessage({ chat_id: chatId, text, reply_markup: dropKb(id),
-        reply_parameters: { message_id: messageId, allow_sending_without_reply: true } });
-    await local.imports.bind(chatId, id, sent?.message_id);
-    console.log(/\.ged\.txt$/i.test(vals.fileName) ? 'txt drop:' : 'ged drop:',
-        JSON.stringify({ request: id, file: vals.fileName, prompt_message_id: sent?.message_id ?? null, chat: chatId }));
-}
-
-const flatPersonCount = tree => new Set(tree.persons.map(p => p.rec.n + '|' + (p.rec.d ?? ''))).size;
-
-async function gedDrop(chatId, doc, fromId, local, messageId, journal) {
-    const name = doc.file_name || "gedcom.ged";
-    let content;
-    try {
-        content = await downloadDoc(doc, true, journal);
-    } catch (e) {
-        journal?.error(null, e);
-        console.error("ged download:", e.message);
-        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат." });
-        return;
-    }
-    journal?.step('import.parse.ged');
-    const g = local?.parseImport ? await local.parseImport('parse_gedcom', content, parseGedcom) : parseGedcom(content);
-    if (g === undefined && local?.parseImport) return;
-    if (!g) {
-        await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось разобрать GEDCOM-файл " + name });
-        return;
-    }
-    const s = gedStats(g);
-    const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    await promptImport(chatId, vals, "🧬 Файл " + name + ": персон " + s.persons + ", семей " + s.fams
-        + ", детей " + s.links + ". Заменить события чата древом?", local, messageId);
-}
-
-// дроп .txt-документа с родословной росписью -+= (см. txtDrop ниже в коде)
-async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) {
+async function graftDocument(chatId, doc, replyTo, local, journal) {
     const resolved = await resolveReply(chatId, replyTo, undefined, false, undefined, journal);
-    if (replyTo && !resolved) {
+    if (!resolved) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
     }
@@ -181,7 +137,7 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
     journal?.step('import.parse.flat');
     const tree = local?.parseImport ? await local.parseImport('parse_flat', content, parseTree) : parseTree(content);
     if (!tree) return;
-    if (replyTo && (await resolveReply(chatId, replyTo, undefined, false, undefined, journal))?.xref !== resolved?.xref) {
+    if ((await resolveReply(chatId, replyTo, undefined, false, undefined, journal))?.xref !== resolved.xref) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
     }
@@ -189,29 +145,10 @@ async function txtDrop(chatId, doc, fromId, replyTo, local, messageId, journal) 
         await api.sendMessage({ chat_id: chatId, text: "💥 Не удалось разобрать файл " + name + " (ждём роспись «плоское древо»)" });
         return;
     }
-    // в ответе на триггер (сообщение пользователя) — ветвь цитируемого:
-    // срезана, роспись привита
-    if (resolved) {
-        let anchor = null;
-        const sh = resolved;
-        if (sh) anchor = sh.n + " " + sh.d;
-        if (!anchor) {
-            // цитата на триггера не нашлась — добавлять молча нельзя: так
-            // роспись применилась бы целиком (мимо героя)
-            await api.sendMessage({ chat_id: chatId, text: "💥 В ответе — не триггер: роспись не применена. Герой ветви должен быть «Имя ГГГГ-ММ-ДД» из древа чата." });
-            console.log("txt drop reply: триггера нет, мимо, чат", chatId);
-            return;
-        }
-        journal?.step('import.graft');
-        const rep = await cutAndGraft(chatId, anchor, tree, (await getSettings(chatId)).trim);
-        await sendLong(chatId, treeReport(rep), undefined, undefined, 0, false, journal);
-        console.log("txt tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.links, "детей, чат", chatId);
-        return;
-    }
-    const vals = { fromId: fromId || 0, fileName: name, content, ts: Date.now() };
-    await promptImport(chatId, vals, "📄 Файл " + name + ": персон " + flatPersonCount(tree)
-            + ", семей " + tree.weddings.length + ", детей " + tree.children.length
-            + ". Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.", local, messageId);
+    journal?.step('import.graft');
+    const rep = await cutAndGraft(chatId, resolved.n + ' ' + resolved.d, tree, (await getSettings(chatId)).trim);
+    await sendLong(chatId, treeReport(rep), undefined, undefined, 0, false, journal);
+    console.log("txt tree:", rep.cut !== undefined ? "срезано " + rep.cut + ", " : "", rep.persons, "персон,", rep.links, "детей, чат", chatId);
 }
 
 // фокус-сообщение: «/» ответом на триггер, радиус 1 сразу; ключ персоны —
@@ -368,7 +305,7 @@ export async function handleMessage(message, ctx, journal) {
     }
 
     const name = message.document?.file_name ?? '';
-    if ((!local || local.platform === 'wb') && (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message)) {
+    if (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message) {
         if (!Number.isSafeInteger(message.message_id) || message.message_id <= 0 || !message.document.file_id) return;
         const flat = /\.ged\.txt$/i.test(name);
         const source = message.message_id;
@@ -407,8 +344,9 @@ export async function handleMessage(message, ctx, journal) {
             local?.importLog('panel.error', { source, code: Number.isInteger(error?.code) ? error.code : undefined });
             journal?.error(null, error);
             if (Number.isSafeInteger(panel) && panel > 0) await removePanel(panel);
-            if (!local) {
-                await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить заявку на импорт. Древо не изменено.' });
+            if (!local || local.platform === 'tg') {
+                await api.sendMessage({ chat_id: chatId, text: '💥 Не удалось сохранить заявку на импорт. Древо не изменено.',
+                    ...(local && message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) });
                 return;
             }
             throw error;
@@ -418,18 +356,10 @@ export async function handleMessage(message, ctx, journal) {
         return;
     }
 
-    // дроп .ged-документа → вопрос «Нет / Да» (до разбора
-    // команд/триггеров; сообщение может быть без текста, caption не разбираем)
-    if (message.document && /\.ged$/i.test(message.document.file_name || "")) {
-        await gedDrop(chatId, message.document, message.from?.id, local, message.message_id, journal);
-        return;
-    }
-    // .ged.txt-документ (тексты бота) = родословная роспись -+=: в ответе на
-    // триггер — сразу применяем (ветвь цитируемого срезана, роспись привита);
-    // просто дроп — то же подтверждение замены, что у .ged
-    if (message.document && /\.ged\.txt$/i.test(message.document.file_name || "")) {
+    // A quoted flat tree bypasses the replacement panel and grafts the branch.
+    if (/\.ged\.txt$/i.test(name)) {
         if (await editBlocked()) return;
-        await txtDrop(chatId, message.document, message.from?.id, message.reply_to_message, local, message.message_id, journal);
+        await graftDocument(chatId, message.document, message.reply_to_message, local, journal);
         return;
     }
 

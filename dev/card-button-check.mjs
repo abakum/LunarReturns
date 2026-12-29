@@ -73,22 +73,24 @@ test('focus shows available radii independently of expanded details', () => {
     assert.deepEqual(exportActions(first, 'foc:export:'), formats);
 });
 
-test('VK inline limit preserves every control across the main menu and submenu', () => {
-    const privateMain = mainLayout('private', {}, undefined, true), privateFormats = mainLayout('private', {}, undefined, true, true);
-    const deep = focusLayout(2, 9, 'I1', true, true), deepFormats = focusLayout(2, 9, 'I1', true, true, true);
+test('VK main, calendar and focus layouts fit the inline limit', () => {
+    const privateMain = mainLayout('private', {}, undefined, true), privateCalendar = mainLayout('private', { orth: true }, 'orth', true, true);
+    const deep = focusLayout(2, 9, 'I1', true, true);
     const shallow = focusLayout(1, 1, 'I1', false, true);
-    for (const rows of [privateMain, privateFormats, deep, deepFormats, shallow, mainLayout('owner'), mainLayout('member')]) {
+    for (const rows of [privateMain, privateCalendar, deep, shallow, mainLayout('owner'), mainLayout('member')]) {
         assert.ok(rows.flat().length <= 10);
         assert.ok(rows.every(row => row.length > 0 && row.length <= 5));
     }
-    assert.deepEqual(actions(privateMain).slice(0, 2), ['tree:delete', 'menu:exports']);
-    assert.ok(actions(privateFormats).includes('menu:main'));
-    assert.deepEqual(exportActions(privateFormats), formats);
-    assert.deepEqual(labels(deep), [['🌙', '👎', '📤', '❌'], ['1', '3', '4', '5']]);
-    assert.ok(actions(deep).includes('foc:formats'));
-    assert.ok(actions(deepFormats).includes('foc:main'));
-    assert.deepEqual(exportActions(deepFormats, 'foc:export:'), formats);
-    assert.deepEqual(exportActions(shallow, 'foc:export:'), formats);
+    assert.deepEqual(labels(privateMain), [['🗑️', '🧬', '🔗', '🧾', '🌐'], ['📖', '🖨️', '🔔', '📅', '❌']]);
+    assert.deepEqual(exportActions(privateMain), formats);
+    assert.deepEqual(actions(privateCalendar), ['menu:main', 'rel:orth:shown', 'rel:islam', 'rel:bud', 'rel:cath', 'rel:jud', 'close']);
+    assert.deepEqual(privateCalendar.map(row => row.length), [1, 3, 3]);
+    assert.equal(privateCalendar[1][0][0], REL_DEFS.orth.icon + '🔔');
+    assert.deepEqual(labels(deep), [['🔗', '1', '3', '4', '5'], ['🧬', '🌐', '🖨️', '🔔', '❌']]);
+    assert.deepEqual(labels(shallow), [['🔗'], ['🧬', '🌐', '🖨️', '🔔', '❌']]);
+    assert.deepEqual(exportActions(deep, 'foc:export:'), ['bell', 'gedcom', 'html', 'links', 'pdf']);
+    assert.deepEqual(labels(mainLayout('owner', {}, undefined, true)), [['🗑️', '🧬', '🔗', '🧾', '🌐'], ['📖', '🖨️', '🔔', '❌']]);
+    assert.ok(!actions(mainLayout('member', {}, undefined, true)).includes('tree:delete'));
 });
 
 test('packed focused callbacks round trip action, current radius, next radius and detail', () => {

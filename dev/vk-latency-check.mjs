@@ -76,7 +76,7 @@ function seedLargeTree(db, peer = A, hero) {
 async function bench(name, run, logging = true, large = false, dual = false) {
     const tmp = await mkdtemp(join(tmpdir(), 'lr-vk-latency-'));
     const log = [], changed = new EventEmitter(), messages = new Map();
-    let origin, child, exited, ts = 1, cmid = 100, heldSend, heldUpload, docId = 0;
+    let origin, child, exited, ts = 1, cmid = 100, heldSend, heldUpload, heldImport, docId = 0;
     const uploadReplies = [], saveReplies = [], publishReplies = [], importFiles = new Map();
     const add = (kind, fields = {}) => {
         const entry = { kind, ...fields, index: log.length };
@@ -99,7 +99,15 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        if (importFiles.has(url.pathname)) return res.end(importFiles.get(url.pathname));
+        if (importFiles.has(url.pathname)) {
+            add('document_download', { path: url.pathname });
+            if (heldImport) {
+                heldImport = false;
+                res.on('close', () => { if (!res.writableEnded) add('document_aborted', { path: url.pathname }); });
+                return;
+            }
+            return res.end(importFiles.get(url.pathname));
+        }
         if (url.pathname === '/upload') {
             const bytes = Buffer.concat(chunks);
             const filename = bytes.subarray(0, bytes.indexOf('\r\n\r\n')).toString().match(/filename="([^"]+)"/)?.[1];
@@ -144,7 +152,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         }
         case 'messages.getByConversationMessageId': {
             const m = messages.get(p.get('peer_id') + ':' + p.get('conversation_message_ids'));
-            return result({ items: m ? [{ id: m.cmid, text: m.text }] : [] });
+            return result({ items: m ? [{ id: m.cmid, text: m.text, ...m }] : [] });
         }
         case 'messages.edit': {
             const m = messages.get(p.get('peer_id') + ':' + (p.get('conversation_message_id') || p.get('message_id')));
@@ -247,6 +255,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
         await run({ wait, takePoll, deliver, push, timing, handler, child, log,
             holdSend: () => { heldSend = true; }, releaseSend: () => heldSend(),
             holdUpload: () => { heldUpload = true; }, releaseUpload: () => heldUpload(),
+            holdImport: () => { heldImport = true; },
             failUploads: (...replies) => uploadReplies.push(...replies),
             failSaves: (...replies) => saveReplies.push(...replies),
             failPublication: (...replies) => publishReplies.push(...replies),
@@ -255,6 +264,7 @@ async function bench(name, run, logging = true, large = false, dual = false) {
                 importFiles.set(path, text);
                 const update = message(A, cmid, '');
                 update.object.message.attachments = [{ type: 'doc', doc: { title, url: origin + path } }];
+                messages.set(`${A}:${cmid}`, { ...update.object.message, cmid });
                 return update;
             },
             people(peer) {
@@ -384,7 +394,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         assert.equal(s.log.filter(e => e.index >= since && e.kind === 'upload').length, 1);
     }
     for (const [id, title, contents] of [[7, 'change.ged', ged('From File')],
-        [8, 'change.ged.txt', '-Flat Parent 1950-01-01\n--Flat Child 1980-01-01']]) {
+        [8, 'change.ged.txt', '-Flat Parent 1950-01-01\n--Flat Child 1980-01-01'], [9, 'cancel-download.ged', ged('Must Not Import')]]) {
         const since = s.log.length;
         const before = s.people(A);
         await s.push(s.importFile(id, title, contents));
@@ -395,16 +405,40 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
             peer_id: A, user_id: 123, conversation_message_id: prompt.cmid, event_id: 'approve-' + id,
             payload: confirm.action.payload } });
         if (id === 8) s.failUploads('unavailable');
+        if (id === 9) s.holdImport();
         await approve();
-        const pending = await panel(since);
+        const progress = await s.wait('text_edit', e => e.index >= since && e.cmid === prompt.cmid && e.text.startsWith('Идёт замена'));
+        assert.deepEqual(progress.keyboard.buttons.flat().map(button => button.action.label), ['❌']);
+        const stop = (event_id, user_id = 123, messageId = prompt.cmid) => s.push({ type: 'message_event', group_id: 99, object: {
+            peer_id: A, user_id, conversation_message_id: messageId, event_id, payload: progress.keyboard.buttons[0][0].action.payload,
+        } });
+        if (id < 9) await panel(since);
         if (id === 8) {
             await s.wait('progress_dots', e => e.index >= since);
-            await tap(pending, 'cancel-file');
+            await stop('cancel-file');
+            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-file')).text, 'работа отменена');
+        }
+        if (id === 9) {
+            await s.wait('document_download', e => e.path === '/import/9');
+            await stop('foreign-panel', 123, prompt.cmid + 1);
+            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-panel')).text, 'работа уже завершена');
+            await stop('foreign-user', 124);
+            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-user')).text, 'только инициатор операции');
+            await stop('cancel-download');
+            await s.wait('document_aborted', e => e.path === '/import/9');
         }
         await s.handler('handler_done', A, prompt.cmid);
-        assert.deepEqual(s.people(A), id === 8 ? before : ['From File']);
-        assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.cmid === prompt.cmid
-            && (id === 8 ? /Замена отменена/.test(e.text) : /✅ древо/.test(e.text))));
+        assert.deepEqual(s.people(A), id === 7 ? ['From File'] : before);
+        const report = await s.wait('text_edit', e => e.index >= since && e.cmid === prompt.cmid
+            && (id === 7 ? /✅ древо/.test(e.text) : /Замена отменена/.test(e.text)));
+        assert.deepEqual(report.keyboard.buttons, []);
+        if (id !== 7) {
+            await s.push({ type: 'message_event', group_id: 99, object: { peer_id: A, user_id: 123,
+                conversation_message_id: prompt.cmid, event_id: 'retry-' + id, payload: confirm.action.payload } });
+            assert.match((await s.wait('toast', e => e.event_id === 'retry-' + id)).text, /устарел/);
+        }
+        await stop('old-cancel-' + id);
+        assert.equal((await s.wait('toast', e => e.event_id === 'old-cancel-' + id)).text, 'работа уже завершена');
     }
     assert.ok(!s.log.some(e => e.text?.includes('Резерв прежнего древа (текстом)')));
 });

@@ -910,9 +910,7 @@ for (const platform of ['tg', 'vk']) {
         assert.ok(found, `Missing ${label} button\n${log}`);
         return `/${found[1]} ${found[2]}`;
     };
-    const menu = run(platform, 'chat-menu', [...setup, '/']);
-    const chatOpen = platform === 'vk' ? [buttonOf(menu.log, '📤')] : [];
-    const chatMenu = chatOpen.length ? run(platform, 'chat-formats', [...setup, '/', ...chatOpen]) : menu;
+    const chatMenu = run(platform, 'chat-menu', [...setup, '/']);
     assert.match(outputs[platform], /1 EVEN\n2 TYPE Постриг\n2 DATE 1698\n2 NOTE в монашестве Маргарита/);
     assert.match(outputs[platform], /1 TITL Царь всея Руси\n2 DATE FROM 1682\n2 NOTE соправитель Петра I\n1 TITL Царь всея Руси\n2 DATE TO 1696\n2 NOTE соправитель Петра I/);
     const romanovFlat = run(platform, 'flat-full', ['!txt dev/fixtures/Romanov_family.ged.txt', '/2 2', '/bell', '/gedcom']);
@@ -957,9 +955,7 @@ for (const platform of ['tg', 'vk']) {
         && messageText(e) === initialHeader + (platform === 'tg' ? '\n⏳' : '')), switched.log);
     assert.deepEqual(focusEdits(beforeTap), platform === 'tg' ? [initialHeader] : []);
     assert.deepEqual(focusEdits(switched.events.slice(toast + 1)), ['2 Павел I Петрович Романов 1754-09-20 1801-03-11']);
-    const focusOpen = platform === 'vk' ? [buttonOf(switched.log, '📤', 4)] : [];
-    const focusMenu = focusOpen.length ? run(platform, 'focus-formats', [...setup, '/Павел I', select, ...focusOpen]) : switched;
-    const rang = run(platform, 'ring-selected-radius', [...setup, '/Павел I', select, ...focusOpen, buttonOf(focusMenu.log, '🔔', 4)]);
+    const rang = run(platform, 'ring-selected-radius', [...setup, '/Павел I', select, buttonOf(switched.log, '🔔', 4)]);
     assert.ok(rang.events.some(e => e.method === editMethod && /^2 Павел I[^\n]*\n[\s\S]+/.test(messageText(e))
         && !messageText(e).includes('⏳')), rang.log);
 
@@ -975,7 +971,7 @@ for (const platform of ['tg', 'vk']) {
     assert.deepEqual(register.files, []);
     assert.ok(register.events.some(e => e.method === editMethod && /^-Ада Байрон 1815-12-10/m.test(messageText(e))));
     const overflow = run(platform, 'register-focus-overflow', [`!ged ${longFocus}`, '/2 2', '/Павел I', select,
-        ...focusOpen, buttonOf(focusMenu.log, '🔗', 4)]);
+        buttonOf(switched.log, '🔗', 4)]);
     assert.deepEqual(filesOf(overflow), ['.ged.txt'], overflow.log);
     checkRegisterFile(overflow.files[0]);
     const longText = overflow.files[0].bytes.toString();
@@ -985,7 +981,7 @@ for (const platform of ['tg', 'vk']) {
     assert.match(preview, /^\d Павел I[^\n]*\n#not for cut and graft\n[\s\S]*✂️$/);
     assert.ok(preview.length <= 4000 && longText.length > 4000);
 
-    const formats = run(platform, 'direct-format-buttons', [...setup, '/', ...chatOpen,
+    const formats = run(platform, 'direct-format-buttons', [...setup, '/',
         ...['🧬', '🔗', '🧾', '🌐', '📖', '🖨️'].map(label => buttonOf(chatMenu.log, label))]);
     assert.deepEqual(filesOf(formats).sort(), ['.ged', '.ged.txt', '.csv', htmlExt, '.epub', '.pdf'].sort(), formats.log);
     assert.equal(checkPayloads(formats, false), outputs[platform]);
@@ -1002,8 +998,8 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(Object.keys(annotations).length > 0);
 
     const replies = run(platform, 'html-reply-and-focus', [...setup, '/Павел I', select,
-        '>4 /html', '>4 /HtMl1@lunarreturns_bot', '>4 /html2', '>1 /html1', ...focusOpen,
-        buttonOf(focusMenu.log, '🌐', 4), '/html']);
+        '>4 /html', '>4 /HtMl1@lunarreturns_bot', '>4 /html2', '>1 /html1',
+        buttonOf(switched.log, '🌐', 4), '/html']);
     assert.deepEqual(filesOf(replies), Array(5).fill(htmlExt), replies.log);
     assert.match(replies.log, /Не удалось найти цитируемую запись/);
     const replyHtml = replies.files.slice(0, 4).map((f, i) => readHtml(platform, f, focusTitle(i === 1 ? 1 : 2)));

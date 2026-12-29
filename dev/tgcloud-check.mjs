@@ -857,7 +857,7 @@ if (process.argv[2] === '--run-bundle') {
                 await tick();
                 assert.equal((await rowOf(6)).status, 'failed');
                 unhold();
-                await assert.rejects(late, /Unconfirmed import batch/);
+                await late;
                 assert.equal(captured, 0);
                 assert.deepEqual(await people(6), []);
                 assert.deepEqual(await people(8), ['Прежний']);
@@ -1158,17 +1158,20 @@ if (process.argv[2] === '--run-bundle') {
             await tap(first, 1, false);
             assert.match(trace.at(-1).text, /Не удалось поставить импорт в очередь/);
             assert.equal(pendingTasks.length, 0);
-            assert.equal((await pending()).panelId, first.messageId);
+            assert.equal(await pending(), null);
             failEnqueue = false;
-            await tap(trace.at(-1), 1, false);
+            await tap(first, 1, false);
+            assert.equal(pendingTasks.length, 0);
+            const retry = await offer();
+            await tap(retry, 1, false);
             assert.deepEqual(await people(), ['Прежний']);
             assert.equal(trace.filter(row => row.method === 'getFileContent').length, before);
             assert.equal(pendingTasks.length, 1);
             assert.equal(trace.at(-1).text, '🧬 Идёт замена древа ⏳');
-            assert.equal(trace.at(-1).messageId, first.messageId);
+            assert.equal(trace.at(-1).messageId, retry.messageId);
             mode = 'no-send';
             await offer();
-            assert.equal((await pending()).panelId, first.messageId);
+            assert.equal((await pending()).panelId, retry.messageId);
             mode = 'no-delete';
             const second = await offer();
             mode = undefined;
@@ -1195,7 +1198,7 @@ if (process.argv[2] === '--run-bundle') {
             mode = 'stop-reading';
             pendingRace = () => stop(stoppedDuringRead);
             await runTask(pendingTasks.shift());
-            assert.equal((await pending()).panelId, panel.messageId);
+            assert.equal(await pending(), null);
             assert.deepEqual(await people(), ['Прежний']);
 
             mode = 'stop-backup';
@@ -1207,7 +1210,7 @@ if (process.argv[2] === '--run-bundle') {
             await runTask(pendingTasks.shift());
             await runTask(pendingTasks.shift());
             await runTask(pendingTasks.shift());
-            assert.equal((await pending()).panelId, panel.messageId);
+            assert.equal(await pending(), null);
             assert.deepEqual(await people(), ['Прежний']);
 
             mode = 'no-dots';
@@ -1244,25 +1247,24 @@ if (process.argv[2] === '--run-bundle') {
             await runTask(pendingTasks.shift());
             assert.equal(pendingTasks.length, 0);
             assert.ok(trace.slice(afterStart).some(row => row.text === 'остановка запрошена'));
-            assert.match(trace.at(-1).text, /Импорт остановлен\. Записанные строки сохранены/);
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            assert.match(trace.at(-1).text, /Древо очищено/);
+            assert.deepEqual(await people(), []);
+            assert.equal(await pending(), null);
             mode = undefined;
-            const stoppedWrite = trace.at(-1);
-            await tap(stoppedWrite, 1, false);
-            const backupCount = () => trace.filter(row => row.filename === 'Прежнее древо чата.ged').length;
-            const reserves = backupCount();
-            await stop(writeStop);
-            assert.equal(trace.at(-1).text, 'Кнопка недоступна');
-            while (pendingTasks.length) await runTask(pendingTasks.shift());
-            assert.equal(backupCount(), reserves, 'A retry must not back up a partial tree over the original reserve');
-            await command('/rm gedcom');
+            for (const action of ['yes', 'no', 'resume']) {
+                const data = writeStop.markup.inline_keyboard[0][0].callback_data.replace('job:stop:', `job:${action}:`);
+                await deliver(callback, 'callback_query', { id: 'old-recovery', from, data,
+                    message: { chat, message_id: panel.messageId, message_thread_id: 42 } }, false);
+                assert.match(trace.at(-1).text, /Запрос устарел/);
+            }
+            assert.equal(pendingTasks.length, 0);
             await command('Прежний 1940-01-01');
 
-            panel = await offer();
             for (mode of ['no-read', 'invalid']) {
-                const active = mode === 'no-read' ? panel : trace.at(-1);
-                await tap(active);
-                assert.equal((await pending()).panelId, panel.messageId);
+                panel = await offer();
+                await tap(panel);
+                assert.match(trace.at(-1).text, /Прежнее древо цело/);
+                assert.equal(await pending(), null);
                 assert.deepEqual(await people(), ['Прежний']);
             }
             mode = 'race';
@@ -1281,13 +1283,15 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = true;
             try { await runTask(write); } finally { restoreClock(); failEnqueue = false; }
             await runTask(write); // An obsolete step cannot write again.
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
-            const resume = trace.findLast(row => row.markup?.inline_keyboard?.[0]?.[2]?.callback_data?.startsWith('job:resume:'));
-            assert.ok(resume);
-            await tap(resume, 2);
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
-            const resumed = await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get();
-            assert.match(resumed.content, /phase=write cursor=4[\s\S]+import\.done/);
+            const lost = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chat.id)).get();
+            if (lost.status === 'cleanup_pending') {
+                const watchdog = await load('tasks/treeWatchdog.js');
+                const clock = Date.now;
+                Date.now = () => clock() + 35000;
+                try { await watchdog(); } finally { Date.now = clock; }
+            }
+            assert.deepEqual(await people(), []);
+            assert.equal(await pending(), null);
             await command('/rm gedcom');
             await command('Прежний 1940-01-01');
             panel = await offer();
@@ -1296,32 +1300,13 @@ if (process.argv[2] === '--run-bundle') {
             mode = 'committed-without-reply';
             await assert.rejects(runTask(pendingTasks.shift()), /SQLITE_IOERR/);
             mode = undefined;
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
+            assert.deepEqual(await people(), []);
             const lock = await db.select().from(importTaskState).where(eq(importTaskState.chatId, chat.id)).get();
             const progress = JSON.parse(lock.progress);
-            assert.equal(progress.cursor, 0);
-            assert.deepEqual(progress.pending, { kind: 'batch', table: 'indi', identities: [['P1'], ['P2'], ['P3'], ['P4']] });
-            await db.update(importTaskState).set({ progress: JSON.stringify({ ...progress, started: Date.now() - 60001 }) })
-                .where(eq(importTaskState.chatId, chat.id)).run();
-            const recovery = trace.at(-1);
-            assert.equal(recovery.messageId, panel.messageId);
-            await command('Параллельная запись 1960-01-01');
-            assert.match(trace.at(-1).text, /Идёт импорт/);
-            await post({ text: '/', message_thread_id: 42 });
-            const menu = trace.at(-1);
-            assert.ok(menu.markup.inline_keyboard.flat().some(button => button.callback_data === 'tree:delete'));
-            await deliver(callback, 'callback_query', { id: 'interrupted-diagnostics', from, data: 'tree:delete',
-                message: { chat, message_id: menu.messageId, message_thread_id: 42 } }, false);
-            const diagnostics = trace.at(-1);
-            assert.equal(diagnostics.filename, 'log.txt');
-            assert.equal(diagnostics.thread, 42);
-            assert.match(diagnostics.markup.inline_keyboard[0][0].callback_data, /^tree:delete:yes:/);
-            await tap(diagnostics, 0, false);
-            assert.match(trace.at(-1).text, /Древо чата занято|Идёт импорт древа/);
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
-            await tap(recovery, 0);
-            assert.deepEqual(await people(), ['Анна', 'Борис', 'Вера', 'Хвост']);
-            await command('/rm gedcom');
+            assert.equal(lock.status, 'failed');
+            assert.equal(progress.pending, null);
+            assert.match(trace.at(-1).text, /Древо очищено/);
+            assert.equal(trace.at(-1).messageId, panel.messageId);
             await command('Прежний 1940-01-01');
             for (mode of ['no-backup', 'success', 'no-apply']) {
                 panel = await offer();
@@ -1330,8 +1315,7 @@ if (process.argv[2] === '--run-bundle') {
                 else await tap(panel);
                 if (mode !== 'no-backup') await tap(panel);
                 assert.equal(trace.filter(row => row.method === 'getFileContent').length, calls + (mode === 'no-backup' ? 1 : 2));
-                if (mode === 'no-backup' || mode === 'no-apply') assert.equal((await pending()).panelId, panel.messageId);
-                else assert.equal(await pending(), null);
+                assert.equal(await pending(), null);
                 const expected = mode === 'success' ? ['Анна', 'Борис', 'Вера', 'Хвост'] : mode === 'no-backup' ? ['Прежний'] : [];
                 assert.deepEqual(await people(), expected);
             }
@@ -1565,13 +1549,13 @@ if (process.argv[2] === '--run-bundle') {
         assert.ok(trace.some(row => row.filename === 'Прежнее древо чата.ged' && trace.some(panel => panel.method === 'sendMessage'
             && panel.messageId === row.messageId && panel.text === '🧬 Резерв прежнего древа ⏳' && panel.thread === 42)));
         assert.ok(!trace.some(row => row.text === 'Импорт поставлен в очередь.'));
-        assert.ok(trace.some(row => row.text === '💥 Не удалось выложить резерв. Прежнее древо цело.'));
+        assert.ok(trace.some(row => row.text === '💥 Не удалось выложить резерв. Прежнее древо цело. Для новой попытки перешлите файл.'));
         assert.equal(trace[report].text, '✅ древо: персон 4, семей 2, детей 2');
         assert.ok(!trace.some(row => row.text?.startsWith('Импорт +')));
         assert.ok(!trace.some(row => row.method === 'editMessageText' && /\n\.{1,3}$/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /Частичный импорт|Прежнее древо очищено\.|Начало росписи сохранено/.test(row.text ?? '')));
         assert.ok(!trace.some(row => /import\.clear/.test(row.text ?? '')));
-        assert.equal(trace.filter(row => row.filename === 'log.txt').length, 1, 'Only explicit diagnostics sends a journal');
+        assert.equal(trace.filter(row => row.filename === 'log.txt').length, 0, 'Import failures do not send a journal');
     });
 
     test('built tgcloud rejects pre-upgrade import buttons without reading obsolete storage', t => {

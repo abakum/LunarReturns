@@ -7,31 +7,14 @@ import { appendGedcom, deleteGedcomBuffer, GedcomDeadline, gedcomBudget, gedcomR
     readGedcom, reserveBufferKey, sendGedcomBuffer } from './gedcom-job.js';
 import { cloudImportPanels } from './import-panel.js';
 import { advanceImportTask, importActionMarkup, importFormats, importOwner, importProgressText, importQueued,
-    importRecoveryMarkup, importRunLimit, importUnconfirmed, importWritten, logImportWriteEnd, readImportTask } from './import-task-state.js';
+    importRunLimit, importUnconfirmed, importWritten, logImportWriteEnd, readImportTask } from './import-task-state.js';
+import { clearOwnedImportTree, finishInterruptedImport, importStopped as stopped } from './import-watchdog.js';
 import { downloadDoc } from '../handlers/message.js';
 
 const names = new Map([[indi, 'indi'], [fam, 'fam'], [chil, 'chil'], [edges, 'edges']]);
 const keys = new Map([[indi, ['xref']], [fam, ['xref']], [chil, ['fam', 'indi']], [edges, ['parent', 'child']]]);
 const budgetReached = Symbol('import budget reached');
-const stopped = Symbol('import stopped');
 const now = () => Date.now();
-
-export async function clearOwnedImportTree(job, deadline, journal) {
-    const { sql, args } = importOwner(job);
-    const tables = ['focus_view', 'edges', 'chil', 'fam', 'indi'];
-    const scope = table => `chat_id=:chat${table === 'focus_view' ? " AND substr(pkey,1,10)='dateless:[' AND substr(pkey,-1)=']'" : ''}`;
-    await journal.checkpoint?.('import.clear.start');
-    for (const table of tables) {
-        guardGedcom(deadline);
-        await db.run(`DELETE FROM ${table} WHERE ${scope(table)} AND ${sql}`, { ...args, ':chat': job.chatId });
-    }
-    guardGedcom(deadline);
-    const [verified] = await db.all(`SELECT (${sql}) AS owned, (${tables.map(table =>
-        `EXISTS (SELECT 1 FROM ${table} WHERE ${scope(table)})`).join(' OR ')}) AS remaining`, { ...args, ':chat': job.chatId });
-    if (!verified?.owned) throw stopped;
-    if (verified.remaining) throw new Error('Import cleanup not confirmed');
-    await journal.checkpoint?.('import.clear.done');
-}
 
 function guardedInsert(job, table, rows, ignoreDuplicate = false) {
     const { sql, args } = importOwner(job);
@@ -112,7 +95,7 @@ export default async function runImportContinuation(input, journal) {
         job.progress = JSON.stringify(progress);
         return true;
     };
-    async function checkStop(params = {}) {
+    async function checkStop() {
         const row = await readImportTask(chatId, panelId);
         if (!row || row.status !== job.status) throw stopped;
         const progress = JSON.parse(row.progress);
@@ -123,23 +106,11 @@ export default async function runImportContinuation(input, journal) {
         }
         job.progress = row.progress;
         await settlePoint();
-        await stopOrFail('cancelled', (params.cleared ?? progress.cleared) ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.', params);
-        if (phase === 'backup') {
-            await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-            if (progress.backupPanel && !progress.reserveSending && !progress.backup && !params.backup)
-                await api.deleteMessage({ chat_id: chatId, message_id: progress.backupPanel }).catch(error => journal.error('import.backup.panel', error));
-        }
+        await stopOrFail('cancelled', 'Импорт остановлен. Прежнее древо цело.');
         throw stopped;
     }
-    async function stopOrFail(status, text, params = {}) {
-        if (!await patch({ ...indicatorState(), input: state.replacement ? null : input, ...params },
-            state.replacement ? 'needs_replacement' : status)) return;
-        finished = true;
-        const progress = JSON.parse(job.progress);
-        logImportWriteEnd(journal, status, progress);
-        try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text: state.replacement ? importUnconfirmed : text,
-            reply_markup: progress.invalid ? empty : importRecoveryMarkup(panelId, progress) }); }
-        catch (error) { journal.error('import.panel.edit', error); }
+    async function stopOrFail(status, text) {
+        finished = await finishInterruptedImport(job, status, text, journal, deadline);
     }
     let dotEdit;
     function point() {
@@ -154,7 +125,7 @@ export default async function runImportContinuation(input, journal) {
             if (!await current()) return;
             const dots = Math.min(4000, (progress.dots ?? 0) + 1);
             try { await api.editMessageText({ chat_id: chatId, message_id: panelId, text: importProgressText + '.'.repeat(dots),
-                reply_markup: importActionMarkup(panelId, attempt, true) }); }
+                reply_markup: importActionMarkup(panelId, attempt) }); }
             catch (error) { journal.error('import.panel.progress', error); claimed.noDots = true; }
             claimed.dots = dots;
         })().catch(error => journal.error('import.panel.progress', error));
@@ -165,13 +136,13 @@ export default async function runImportContinuation(input, journal) {
     }
     async function next(params, delay) {
         await settlePoint();
-        await checkStop(params);
+        await checkStop();
         let progress = { ...JSON.parse(job.progress), ...indicatorState(),
             ...params, input, step: step + 1, started: now() };
         if (state.watchdog === 1) progress = importQueued(progress, { ...input, step: progress.step }, delay ? now() + delay * 1000 : 0);
         journal.step(`import.continue step=${progress.step} phase=${progress.phase} cursor=${progress.cursor ?? 0}`);
         await journal.flush();
-        if (!await advanceImportTask(job, 'queued', progress)) { await checkStop(params); return; }
+        if (!await advanceImportTask(job, 'queued', progress)) { await checkStop(); return; }
         handedOff = true;
         try {
             await tasks.enqueue('importTree', { ...input, step: progress.step }, delay ? { delay } : undefined);
@@ -191,10 +162,7 @@ export default async function runImportContinuation(input, journal) {
         catch (error) {
             journal.error(null, error);
             await checkStop();
-            const intact = !state.cleared && phase === 'prepare';
-            const unavailable = [400, 404].includes(error?.code);
-            await stopOrFail('failed', '💥 Не удалось скачать файл.' + (intact ? ' Прежнее древо цело.' : '')
-                + (unavailable ? ' Перешлите файл.' : ''), { invalid: unavailable });
+            await stopOrFail('failed', '💥 Не удалось скачать файл. Прежнее древо цело.');
             return;
         }
         await checkStop();
@@ -202,7 +170,7 @@ export default async function runImportContinuation(input, journal) {
         const parsed = flat ? parseTree(text) : parseGedcom(text);
         if (!(flat ? parsed?.persons.length : parsed?.indis.length)) {
             journal.step('import.parse.invalid');
-            await stopOrFail('failed', '💥 Не удалось разобрать файл. Перешлите файл.', { invalid: true });
+            await stopOrFail('failed', '💥 Не удалось разобрать файл. Прежнее древо цело.');
             return;
         }
         journal.step('import.parse.done');
@@ -233,7 +201,7 @@ export default async function runImportContinuation(input, journal) {
             const row = await cloudImportPanels.match(chatId, panelId, sourceId);
             if (!row && !state.cleared || row && row.fileId !== state.source.fileId) return;
             const ready = async backup => {
-                if (!await patch({ backup })) { await checkStop({ backup }); return; }
+                if (!await patch({ backup })) { await checkStop(); return; }
                 if (backup.messageId) await journal.checkpoint('import.backup.sent');
                 await deleteGedcomBuffer(key);
                 await journal.checkpoint('import.backup.ready');
@@ -262,7 +230,7 @@ export default async function runImportContinuation(input, journal) {
                 }
                 try {
                     await api.editMessageReplyMarkup({ chat_id: chatId, message_id: backupPanel,
-                        reply_markup: importActionMarkup(panelId, attempt, true) });
+                        reply_markup: importActionMarkup(panelId, attempt) });
                     if (!await current()) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: backupPanel, reply_markup: empty });
                 } catch (error) { journal.error('import.backup.markup', error); }
                 point();
@@ -290,18 +258,13 @@ export default async function runImportContinuation(input, journal) {
                 const reserveRetryAt = sending && !timedOut && error?.code === 429 ? gedcomRetryAt(error) : 0;
                 journal.error('import.backup.upload', error);
                 if (reserveRetryAt) return await next({ reserveRetryAt, reserveSending: false }, Math.max(1, Math.ceil((reserveRetryAt - now()) / 1000)));
-                await deleteGedcomBuffer(key);
-                if (sending) await api.editMessageReplyMarkup({ chat_id: chatId, message_id: state.backupPanel, reply_markup: empty })
-                    .catch(error => journal.error('import.backup.markup', error));
-                else await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
                 return await stopOrFail('failed', timedOut ? '💥 Не удалось выложить резерв за 9 секунд. Прежнее древо цело.'
-                    : '💥 Не удалось выложить резерв. Прежнее древо цело.',
-                { backupPanel: null, reservePhase: null, reserveRetryAt: null, reserveCursor: null });
+                    : '💥 Не удалось выложить резерв. Прежнее древо цело.');
             }
             return await ready({ messageId });
         } else if (phase === 'clear') {
             if (!state.replacement && !(state.backup?.messageId > 0 || state.backup?.empty === true)) {
-                await stopOrFail('failed', '💥 Резерв не подтверждён. Прежнее древо цело.', { phase: 'backup' });
+                await stopOrFail('failed', '💥 Резерв не подтверждён. Прежнее древо цело.');
                 return;
             }
             const row = await cloudImportPanels.match(chatId, panelId, sourceId);
@@ -313,7 +276,7 @@ export default async function runImportContinuation(input, journal) {
             claimed.cleared = true;
             claimed.clearing = false;
             point();
-            await checkStop({ cleared: true, clearing: false, phase: 'write', cursor: 0 });
+            await checkStop();
             await next({ phase: 'write', cursor: 0, cleared: true, clearing: false });
         } else if (phase === 'write') {
             const source = state.source;
@@ -333,11 +296,11 @@ export default async function runImportContinuation(input, journal) {
                 && fields.every(field => sqlValue(actual[field]) === sqlValue(expected[field]));
 
             async function saveIntent(pending) {
-                await checkStop({ cursor, pending: pendingWrite });
+                await checkStop();
                 const intent = { ...JSON.parse(job.progress), ...indicatorState(), cursor, pending };
                 if (encoder.encode(JSON.stringify(intent)).length > maxBytes) throw new Error('Import write intent too large');
                 if (!await advanceImportTask(job, 'applying', intent)) {
-                    await checkStop({ cursor, pending: pendingWrite });
+                    await checkStop();
                     throw new Error('Import cursor was superseded');
                 }
                 job.progress = JSON.stringify(intent);
@@ -463,7 +426,7 @@ export default async function runImportContinuation(input, journal) {
             if (ordinal !== cursor) throw new Error('Import cursor does not match the input');
             await settlePoint();
             if (!await patch({ phase: 'report', cursor, pending: null, input: null, text: importWritten })) {
-                await checkStop({ cursor, pending: null });
+                await checkStop();
                 return;
             }
             completed = true;
@@ -482,12 +445,7 @@ export default async function runImportContinuation(input, journal) {
         journal.error(null, error);
         await journal.flush();
         await settlePoint();
-        // A failed DELETE may also have committed. Leave an unsafe clear to the watchdog.
-        if (state.watchdog === 1 && JSON.parse(job.progress).clearing) {
-            uncertain = true;
-            throw error;
-        }
-        if (!completed && !uncertain) {
+        if (!completed) {
             try { await checkStop(); }
             catch (stop) { if (stop === stopped) return; throw stop; }
         }

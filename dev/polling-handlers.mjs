@@ -110,7 +110,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return result;
             },
         }),
-        importLog: (stage, fields) => log.log('WB Chat: import ' + JSON.stringify({ stage, ...fields })),
+        importLog: (stage, fields) => log.log((platform === 'wb' ? 'WB Chat: import ' : 'Telegram local: import ')
+            + JSON.stringify({ stage, ...fields })),
         importTiming: context => createImportTiming({ platform, ...context }),
         exportTiming: context => createExportTiming({ platform, ...context }) };
     async function openExport(chat, settings, input, signal, onProgress, onSnapshot) {
@@ -585,7 +586,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             } finally { lease.release(); }
         };
         const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv, publishAttachment,
-            startImport: platform === 'wb' ? startImport : undefined, async publishBackup(chat, makeFile, caption, measure) {
+            startImport, async publishBackup(chat, makeFile, caption, measure) {
             const id = randomBytes(12).toString('hex');
             const controller = new AbortController();
             const empty = { inline_keyboard: [] };

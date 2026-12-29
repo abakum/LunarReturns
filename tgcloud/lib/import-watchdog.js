@@ -1,6 +1,5 @@
 import { api, db } from 'sdk';
-import { clearOwnedImportTree } from './import-continuation.js';
-import { reserveBufferKey } from './gedcom-job.js';
+import { guardGedcom, reserveBufferKey } from './gedcom-job.js';
 import { advanceImportTask, importCleaned, importInterrupted, importOwner, importRunLimit, importTerminalRetention,
     importUnconfirmed, importWritten } from './import-task-state.js';
 import { appendRuntimeLog } from './runtime-journal.js';
@@ -11,13 +10,39 @@ const now = () => Date.now();
 const columns = 'chat_id AS chatId, panel_id AS panelId, status, progress';
 const deadlineJson = "json_extract(progress,'$.deadline')";
 const tracked = "json_valid(progress) AND json_extract(progress,'$.watchdog')=1";
-const definitiveMissing = error => error?.code === 400 && /not (?:modified|found)|message to edit|message can.t be edited/i
+export const importStopped = Symbol('import stopped');
+const definitiveMissing = error => error?.code === 400 && /not (?:modified|found)|message to (?:edit|delete)|message can.t be edited/i
     .test(error.description ?? error.message ?? '');
 
 async function save(job, status, state) {
     if (!await advanceImportTask(job, status, state)) return false;
     job.status = status;
     job.progress = JSON.stringify(state);
+    return true;
+}
+
+export async function clearOwnedImportTree(job, deadline, journal) {
+    const { sql, args } = importOwner(job);
+    const tables = ['focus_view', 'edges', 'chil', 'fam', 'indi'];
+    const scope = table => `chat_id=:chat${table === 'focus_view' ? " AND substr(pkey,1,10)='dateless:[' AND substr(pkey,-1)=']'" : ''}`;
+    await journal.checkpoint?.('import.clear.start');
+    for (const table of tables) {
+        guardGedcom(deadline);
+        await db.run(`DELETE FROM ${table} WHERE ${scope(table)} AND ${sql}`, { ...args, ':chat': job.chatId });
+    }
+    guardGedcom(deadline);
+    const [verified] = await db.all(`SELECT (${sql}) AS owned, (${tables.map(table =>
+        `EXISTS (SELECT 1 FROM ${table} WHERE ${scope(table)})`).join(' OR ')}) AS remaining`, { ...args, ':chat': job.chatId });
+    if (!verified?.owned) throw importStopped;
+    if (verified.remaining) throw new Error('Import cleanup not confirmed');
+    await journal.checkpoint?.('import.clear.done');
+}
+
+export async function finishInterruptedImport(job, outcome, text, journal, deadline = now() + 1800) {
+    const state = JSON.parse(job.progress);
+    if (!await save(job, 'cleanup_pending', { ...state, watchdog: 1, messageId: state.messageId ?? job.panelId,
+        threadId: state.threadId ?? state.input?.threadId, outcome, failureText: text, deadline: now() + importRunLimit })) return false;
+    if (now() < deadline) await recover(job, deadline, journal);
     return true;
 }
 
@@ -45,8 +70,17 @@ async function notify(job, state, deadline, journal) {
     if (!notice || notice.status !== 'pending' || notice.at > now()) return;
     const change = updates => save(job, job.status, { ...state, notice: { ...notice, ...updates } });
     while (notice.panels.length && now() < deadline) {
+        const messageId = notice.panels[0];
         try {
-            await api.editMessageReplyMarkup({ chat_id: job.chatId, message_id: notice.panels[0], reply_markup: { inline_keyboard: [] } });
+            if (messageId === state.messageId && state.outcome) {
+                try { await api.editMessageText({ chat_id: job.chatId, message_id: messageId, text: state.text, reply_markup: { inline_keyboard: [] } }); }
+                catch (error) {
+                    if (error?.code !== 400 || !/not modified/i.test(error.description ?? error.message ?? '')) throw error;
+                }
+                notice.panelResult = true;
+            } else if (messageId === state.backupPanel && !state.reserveSending && !state.backup) {
+                await api.deleteMessage({ chat_id: job.chatId, message_id: messageId });
+            } else await api.editMessageReplyMarkup({ chat_id: job.chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } });
         } catch (error) {
             if (!definitiveMissing(error)) {
                 journal.error('watchdog.import.markup', error);
@@ -61,6 +95,7 @@ async function notify(job, state, deadline, journal) {
         if (!await change({})) return;
     }
     if (now() >= deadline) return;
+    if (notice.panelResult) { await change({ status: 'sent' }); return; }
     // Mark before sending. A hard termination after this point is indistinguishable from delivery.
     if (!await change({ status: 'sending', at: now() + importRunLimit })) return;
     const { messageId, threadId, text } = state;
@@ -81,17 +116,17 @@ async function notify(job, state, deadline, journal) {
 
 async function recover(job, deadline, journal) {
     let state = JSON.parse(job.progress);
-    if (job.status === 'cleanup_pending' || ['queued', 'preparing', 'applying'].includes(job.status)) {
+    if (job.status === 'cleanup_pending' || ['queued', 'preparing', 'applying', 'failed', 'cancelled'].includes(job.status) && !state.notice) {
         const recovered = job.status === 'cleanup_pending';
         const phase = state.phase ?? 'prepare';
         const step = state.step;
-        const destructive = phase !== 'report' && Boolean(state.mutated || state.replacement);
+        const destructive = phase !== 'report' && Boolean(state.mutated || state.cleared || state.clearing || state.phase === 'write');
         const tries = (state.cleanupTries ?? 0) + 1;
-        const panels = state.panels ?? [...new Set([state.messageId, state.backupPanel,
+        const panels = state.panels ?? [...new Set([state.backupPanel, state.messageId,
             ...(state.previousCleanup ?? []).flatMap(item => item.panels)].filter(id => id > 0))];
         state = { ...state, panels, step: step + 1, cleanupTries: tries, deadline: now() + importRunLimit };
         if (!await save(job, 'cleanup_pending', state)) return;
-        const reason = recovered ? 'retry' : 'expired';
+        const reason = recovered ? tries === 1 ? state.outcome ?? 'retry' : 'retry' : 'expired';
         const log = async result => {
             const line = `watchdog.import reason=${reason} phase=${phase} step=${step} result=${result}`;
             journal.step(line);
@@ -110,15 +145,18 @@ async function recover(job, deadline, journal) {
             await log('retry');
             return;
         }
-        const status = phase === 'report' ? 'done' : destructive && !confirmed ? 'needs_replacement' : 'failed';
-        const text = phase === 'report' ? importWritten : confirmed ? importCleaned : destructive ? importUnconfirmed : importInterrupted;
+        const status = phase === 'report' ? 'done' : !confirmed && (destructive || state.replacement) ? 'needs_replacement' : state.outcome ?? 'failed';
+        const text = phase === 'report' ? importWritten : confirmed ? importCleaned : destructive || state.replacement ? importUnconfirmed
+            : state.failureText ? `${state.failureText}${state.failureText.includes('Прежнее древо цело.') ? '' : ' Прежнее древо цело.'} Для новой попытки перешлите файл.`
+                : `${importInterrupted} Для новой попытки перешлите файл.`;
         const { sql, args } = importOwner(job);
         // Do not leave the original confirmation usable after the tombstone expires.
         await db.run(`DELETE FROM ged_import_panel WHERE chat_id=:ownerChat AND panel_id=:ownerPanel AND ${sql}`, args);
         state = { ...state, text, retainUntil: now() + importTerminalRetention, input: null, source: null, pending: null, clearing: false,
-            ...(status === 'failed' ? { phase: 'aborted', replacement: false, mutated: false } : {}),
+            ...(['failed', 'cancelled'].includes(status) ? { phase: 'aborted', replacement: false, mutated: false } : {}),
             reserveClean, notice: { status: 'pending', at: now(), panels } };
         if (!await save(job, status, state)) return;
+        journal.step(`tree.WO.${status === 'needs_replacement' ? 'retained' : 'clear'} operation=import attempt=${state.attempt ?? 0} status=${status}`);
         await log(status);
     }
     if (state.notice?.status === 'sending' && state.notice.at <= now()) {
@@ -131,6 +169,8 @@ async function recover(job, deadline, journal) {
 export async function sweepImportWatchdog(journal, deadline) {
     const rows = await db.all(`SELECT ${columns} FROM import_task_state WHERE ${tracked} AND (
         status IN ('queued','preparing','applying','cleanup_pending') AND ${deadlineJson}<=:now
+        OR status IN ('failed','cancelled') AND json_extract(progress,'$.input') IS NOT NULL
+            AND COALESCE(${deadlineJson}, json_extract(progress,'$.started')+60000, 0)<=:now
         OR json_extract(progress,'$.notice.status') IN ('pending','sending') AND json_extract(progress,'$.notice.at')<=:now
     ) ORDER BY COALESCE(json_extract(progress,'$.notice.at'),${deadlineJson}),chat_id LIMIT ${limit}`, { ':now': now() });
     for (const row of rows) {

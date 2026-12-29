@@ -44,7 +44,7 @@ export async function startImportTask(chatId, panelId, fromId, source, input) {
     const previous = JSON.parse(current?.progress ?? '{}');
     const running = working.includes(current?.status);
     const fresh = active(previous);
-    const replacement = current?.status === 'needs_replacement' || current?.status === 'cleanup_pending' && previous.deadline <= Date.now();
+    const replacement = current?.status === 'needs_replacement';
     // Old deployments could leave an applying row without any continuation state.
     if (current && (current.panelId >= panelId || !replacement && (current.status === 'cleanup_pending'
         || running && (previous.watchdog === 1 || fresh) || previous.attempt && (previous.pending || previous.clearing)))) return false;
@@ -72,19 +72,17 @@ export async function importBlocksEdit(chatId) {
     if (!job || ['closed', 'done'].includes(job.status)) return false;
     const progress = JSON.parse(job.progress);
     if (['cleanup_pending', 'needs_replacement'].includes(job.status) || progress.watchdog === 1 && working.includes(job.status)) return true;
-    // A timed-out writer can still resume from its cursor. No edits until it is resumed or replaced.
+    // Do not allow edits while an old terminal write awaits cleanup.
     if (['failed', 'cancelled'].includes(job.status)) return importNeedsRecovery(progress);
     return active(progress) || importFormats.includes(progress.v) && importNeedsRecovery(progress);
 }
 
 export async function stopPanelImport(job, state) {
     if (state.phase === 'report') return 'stale';
-    if (job.status === 'queued') return await advanceImportTask(job, state.replacement ? 'needs_replacement' : 'cancelled',
-        { ...state, ...(state.replacement ? { input: null, pending: null } : {}) }) ? 'cancelled' : 'stale';
+    if (job.status === 'queued') return 'cancelled';
     if (!['preparing', 'applying'].includes(job.status)) return 'stale';
     if (!state.watchdog && !active(state) && !state.pending && !state.clearing) {
-        if (await advanceImportTask(job, 'cancelled', state)) return 'cancelled';
-        return 'stale';
+        return 'cancelled';
     }
     if (state.stop) return 'requested';
     return await advanceImportTask(job, job.status, { ...state, stop: true }) ? 'requested' : 'stale';
@@ -118,14 +116,4 @@ export async function releaseImportTask(chatId, panelId, status) {
 }
 
 export const importProgressText = '🧬 Идёт замена древа ⏳';
-export const importActionMarkup = (panelId, attempt, running = false) => running ? { inline_keyboard: [[{ text: '❌', callback_data: `job:stop:${panelId}:${attempt}` }]] }
-    : { inline_keyboard: [[{ text: 'Нет', callback_data: `job:no:${panelId}:${attempt}` }, { text: 'Да', callback_data: `job:yes:${panelId}:${attempt}` }]] };
-
-export const canResumePanelImport = state => !state.replacement && !state.clearing && (state.phase === 'write' || Boolean(state.input && state.step > 0
-    && !(state.stop && !state.cleared)));
-export function importRecoveryMarkup(panelId, state) {
-    if (state.replacement || state.clearing) return { inline_keyboard: [] };
-    const buttons = state.pending ? [] : importActionMarkup(panelId, state.attempt).inline_keyboard[0];
-    if (!state.invalid && canResumePanelImport(state)) buttons.push({ text: 'Продолжить', callback_data: `job:resume:${panelId}:${state.attempt}` });
-    return { inline_keyboard: buttons.length ? [buttons] : [] };
-}
+export const importActionMarkup = (panelId, attempt) => ({ inline_keyboard: [[{ text: '❌', callback_data: `job:stop:${panelId}:${attempt}` }]] });

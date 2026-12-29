@@ -269,6 +269,7 @@ const wb = localSQLite ? await (await import('./polling-handlers.mjs')).openPoll
         return globalThis.__tgdev.onApi(method, params ?? {});
     },
     download: async id => {
+        if (process.env.LR_DEV_TRACE) fs.appendFileSync(process.env.LR_DEV_TRACE, JSON.stringify({ method: 'document_download', file_id: id }) + '\n');
         const bytes = globalThis.__tgdev.files?.[id];
         if (!bytes) throw new BotApiError('file not found', 400);
         return bytes;

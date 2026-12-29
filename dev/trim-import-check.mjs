@@ -63,7 +63,7 @@ assert.deepEqual(parsedGed.indis.map(p => p.name), ['FB', 'JD', 'LK']);
 assert.doesNotMatch(JSON.stringify(parsedGed), /town|note"/);
 assert.deepEqual(parsedGed.fams[0].chil, ['I3']);
 
-for (const platform of ['tg', 'vk']) {
+for (const platform of (process.argv.includes('--vk-only') ? ['vk'] : ['tg', 'vk'])) {
     const env = { ...process.env, LR_DEV_DB: path.join(tmp, platform + '.json'),
         LR_DB: path.join(tmp, platform + '.db'), LR_VKOFF: '941', LR_VK_TRACE: path.join(tmp, 'vk-trace.jsonl') };
     const commands = [];
@@ -112,8 +112,8 @@ for (const platform of ['tg', 'vk']) {
         commands[0] = '/trim1';
         commands[2] = '/' + button[1] + ' 1'; // Reject must never replace the tree.
         log = run();
-        assert.match(log, /Файл не добавлен/);
-        assert.match(log, /Событий нет|связей пока нет/);
+        assert.match(log, platform === 'vk' ? /toast: не добавлено/ : /Файл не добавлен/);
+        assert.match(log, /Событий нет|связей пока нет/i);
     }
     commands.splice(0, commands.length, flat.replaceAll('\n', '\\n'), 'Foo Bar 1960-01-01', '/trim1');
     let log = run();

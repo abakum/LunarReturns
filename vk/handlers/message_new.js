@@ -16,9 +16,9 @@ const isStart = (text, payload) => {
 module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) => {
     const {
         applyTree, bellKeyboard, computeExport, cutAndGraft, editTrigger, parseImport,
-        focusSpousePairs, getSettings, handleGedDrop, handleTxtDrop, holdAttach,
+        focusSpousePairs, getSettings, promptGedImport, handleTxtDrop, holdAttach,
         linkPairs, messagesSend, peerKeyboard, personRows, pkey,
-        recordOf, replaceWithGedcom, resolveReply, runVkExport, sendFocus,
+        recordOf, replaceImportedTree, resolveReply, runVkExport, sendFocus,
         sendExactSearchResult, sendJubileeMsg, setChatSetting, splitText, unpay,
         todayMessages, upsertPerson, vkApi, voiceLibrary, weddingRows,
     } = deps;
@@ -41,8 +41,9 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
     // сообщение может быть без текста, caption не разбираем)
     const attachments = msg.attachments || [];
     const docs = attachments.filter(a => a?.type === 'doc' && a.doc).map(a => a.doc);
-    const gedDoc = docs.find(d => /^\.?ged$/i.test(String(d.ext ?? '').trim()) || /\.ged$/i.test(String(d.title ?? '').trim()));
-    const txtDoc = docs.find(d => /\.ged\.txt$/i.test(String(d.title ?? '').trim()));
+    const isFlat = d => /\.ged\.txt$/i.test(String(d.title ?? '').trim());
+    const txtDoc = docs.find(isFlat);
+    const gedDoc = docs.find(d => !isFlat(d) && (/^\.?ged$/i.test(String(d.ext ?? '').trim()) || /\.ged$/i.test(String(d.title ?? '').trim())));
     if (attachments.length && (peerId > 2000000000 || gedDoc || txtDoc)) {
         console.log('VK: attachment received', JSON.stringify({ peer: peerId, cmid: msg.conversation_message_id,
             types: attachments.map(a => a?.type), documents: docs.map(d => ({
@@ -51,13 +52,14 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             })), import: gedDoc ? 'ged' : txtDoc ? 'ged.txt' : null }));
     }
     if (gedDoc) {
-        await handleGedDrop(peerId, gedDoc, msg.id, msg.conversation_message_id, msg.from_id);
+        await promptGedImport(peerId, gedDoc, msg.id, msg.conversation_message_id, msg.from_id);
         return;
     }
     // дроп .ged.txt-документа с родословной росписью -+= (см. handleTxtDrop);
     // голый .txt — мимо (не разбираем, ждём .ged или .ged.txt)
     if (txtDoc) {
-        await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, msg.reply_message || null, apply);
+        if (msg.reply_message) await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.reply_message, apply);
+        else await promptGedImport(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, true);
         return;
     }
     async function offerGift(textOnly = false) {
@@ -108,6 +110,12 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
 
     async function handleMessage(peerId, text, msgId, convMsgId, fromId = 0, payload = "", replyMsg = null) {
         const command = text.trim();
+        const rmGedcom = /^\/rm(?:@(\w+))?\s+gedcom$/i.exec(command);
+        if (rmGedcom) {
+            if (!rmGedcom[1] || deps.matchesBot(rmGedcom[1]))
+                await messagesSend(peerId, 'Для удаления древа откройте / → 🗑️ и подтвердите действие.', msgId, convMsgId);
+            return;
+        }
         const address = addressedExport(command);
         if (address?.bot && !deps.matchesBot(address.bot)) return;
         const originalReply = address ? null : replyMsg;
@@ -376,7 +384,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
         if (g) {
             const st = gedStats(g);
             if (st.persons || st.links) {
-                const r = await replaceWithGedcom(peerId, g, { userId: fromId, msgId, convMsgId, apply });
+                const r = await replaceImportedTree(peerId, g, false, { userId: fromId, msgId, convMsgId, apply });
                 for (const part of splitText(r.head)) await messagesSend(peerId, part, msgId, convMsgId);
                 return;
             }

@@ -39,7 +39,7 @@ function run(platform, name, commands, extra = {}, options = []) {
     assert.doesNotMatch(log, /ERROR:|TypeError|ReferenceError/);
     return { log, calls: fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse) : [] };
 }
-const vkCommands = [pack.replaceAll('\n', '\\n'), '/', '/4 2', '/4 2', '/4 3', '/links', '/csv'];
+const vkCommands = [pack.replaceAll('\n', '\\n'), '/', '/4 3', '/4 4', '/links', '/csv'];
 const tgCommands = [pack.replaceAll('\n', '\\n'), '/', '/4 3', '/4 4', '/links', '/csv'];
 const contentsOf = body => body.slice(body.indexOf('\r\n\r\n') + 4, body.lastIndexOf('\r\n--'));
 for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], ['csv-fail', { LR_CSV_FAIL: '1' }]]) {
@@ -72,7 +72,7 @@ for (const platform of ['vk', 'tg']) {
     assert.deepEqual(platform === 'vk' ? calls.filter(c => c.method === 'upload').map(c => /\.ged\.(txt|csv)"/.exec(c.body)?.[1])
         : Array.from(switched.matchAll(/(?:sendDocument|editMessageMedia): Древо чата\.ged\.(txt|csv)/g), m => m[1]),
     ['txt', 'txt', 'csv'], switched);
-    const { log } = run(platform, platform + '-empty', ['/', ...(platform === 'vk' ? ['/2 2', '/2 2', '/2 3'] : ['/2 3', '/2 4']), '/links', '/csv']);
+    const { log } = run(platform, platform + '-empty', ['/', '/2 3', '/2 4', '/links', '/csv']);
     assert.match(log, /древо пусто|связей пока нет/i);
     assert.doesNotMatch(log, /вложение|sendDocument:|editMessageMedia:/);
 }
@@ -93,21 +93,21 @@ for (const ext of ['txt', 'csv']) {
 }
 {
     const tree = pack + '\n---Внук 2001-01-01\n-Посторонний 1980-01-01';
-    const { calls, log } = run('vk', 'focus-exports', [tree.replaceAll('\n', '\\n'), 'Отец 1950-01-01', '>4 /',
-        '/6 1', '/6 5', '/6 1', '/6 5', '/6 3', '/6 1', '/6 2', '/6 3', '>6 /csv', '>6 /gedcom1', '>2 /csv']);
-    assert.match(log, /2 Отец 1950-01-01\n\s*\n\s*♑/);
+    const { calls, log } = run('vk', 'focus-exports', [tree.replaceAll('\n', '\\n'), 'Отец 1950-01-01', '/4 3', '>4 /',
+        '/6 2', '/6 6', '/6 2', '/6 1', '/6 3', '>6 /csv', '>6 /gedcom1', '>2 /csv']);
+    assert.match(log, /toast: подробно/i);
+    assert.match(log, /2 Отец 1950-01-01\n\s+Отец 1950-01-01[\s\S]*Внук 2001-01-01 внук/);
     assert.match(log, /1 Отец 1950-01-01\n\s*-Отец[\s\S]*---Внук 2001-01-01/);
     assert.match(log, /Не удалось найти цитируемую запись/);
     const files = calls.filter(c => c.method === 'upload').map(c => contentsOf(c.body));
-    assert.equal(files.length, 4, log);
+    assert.equal(files.length, 3, log);
     assert.equal(files[0], files[2]);
-    assert.equal(files[1], files[3]);
-    assert.match(files[0], /Внук/);
-    assert.doesNotMatch(files[0], /Посторонний/);
-    assert.doesNotMatch(files[1], /Внук|Посторонний/);
+    assert.match(files[1], /Внук/);
+    assert.doesNotMatch(files[1], /Посторонний/);
+    assert.doesNotMatch(files[0], /Внук|Посторонний/);
 }
 {
-    const { calls, log } = run('vk', 'cancel-html', [pack.replaceAll('\n', '\\n'), '/', '/4 2', '/4 4'],
+    const { calls, log } = run('vk', 'cancel-html', [pack.replaceAll('\n', '\\n'), '/', '/4 5'],
         { LR_PARITY_EXPORT_CANCEL: '1' }, ['--long-poll']);
     assert.ok(calls.some(c => c.method === 'export_aborted'), log);
     assert.ok(calls.some(c => c.method === 'messages.sendMessageEventAnswer' && c.params.event_id === 'parity-export-cancel'

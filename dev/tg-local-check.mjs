@@ -26,16 +26,17 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     t.after(() => { if (previous === undefined) delete process.env.TG_TOKEN; else process.env.TG_TOKEN = previous; });
 
     const replies = [], offsets = [], warnings = [], logs = [];
+    let fileReads = 0;
     const ok = result => Response.json({ ok: true, result });
     const message = (update_id, chatId, text) => ({ update_id, message: { message_id: update_id,
         chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
     const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
         message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
-    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false } = {}) => {
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false, rejectPanel } = {}) => {
         const stop = new AbortController();
         let batch = updates;
         const mock = async (url, options) => {
-            if (document && url.includes('/file/')) return new Response(document);
+            if (document && url.includes('/file/')) { fileReads++; return new Response(document); }
             const method = url.split('/').at(-1);
             const body = options.body instanceof FormData ? Object.fromEntries(options.body) : JSON.parse(options.body);
             if (method === 'getMe') return ok({ id: botId, username: 'test_bot' });
@@ -61,7 +62,9 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
             }
             replies.push([method, body]);
             await onReply?.(method, body, options.signal);
-            return ok({ message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
+            if (method === 'sendMessage' && rejectPanel && body.text.includes(rejectPanel))
+                return Response.json({ ok: false, error_code: 403, description: 'Panel refused' }, { status: 403 });
+            return ok(method === 'deleteMessage' ? true : { message_id: method === 'editMessageMedia' ? Number(body.message_id) : 100 + replies.length });
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
@@ -170,26 +173,44 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     assert.match(await doc.file.text(), /0 HEAD/);
 
     const prompt = Promise.withResolvers(), publishing = Promise.withResolvers(), other = Promise.withResolvers();
+    const ged = '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR';
+    const drop = (id, file_name) => ({ update_id: id, message: { ...message(id, 11, undefined).message,
+        message_thread_id: 42, document: { file_id: 'file', file_name } } });
+    const beforeImport = replies.length;
+    await run({ updates: [drop(28, 'tree.ged'), drop(29, 'tree.ged.txt')], document: ged });
+    const prompts = replies.map(([method, args], i) => ({ method, args, id: 101 + i }))
+        .slice(beforeImport).filter(({ method, args }) => method === 'sendMessage' && /Заменить/.test(args.text));
+    assert.deepEqual(prompts.map(({ args }) => args.reply_markup.inline_keyboard[0].map(b => b.callback_data)),
+        [['doc:no:28', 'doc:yes:28'], ['doc:no:29', 'doc:yes:29']]);
+    assert.ok(prompts.every(({ args }) => args.message_thread_id === 42 && !args.text.includes('персон')));
+    assert.equal(fileReads, 0);
+    const panelTap = (id, panel, button) => tap(id, panel.args.reply_markup.inline_keyboard[0][button].callback_data, panel.id);
+    await run({ updates: [panelTap(30, prompts[0], 1), panelTap(31, prompts[1], 0)], document: ged });
+    assert.equal(fileReads, 0, 'Stale Yes and current No do not download');
+    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === '30' && /устарел/.test(args.text)));
+    assert.ok(replies.some(([method, args]) => method === 'deleteMessage' && args.message_id === prompts[1].id));
+
     const order = [];
-    await run({ updates: [{ update_id: 28, message: { ...message(28, 11, undefined).message,
-        document: { file_id: 'file', file_name: 'tree.ged' } } }],
-    document: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR',
+    await run({ updates: [drop(32, 'tree.ged')], document: ged,
     async next(offset) {
-        if (offset === 29) return [{ update_id: 29, callback_query: await prompt.promise }];
-        if (offset === 30) { await publishing.promise; return [message(30, 11, 'После 2000-01-07'), message(31, 22, '/')]; }
+        if (offset === 33) return [{ update_id: 33, callback_query: await prompt.promise }];
+        if (offset === 34) { await publishing.promise; return [message(34, 11, 'После 2000-01-07'), message(35, 22, '/')]; }
     }, async onReply(method, body) {
-        if (method === 'sendMessage' && body.text.startsWith('🧬 Файл')) prompt.resolve({ id: 'replace', from: { id: 11 },
-            data: body.reply_markup.inline_keyboard[0][1].callback_data,
-            message: { message_id: 100 + replies.length, chat: { id: 11, type: 'private' } } });
+        if (method === 'sendMessage' && body.text.startsWith('🧬 Файл')) {
+            assert.equal(fileReads, 0, 'Opening the import panel does not download');
+            prompt.resolve({ id: 'replace', from: { id: 11 }, data: body.reply_markup.inline_keyboard[0][1].callback_data,
+                message: { message_id: 100 + replies.length, chat: { id: 11, type: 'private' }, message_thread_id: 42 } });
+        }
         if (method === 'editMessageMedia') { publishing.resolve(); await other.promise; }
         if (method === 'sendMessage' && body.chat_id === 22) { order.push('other chat'); other.resolve(); }
         if (method === 'editMessageText' && body.text.startsWith('✅')) order.push('replacement');
         if (method === 'sendMessage' && body.text.startsWith('После')) order.push('same chat');
     } });
     assert.deepEqual(order, ['other chat', 'replacement', 'same chat']);
+    assert.equal(fileReads, 1);
 
-    await run({ updates: [message(32, 33, 'Анна 1970-01-07')] });
-    const scenario = pollingRuntimeScenario({ chat: 33, otherChat: 22, user: 33, firstId: 33, message,
+    await run({ updates: [message(36, 33, 'Анна 1970-01-07')] });
+    const scenario = pollingRuntimeScenario({ chat: 33, otherChat: 22, user: 33, firstId: 37, message,
         messageId: () => 100 + replies.length,
         contents: '0 HEAD\n0 @I1@ INDI\n1 NAME Импорт\n1 BIRT\n2 DATE 1 JAN 2000\n0 TRLR',
         people: () => {
@@ -200,6 +221,31 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     });
     await run(scenario);
     await scenario.verify();
+
+    const beforeRetry = fileReads, retryStart = replies.length;
+    await run({ updates: [drop(900, 'retry.ged')], document: ged });
+    const retryIndex = replies.findIndex(([method, args], i) => i >= retryStart && method === 'sendMessage' && args.text.includes('retry.ged'));
+    assert.equal(fileReads, beforeRetry);
+    const confirm = id => tap(id, 'doc:yes:900', 101 + retryIndex);
+    await run({ updates: [confirm(901)], document: 'not a GEDCOM' });
+    assert.equal(fileReads, beforeRetry + 1);
+    const dbAfterError = new DatabaseSync(file, { readOnly: true });
+    try {
+        assert.equal(dbAfterError.prepare('SELECT source FROM lr_import_panel WHERE chat=11').get().source, 900);
+        assert.deepEqual(dbAfterError.prepare('SELECT name FROM indi WHERE chat=11 ORDER BY name').all().map(row => row.name), ['Импорт', 'После']);
+    } finally { dbAfterError.close(); }
+    await run({ updates: [confirm(902), confirm(903)], document: ged });
+    assert.equal(fileReads, beforeRetry + 2, 'Retry downloads once; repeat does not download');
+    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === '903' && /устарел/.test(args.text)));
+    const beforePanelFailure = replies.length;
+    const known = fileReads;
+    await run({ updates: [drop(904, 'keep.ged'), drop(905, 'rejected.ged')], document: ged, rejectPanel: 'rejected.ged' });
+    const keepIndex = replies.findIndex(([method, args], i) => i >= beforePanelFailure && method === 'sendMessage' && args.text.includes('keep.ged'));
+    assert.ok(replies.slice(beforePanelFailure).some(([method, args]) => method === 'sendMessage'
+        && args.message_thread_id === 42 && /Не удалось сохранить заявку/.test(args.text)));
+    await run({ updates: [tap(906, 'doc:no:904', 101 + keepIndex)], document: ged });
+    assert.equal(fileReads, known);
+    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === '906' && /не добавлено/.test(args.text)));
 
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-28T06:00:00Z') });
     const db = new DatabaseSync(file);

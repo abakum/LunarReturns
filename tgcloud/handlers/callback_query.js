@@ -27,9 +27,9 @@ import { cloudImportPanels } from '../lib/import-panel.js';
 import { queueGedcomExport, stopGedcomExport } from '../tasks/exportGedcom.js';
 import { cancelFileExport, queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
-import { deleteGedcomBuffer, reserveBufferKey } from '../lib/gedcom-job.js';
-import { advanceImportTask, cancelImportTask, canResumePanelImport, importActionMarkup, importBlocksEdit, importProgressText, importQueued, importRecoveryMarkup, importUnconfirmed,
-    importNeedsRecovery, importTaskStatus, logImportWriteEnd, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
+import { cancelImportTask, importActionMarkup, importBlocksEdit, importProgressText,
+    importTaskStatus, readImportTask, startImportTask, stopPanelImport } from '../lib/import-task-state.js';
+import { finishInterruptedImport } from '../lib/import-watchdog.js';
 
 const exportTap = /^(foc:)?export:(gedcom|html|epub|pdf|links|csv|bell)$/;
 const treeDeleteTap = /^tree:delete:(yes|no):([a-z0-9]{1,40})$/;
@@ -201,7 +201,7 @@ export async function handleCallback(cq, ctx, journal) {
     async function queueImport(input, state, reset = false) {
         const { panelId, attempt } = input;
         try {
-            try { await updateImportPanel(panelId, importProgressText + '.'.repeat(state.dots ?? 0), importActionMarkup(panelId, attempt, true)); }
+            try { await updateImportPanel(panelId, importProgressText + '.'.repeat(state.dots ?? 0), importActionMarkup(panelId, attempt)); }
             catch (error) { if (!/not modified/i.test(error?.description ?? error?.message ?? '')) throw error; }
             journal.step('import.task.enqueue');
             await journal.flush(reset && !state.replacement);
@@ -213,76 +213,33 @@ export async function handleCallback(cq, ctx, journal) {
             if (!job || job.status !== 'queued') return;
             const saved = JSON.parse(job.progress);
             if (saved.attempt !== attempt || saved.step !== input.step) return;
-            const status = saved.replacement ? 'needs_replacement' : 'failed';
-            if (!await advanceImportTask(job, status, { ...saved, input: saved.replacement ? null : input })) return;
-            logImportWriteEnd(journal, status, saved);
-            await updateImportPanel(panelId, saved.replacement ? importUnconfirmed : '💥 Не удалось поставить импорт в очередь.',
-                importRecoveryMarkup(panelId, { ...saved, input }));
+            await finishInterruptedImport(job, 'failed', '💥 Не удалось поставить импорт в очередь. Прежнее древо цело.', journal);
         }
     }
     if (panelAction) {
         const [, action, panel, id] = panelAction;
+        if (action !== 'stop') { await answer('Запрос устарел. Перешлите файл.'); return; }
         const panelId = Number(panel), attempt = Number(id);
-        const job = await readImportTask(chatId, panelId);
-        const state = JSON.parse(job?.progress ?? '{}');
+        let job = await readImportTask(chatId, panelId);
+        let state = JSON.parse(job?.progress ?? '{}');
         if (!job || state.attempt !== attempt || cq.message.message_id !== panelId && cq.message.message_id !== state.backupPanel
-            || job.fromId !== cq.from?.id && (action !== 'stop' || !await chatAdmin(cq.message.chat, cq.from?.id, journal))) {
+            || job.fromId !== cq.from?.id && !await chatAdmin(cq.message.chat, cq.from?.id, journal)) {
             await answer('Кнопка недоступна');
             return;
         }
-        if (action === 'stop') {
-            const status = await stopPanelImport(job, state);
-            await answer(status === 'cancelled' ? 'импорт остановлен' : status === 'requested' ? 'остановка запрошена' : 'запрос устарел или недоступен');
-            if (status === 'cancelled') {
-                logImportWriteEnd(journal, 'cancelled', state);
-                if (state.reservePhase && !state.backup) {
-                    await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-                    if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
-                }
-                await updateImportPanel(panelId, state.replacement ? importUnconfirmed : state.cleared ? 'Импорт остановлен. Записанные строки сохранены.' : 'Импорт остановлен. Прежнее древо цело.',
-                    importRecoveryMarkup(panelId, { ...state, stop: true }));
-            }
-            return;
+        let status = await stopPanelImport(job, state);
+        if (status === 'stale' && ['preparing', 'applying'].includes(job.status)) {
+            job = await readImportTask(chatId, panelId);
+            state = JSON.parse(job?.progress ?? '{}');
+            if (state.attempt === attempt) status = await stopPanelImport(job, state);
         }
-        if (!['failed', 'cancelled'].includes(job.status) || state.invalid && action !== 'no' || !state.input || state.clearing || state.pending && action !== 'resume'
-            || action === 'resume' && (job.status === 'cancelled' && !state.cleared || !canResumePanelImport(state))) {
-            await answer('запрос устарел или недоступен');
-            return;
+        await answer(status === 'stale' ? 'запрос устарел или недоступен' : 'остановка запрошена');
+        if (status === 'cancelled' && !await finishInterruptedImport(job, 'cancelled', 'Импорт остановлен. Прежнее древо цело.', journal)) {
+            const current = await readImportTask(chatId, panelId);
+            const progress = JSON.parse(current?.progress ?? '{}');
+            if (progress.attempt === attempt && await stopPanelImport(current, progress) === 'cancelled')
+                await finishInterruptedImport(current, 'cancelled', 'Импорт остановлен. Прежнее древо цело.', journal);
         }
-        if (action === 'no') {
-            if (!await advanceImportTask(job, 'closed', { ...state, pending: null })) { await answer('запрос устарел или недоступен'); return; }
-            if (importNeedsRecovery(state)) journal.step(`tree.WO.clear operation=import attempt=${attempt} status=closed`);
-            await cloudImportPanels.remove(chatId, panelId, state.input.sourceId);
-            await answer('не добавлено');
-            if (state.reservePhase && !state.backup) {
-                await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-                if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
-            }
-            await updateImportPanel(panelId, 'Импорт закрыт.', { inline_keyboard: [] });
-            return;
-        }
-        const input = { ...state.input, attempt: action === 'yes' ? attempt + 1 : attempt, step: action === 'yes' ? 0 : state.step + 1 };
-        if (action === 'resume' && state.phase === 'backup' && !state.cleared && Date.now() - state.started >= 3600000) {
-            await answer('Срок резерва истёк. Нажмите «Да» для новой попытки.');
-            return;
-        }
-        if (state.reserveRetryAt > Date.now()) {
-            await answer(`Повторите через ${Math.ceil((state.reserveRetryAt - Date.now()) / 1000)} с`);
-            return;
-        }
-        let progress = { ...state, attempt: input.attempt, input, step: input.step, started: Date.now(), stop: false,
-            ...(action === 'yes' ? { phase: 'prepare', cursor: 0, dots: 0, lastDot: 0, noDots: false,
-                backup: state.cleared ? state.backup : undefined, backupPanel: undefined, reservePhase: undefined,
-                 reserveRetryAt: undefined, reserveCursor: undefined, reserveSending: undefined, input } : {}) };
-        if (state.watchdog === 1) progress = importQueued(progress, input);
-        if (!await advanceImportTask(job, 'queued', progress)) { await answer('запрос устарел или недоступен'); return; }
-        journal.step(`tree.WO.set operation=import attempt=${input.attempt}`);
-        await answer(action === 'yes' ? 'идёт замена древа…' : 'продолжаю импорт…');
-        if (action === 'yes' && state.reservePhase && !state.backup) {
-            await deleteGedcomBuffer(reserveBufferKey(chatId, panelId, attempt));
-            if (state.backupPanel && !state.reserveSending) await api.deleteMessage({ chat_id: chatId, message_id: state.backupPanel }).catch(error => journal.error('import.backup.panel', error));
-        }
-        await queueImport(input, progress, action === 'yes');
         return;
     }
     const stopImport = !ctx?.local && /^import:stop:([1-9]\d*)$/.exec(data);
@@ -856,7 +813,7 @@ export async function handleCallback(cq, ctx, journal) {
     // (в группе — только отправивший файл)
     const importAction = /^ged:(rep|bak|ign)(?::([a-f0-9]{24}))?$/.exec(data);
     const local = ctx?.local;
-    const deferred = (!local || local.platform === 'wb') && /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
+    const deferred = /^doc:(yes|no):([1-9][0-9]*)$/.exec(data);
     if (importAction || deferred) {
         const emptyMarkup = { inline_keyboard: [] };
         const [, action, id] = importAction || [null, deferred[1] === 'yes' ? 'rep' : 'ign', deferred[2]];

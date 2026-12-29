@@ -14,17 +14,18 @@ const legacyExports = new Map([['bell', 'bell'], ['tree', 'gedcom'], ['flat', 'l
 
 module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     const {
-        GED_TTL, cancelDnaExport, answerEvent, applyTree, computeExport, exportFocused, parseImport,
-        clearChatTree, deleteByCmid, deleteEventCascade, editOrigin,
+        GED_TTL, cancelDnaExport, answerEvent, computeExport, exportFocused, parseImport,
+        deleteByCmid, deleteImportPanel, deleteEventCascade, editOrigin,
         focusHead, focusKeyboard, focusLabel, focusSpousePairs,
-        gedImports, getSettings, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend, sq,
-        peerKeyboard, pkey, relKeyboard, replaceWithGedcom,
-        runVkExport, vkExportLabel, sendTreeBackup, setChatSetting,
+        gedImports, gedImportPanels, gedImportKeyboard, readGedImport, getSettings, isChatAdmin, jubileeKeyboard, jubileeText, linkPairs, messagesSend, sq,
+        peerKeyboard, pkey, relKeyboard, replaceImportedTree,
+        runVkExport, vkExportLabel, setChatSetting,
         splitText, unpay, vkApi, vkUploadDoc,
     } = deps;
     let p = unpay(o.payload);
     const card = cards.decodeCard(p?.card);
     const answer = text => answerEvent(o.event_id || o.id, o.user_id, peerId, text);
+    const personalCalendar = Number.isSafeInteger(peerId) && peerId > 0 && peerId < 2000000000 && o.user_id === peerId;
     const legacyBell = p?.card === undefined && p?.c === 'foc:bell';
     let selected;
     if (legacyBell) {
@@ -158,15 +159,19 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         if (typeof globalFormat !== 'string' || !Object.hasOwn(vkExportLabel, globalFormat))
             return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
         await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[globalFormat] + ' Готовлю');
-        return runVkExport(peerId, globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id, action === 'export') });
+        return runVkExport(peerId, globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id) });
     }
-    if (action === 'menu:exports' || action === 'menu:main') {
-        if (peerId >= 2000000000) return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
-        const formats = action === 'menu:exports';
+    if (['menu:calendar', 'menu:exports', 'menu:main'].includes(action)) {
+        if (!personalCalendar) return answer('Календарь доступен только в личном чате');
+        const calendar = action === 'menu:calendar';
         const job = cancelDnaExport(peerId, cmid);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, formats ? 'Форматы выгрузки' : 'Главное меню');
+        await answer(calendar ? 'Календари' : 'Главное меню');
         await job?.progressTail;
-        return editOrigin(o, formats ? 'Форматы выгрузки' : helpText(getSettings(peerId)), await peerKeyboard(peerId, o.user_id, formats));
+        const keyboard = calendar ? relKeyboard(peerId) : await peerKeyboard(peerId, o.user_id);
+        if (action !== 'menu:exports') return editKeyboard(vkApi, peerId, cmid, keyboard);
+        const current = await deps.cmidText(peerId, cmid);
+        const help = current?.startsWith('Отправьте событие') ? current : helpText(getSettings(peerId));
+        return editOrigin(o, help, keyboard);
     }
     const focusFormat = action === 'foc:export' ? p.f : typeof action === 'string' && action.startsWith('foc:') ? legacyExports.get(action.slice(4)) : null;
     if (focusFormat || action === 'foc:export' || ['foc', 'foc:formats', 'foc:main'].includes(action) || card?.focus && ['det', 'mon'].includes(action)) {
@@ -177,9 +182,8 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         }
         const key = pkey(rec);
         const detail = action === 'det' || action !== 'mon' && card?.detail === true;
-        const formats = action === 'foc:formats' || action !== 'foc:main' && card?.formats === true;
         const makeKeyboard = (radius, depth) => card?.focus
-            ? focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats)
+            ? focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail)
             : jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes('+'), rec, radius);
         if (focusFormat === 'bell') {
             await answer(vkExportLabel.bell + ' Готовлю');
@@ -199,11 +203,11 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         }
         const job = cancelDnaExport(peerId, cmid);
         await answerEvent(o.event_id || o.id, o.user_id, peerId,
-            { det: 'Подробно', mon: 'Сжато', 'foc:formats': 'Форматы выгрузки' }[action] ?? focusLabel(radius));
+            { det: 'Подробно', mon: 'Сжато' }[action] ?? focusLabel(radius));
         await job?.progressTail;
         const head = focusHead(key, radius, rec.dd, rec.dabt);
         const text = detail ? head + '\n\n' + jubileeText(rec, '', true).split('\n').slice(1).join('\n') : head;
-        return editOrigin(o, text, await focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail, formats));
+        return editOrigin(o, text, await focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail));
     }
     if (['det', 'mon', 'del1'].includes(action)) await cancelDnaExport(peerId, cmid)?.progressTail;
     // кнопки сообщения-юбилея: 👎 — удалить событие, 👀/🌙 — тоггл
@@ -241,90 +245,105 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     console.log("event:", payload, "peer", peerId);
     if (staleDelete.test(payload) || ['tree:delete', 'tree:delete:yes', 'tree:delete:no'].includes(payload))
         return handleTreeDelete(o, deps, peerId, payload, p?.id, apply);
-    if (!["ged:rep", "ged:bak", "ged:ign"].includes(payload) && !payload?.startsWith("rel:")) {
+    const deferred = payload === 'doc:yes' || payload === 'doc:no';
+    const legacy = payload === 'ged:rep' || payload === 'ged:bak' || payload === 'ged:ign';
+    if (!deferred && !legacy && !payload?.startsWith('rel:')) {
         await answerEvent(o.event_id || o.id, o.user_id, peerId, "неизвестная кнопка");
         return;
     }
     // «Нет / Да» на дроп: замена с резервом или отказ.
     // ged:bak остаётся для уже отправленных подтверждений живого дропа.
     // (в группе — только отправивший файл)
-    if (payload === "ged:rep" || payload === "ged:bak" || payload === "ged:ign") {
+    if (deferred || legacy) {
         const emptyKeyboard = JSON.stringify({ inline: true, buttons: [] });
-        const imports = gedImports();
-        const pend = typeof p?.id === 'string' && imports.match(peerId, p.id, o.conversation_message_id, o.user_id, GED_TTL);
-        if (!pend) {
-            console.log('кнопка: запрос устарел или недоступен', JSON.stringify({ action: payload,
-                request: typeof p?.id === 'string' ? p.id : null, prompt_cmid: o.conversation_message_id ?? null, peer: peerId }));
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, 'запрос устарел или недоступен');
+        const panel = o.conversation_message_id;
+        const source = p?.source;
+        const store = deferred ? gedImportPanels() : gedImports();
+        const stale = 'запрос устарел или недоступен';
+        if (!Number.isSafeInteger(panel) || panel <= 0 || !Number.isSafeInteger(o.user_id) || o.user_id <= 0)
+            return answer(stale);
+        const pending = deferred ? Number.isSafeInteger(source) && source > 0 && source < panel && store.match(peerId, panel, source)
+            : typeof p?.id === 'string' && store.match(peerId, p.id, panel, o.user_id, GED_TTL);
+        if (!pending) return answer(stale);
+        if (deferred && peerId > 2000000000 && pending.fromId !== o.user_id) return answer('только отправивший файл');
+
+        const name = deferred ? pending.fileName : pending.name;
+        const consume = () => deferred ? store.remove(peerId, panel) : store.consume(peerId, p.id);
+        if (payload === 'doc:no' || payload === 'ged:ign') {
+            await answer('не добавлено');
+            if (!(apply ? apply(consume, Boolean) : consume())) return;
+            const removed = deferred && await deleteImportPanel(peerId, panel);
+            if (removed !== 'deleted' && removed !== 'missing') await editOrigin(o, 'Файл не добавлен: ' + name, emptyKeyboard);
             return;
         }
-        // тост сразу: event_id у ВК живёт секунды, а замена большого древа
-        // идёт дольше — поздний answerEvent ВК отвергает (100 invalid
-        // event_id), и «вращение» висит на кнопке до конца работы
-        if (payload === "ged:ign") {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, 'не добавлено');
-            imports.consume(peerId, p.id);
-            await editOrigin(o, "Файл не добавлен: " + pend.name, emptyKeyboard);
-            return;
-        }
-        const { measure, finish } = createImportTiming({ platform: 'vk', chat: peerId, request: p.id, file: pend.name });
-        let status = 'error';
-        try {
-        await measure('ack', () => answerEvent(o.event_id || o.id, o.user_id, peerId, 'идёт замена древа…'));
-        await measure('progress', () => editOrigin(o, "Идёт замена древа: " + pend.name, emptyKeyboard));
-        const origin = { userId: pend.fromId, convMsgId: o.conversation_message_id, apply };
-        const transaction = apply ?? (run => inboxTransaction(sq(), run));
-        // роспись .ged.txt: ЗАМЕНА древа чата (с резервом — прежнее древо файлом)
-        if (/\.ged\.txt$/i.test(pend.name)) {
-            const tree = await measure('parse', () => parseImport(peerId, 'parse_flat', pend.text), Boolean);
-            if (getSettings(peerId).trim) trimImport(tree);
-            const backupError = await measure('backup_total', () => sendTreeBackup(peerId, origin, measure), error => !error);
-            if (backupError) return await measure('report', () => editOrigin(o, backupError, emptyKeyboard));
-            let rep;
-            try { rep = await measure('transaction', () => transaction(() => {
-                if (!imports.consume(peerId, p.id)) throw new Error('Import request superseded');
-                clearChatTree(peerId);
-                return applyTree(peerId, tree, true);
-            })); } catch (error) {
-                console.error('flat replacement:', error.message);
-                await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее древо сохранено.', emptyKeyboard));
-                return;
-            }
-            status = 'ok';
-            const parts = splitText(treeReport(rep));
-            await measure('report', async () => {
-                await editOrigin(o, parts[0], emptyKeyboard);
-                for (const part of parts.slice(1)) await messagesSend(peerId, part);
-            });
-            console.log("txt replace:", rep.persons, "персон,", rep.links, "детей, peer", peerId);
-            return;
-        }
-        const g = await measure('parse', () => parseImport(peerId, 'parse_gedcom', pend.text), Boolean);
-        if (!g) {
-            await editOrigin(o, "Файл не добавлен: " + pend.name + " (ждём GEDCOM в UTF-8)", emptyKeyboard);
-            return;
-        }
-        let r;
-        try { r = await replaceWithGedcom(peerId, getSettings(peerId).trim ? trimImport(g) : g, origin, p.id, measure); }
-        catch (error) {
-            console.error('GEDCOM replacement:', error.message);
-            await measure('report', () => editOrigin(o, '💥 Не удалось заменить древо; прежнее древо сохранено.', emptyKeyboard));
-            return;
-        }
-        status = r.ok ? 'ok' : 'error';
-        const parts = splitText(r.head);
-        await measure('report', async () => {
-            await editOrigin(o, parts[0], emptyKeyboard);
+        const { measure, finish } = createImportTiming({ platform: 'vk', chat: peerId, request: deferred ? source : p.id, file: name });
+        const retryKeyboard = deferred ? gedImportKeyboard(source) : emptyKeyboard;
+        const attempt = deps.startImportAttempt(peerId, panel, o.user_id);
+        const { signal } = attempt;
+        const updatePanel = (text, keyboard) => deferred && keyboard === retryKeyboard
+            ? editOrigin(o, text, keyboard, text) : editOrigin(o, text, keyboard);
+        const report = (text, keyboard = retryKeyboard) => measure('report', async () => {
+            attempt.close();
+            const parts = splitText(text);
+            await updatePanel(parts[0], keyboard);
             for (const part of parts.slice(1)) await messagesSend(peerId, part);
         });
-        console.log("ged replace:", r.head, "peer", peerId);
+        const cancelled = async () => {
+            attempt.close();
+            status = 'cancelled';
+            if (apply) apply(consume, Boolean); else consume();
+            await report('Замена отменена, прежнее древо цело. Для новой попытки перешлите файл.', emptyKeyboard);
+        };
+        let status = 'error';
+        try {
+            // VK event IDs expire before large downloads or replacements complete.
+            await measure('ack', () => answer('идёт замена древа…'));
+            const progress = 'Идёт замена древа: ' + name;
+            const ready = await measure('progress', () => editOrigin(o, progress, attempt.keyboard,
+                'Не удалось обновить панель импорта. Прежнее древо цело.'), Boolean);
+            if (!ready) return;
+            signal.throwIfAborted();
+            const flat = /\.ged\.txt$/i.test(name);
+            let text = pending.text;
+            if (deferred) {
+                try { text = await measure('download', () => readGedImport(peerId, source, pending, flat, signal)); }
+                catch (error) {
+                    signal.throwIfAborted();
+                    console.error('VK import download:', error.vkCode ?? error.httpStatus ?? error.name);
+                    return await report('💥 Не удалось скачать файл. Прежнее древо цело.');
+                }
+            }
+            let tree;
+            try { tree = await measure('parse', () => parseImport(peerId, flat ? 'parse_flat' : 'parse_gedcom', text, signal),
+                result => Boolean(result && (!deferred || (flat ? result.persons : result.indis).length))); }
+            catch (error) {
+                if (deps.isWorkerCancelled(error)) throw error;
+                console.error('VK import parse:', error.message);
+            }
+            if (!tree || deferred && !(flat ? tree.persons : tree.indis).length)
+                return await report('💥 Не удалось разобрать файл. Прежнее древо цело.');
+            if (getSettings(peerId).trim) trimImport(tree);
+            const origin = { userId: o.user_id, convMsgId: panel, apply, signal };
+            let result;
+            try { result = await replaceImportedTree(peerId, tree, flat, origin, consume, measure); }
+            catch (error) {
+                if (deps.isWorkerCancelled(error)) throw error;
+                console.error('VK import replacement:', error.message);
+                return await report('💥 Не удалось заменить древо; прежнее древо сохранено.');
+            }
+            if (signal.aborted || result.cancelled) return await cancelled();
+            status = result.ok ? 'ok' : 'error';
+            await report(result.head, result.ok ? emptyKeyboard : retryKeyboard);
+            console.log(flat ? 'txt replace:' : 'ged replace:', result.head, 'peer', peerId);
         } catch (error) {
-            if (status !== 'ok') throw error;
-            console.error('Импорт завершён, но не удалось отправить итог:', error.message);
-        } finally { finish(status); }
+            if (deps.isWorkerCancelled(error)) return await cancelled();
+            if (!deferred && status !== 'ok') throw error;
+            console.error('VK import panel update:', error.message);
+        } finally { attempt.close(); finish(status); }
         return;
     }
     if (payload.startsWith("rel:")) {
+        if (!personalCalendar) return answer('Календарь доступен только в личном чате');
         const key = payload.slice(4);
         if (!Object.hasOwn(REL_DEFS, key)) return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
@@ -344,28 +363,32 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     }
 };
 
+async function editKeyboard(vkApi, peerId, cmid, keyboard) {
+    try {
+        // VK has no markup-only edit. Round-trip the original text and attachments.
+        const res = await vkApi('messages.getByConversationMessageId', { peer_id: peerId, conversation_message_ids: cmid });
+        const item = res?.items?.find(message => message.conversation_message_id === cmid);
+        if (!item || typeof item.text !== 'string' || item.geo || item.template) return;
+        const attachments = [];
+        for (const { type, ...attachment } of item.attachments ?? []) {
+            if (type === 'link') continue; // keep_snippets retains the existing link preview.
+            const media = attachment[type];
+            if (!media?.owner_id || !media.id) return;
+            attachments.push(`${type}${media.owner_id}_${media.id}${media.access_key ? '_' + media.access_key : ''}`);
+        }
+        await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: cmid, message: item.text,
+            attachment: attachments.join(','), keep_forward_messages: 1, keep_snippets: 1, keyboard });
+    } catch (error) {
+        if (!/message is not modified/i.test(error.message)) console.error('edit keyboard:', error.message);
+    }
+}
+
 async function handleTreeDelete(o, deps, peerId, action, id, apply) {
     const { sq, vkApi, answerEvent, canDeleteChatTree, editOrigin, messagesSend } = deps;
     const cmid = o.conversation_message_id, userId = o.user_id;
     const answer = text => answerEvent(o.event_id || o.id, userId, peerId, text);
     const empty = JSON.stringify({ inline: true, buttons: [] });
-    const strip = async () => {
-        try {
-            // VK has no markup-only edit. Round-trip the original text and attachments.
-            const res = await vkApi('messages.getByConversationMessageId', { peer_id: peerId, conversation_message_ids: cmid });
-            const item = res?.items?.find(message => message.conversation_message_id === cmid);
-            if (!item || typeof item.text !== 'string') return;
-            const attachments = [];
-            for (const { type, ...attachment } of item.attachments ?? []) {
-                if (type === 'link') continue; // keep_snippets retains the existing link preview.
-                const media = attachment[type];
-                if (!media?.owner_id || !media.id) return;
-                attachments.push(`${type}${media.owner_id}_${media.id}${media.access_key ? '_' + media.access_key : ''}`);
-            }
-            await vkApi('messages.edit', { peer_id: peerId, conversation_message_id: cmid, message: item.text,
-                attachment: attachments.join(','), keep_forward_messages: 1, keep_snippets: 1, keyboard: empty });
-        } catch (error) { console.error('delete keyboard:', error.message); }
-    };
+    const strip = () => editKeyboard(vkApi, peerId, cmid, empty);
     if (staleDelete.test(action)) {
         await answer('Устарело');
         await strip();
@@ -391,7 +414,7 @@ async function handleTreeDelete(o, deps, peerId, action, id, apply) {
         const kb = JSON.stringify({ inline: true, buttons: [[['yes', 'Да'], ['no', 'Нет']].map(([key, label]) => ({
             action: { type: 'callback', label, payload: JSON.stringify({ c: `tree:delete:${key}`, id: request }) }, color: 'secondary',
         }))] });
-        if (!await editOrigin(o, text, kb, true)) requests.consume(peerId, request);
+        if (!await editOrigin(o, text, kb, 'Не удалось открыть подтверждение. Повторите команду.')) requests.consume(peerId, request);
         return;
     }
 
