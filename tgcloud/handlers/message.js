@@ -25,9 +25,14 @@ import { queueFileExport } from '../lib/file-export-job.js';
 import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { queueManualToday } from '../lib/manual-today.js';
 import { report as conflictReport } from '../lib/event-conflicts.cjs';
-import { eventForFocusCard, focusCardDepth } from '../lib/cloud-focus.js';
+import { addressedEvents, eventAt, eventForFocusCard, focusCardDepth } from '../lib/cloud-focus.js';
+import { readGedcom } from '../lib/gedcom-job.js';
 
 const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
+const cardCheckpoint = async (journal, name) => {
+    journal?.step(name);
+    await journal?.flush();
+};
 
 async function resolveReply(chatId, reply, cards, exact = false, conflicts, journal, source, eventAt, lookup, cloudJubilee) {
     if (!reply || reply.chat?.id !== chatId || !Number.isInteger(reply.from?.id)
@@ -68,12 +73,15 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
         }
     }
     if (exact && !bot) return null;
-    const key = lookup && replyHeader(reply.text, bot);
-    const rows = key && lookup ? await lookup(chatId, key) : [...await personRows(chatId, source), ...await weddingRows(chatId, Boolean(cards), source)];
+    const body = reply.text ?? (cloudJubilee && bot ? reply.caption : undefined);
+    const key = (lookup || cloudJubilee) && replyHeader(body, bot);
+    if (cloudJubilee && !key) return null;
+    const rows = cloudJubilee ? await addressedEvents(chatId, key, { deadline: Date.now() + 1900 })
+        : key && lookup ? await lookup(chatId, key) : [...await personRows(chatId, source), ...await weddingRows(chatId, Boolean(cards), source)];
     const hits = conflicts?.replyCandidates(rows, reply.text, bot);
     if (hits?.length > 1) return { conflicts: hits };
     const rec = hits?.[0] ?? (conflicts && / ~(?:p|f):/.test(reply.text ?? '') ? null
-        : resolveReplyRecord(rows, reply.text, bot, context, Boolean(cards && bot)));
+        : resolveReplyRecord(rows, body, bot, context, Boolean(cards && bot)));
     if (!rec) return null;
     const ids = new Set((reply.reply_markup?.inline_keyboard || []).flat()
         .map(b => b.callback_data?.match(/^(?:det|mon|del1):(.+)$/)?.[1]).filter(Boolean));
@@ -90,13 +98,21 @@ async function resolveReply(chatId, reply, cards, exact = false, conflicts, jour
 // replyTo — реплай на запрос поиска (как фокус-панель раньше)
 export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, journal, focusCard = false, threadId) => {
     const key = rec.n + " " + rec.d;
-    const depth = Math.max(1, focusCard && !cards ? await focusCardDepth(chatId, key, journal)
-        : focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key));
+    const cloud = focusCard && !cards;
+    let depth;
+    if (cloud) {
+        await cardCheckpoint(journal, 'jubilee.depth.start');
+        try { depth = await focusCardDepth(chatId, key, journal); }
+        catch (error) { journal?.error('jubilee.depth', error); }
+        // The resolved event can still be shown when optional radius buttons cannot be calculated.
+        journal?.step(`jubilee.depth.done available=${Number(depth != null)}`);
+    } else depth = focusDepth(await linkPairs(chatId), await focusSpousePairs(chatId), key);
+    depth = Math.max(1, depth ?? 1);
     // xref персоны или ключ fam-пары у свадьбы.
     const xref = rec.xref ?? rec.fx ?? null;
     if (!xref) throw new Error("нет xref у записи");
     let text = jubileeText(rec, note), markup = jubileeMarkup(xref, depth, false, rec.n.includes('+'), focusCard);
-    if (focusCard && !cards) {
+    if (cloud) {
         const utf8 = new TextEncoder();
         markup.inline_keyboard = markup.inline_keyboard.map(row => row.filter(b => utf8.encode(b.callback_data).length <= 64)).filter(row => row.length);
     }
@@ -105,7 +121,10 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, jo
         markup = cards.pollingMarkup(markup, card);
         if (!markup.inline_keyboard.length) text = cards.replyHint(card, text);
     }
-    const sent = await sendLong(chatId, text, markup, undefined, replyTo, true, journal, { threadId });
+    if (cloud) await cardCheckpoint(journal, 'jubilee.send.start');
+    const sent = await sendLong(chatId, text, markup, undefined, replyTo, true, journal, { threadId,
+        ...(cloud && { fallback: () => false }) });
+    if (cloud) await cardCheckpoint(journal, `jubilee.send.done confirmed=${Number(Number.isSafeInteger(sent?.message_id) && sent.message_id > 0)}`);
     if (!cards && sent && sent.message_id) {
         // чистка устаревших строк чата (старше 7 суток) + запись текущей
         const weekAgo = Date.now() - 7 * 24 * 3600000;
@@ -113,6 +132,7 @@ export const sendJubilee = async (chatId, rec, note = "", replyTo = 0, cards, jo
         await db.insert(focusView).values({
             chatId, messageId: sent.message_id, pkey: key, radius: 1, ts: Date.now(),
         }).run();
+        if (cloud) journal?.step('jubilee.bind.done');
     }
     return sent;
 };
@@ -254,7 +274,9 @@ export default withUpdateLog('message', async (message, ctx, journal) => {
     journal.step(`message.route id=${Number.isSafeInteger(message.message_id) ? message.message_id : 0}`
         + ` text=${Number(typeof message.text === 'string')} caption=${Number(typeof message.caption === 'string')}`
         + ` document=${Number(Boolean(message.document))} bot_command=${Number(Boolean(botCommand))} today=${Number(today)}`
-        + ` route=${today && !message.document ? 'task' : exportFile ? 'export' : direct ? 'direct' : read ? 'reader' : 'writer'}`);
+        + ` route=${today && !message.document ? 'task' : exportFile ? 'export' : direct ? 'direct' : read ? 'reader' : 'writer'}`
+        + ` reply=${Number(Boolean(message.reply_to_message))} external_reply=${Number(Boolean(message.external_reply))}`
+        + ` slash=${Number(text === '/')} search=${Number(read && text !== '/' && !exportFile && !today)}`);
     if (today && !message.document) return queueManualToday(message, journal);
     if (exportFile) return queueFileExport('message', message, format, journal);
     if (direct) return handleMessage(message, ctx, journal);
@@ -489,9 +511,18 @@ export async function handleMessage(message, ctx, journal) {
     let resolved = null;
     if (message.reply_to_message && (scopedCommand || anchorInput) && !parseGedcom(text)) {
         await gedcomStage?.('resolve');
-        resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
-            bm && !focus?.focusBell ? await fileExport?.bellRows() : undefined,
-            bm ? focus?.focusEventAt : undefined, bm ? focus?.addressedEvents : undefined, slashJubilee);
+        if (slashJubilee) await cardCheckpoint(journal, 'jubilee.reply.resolve.start');
+        try {
+            resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
+                bm && !focus?.focusBell ? await fileExport?.bellRows() : undefined,
+                bm ? focus?.focusEventAt : undefined, bm ? focus?.addressedEvents : undefined, slashJubilee);
+        } catch (error) {
+            if (!slashJubilee) throw error;
+            journal?.error('jubilee.reply.resolve', error);
+            await api.sendMessage({ chat_id: chatId, text: 'Не удалось прочитать цитируемую запись. Повторите команду.', ...topic });
+            return;
+        }
+        if (slashJubilee) journal?.step(`jubilee.reply.resolve.done found=${Number(Boolean(resolved))}`);
         if (resolved?.conflicts) return listConflicts(resolved.conflicts);
         if (resolved?.d == null && !(bm && focus?.focusBell && resolved?.xref)) resolved = null;
         if (!resolved) {
@@ -505,6 +536,14 @@ export async function handleMessage(message, ctx, journal) {
     }
 
     if (start || text === "/") {
+        if (slashJubilee && !resolved) {
+            if (message.external_reply) {
+                journal?.step('jubilee.reply.external');
+                await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR, ...topic });
+                return;
+            }
+            journal?.step('slash.menu');
+        }
         // «/» ответом на триггер — фокус-сообщение с радиусом родни
         if (resolved) {
             const rec = resolved;
@@ -769,20 +808,47 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
             }
             return;
         }
-        const snapshot = await flatRows(chatId);
         const ambiguous = [];
         const singleLine = !/[\r\n\u2028\u2029]/.test(message.text);
         const wedding = singleLine && weddingSearchKey(text.trim(), parsed);
+        let snapshot, candidates;
+        if (!local && !searchOnly && singleLine) {
+            await cardCheckpoint(journal, 'jubilee.search.lookup.start');
+            try { candidates = await addressedEvents(chatId, text.slice(1), { deadline: Date.now() + 1800 }); }
+            catch (error) {
+                journal?.error('jubilee.search.lookup', error);
+                await api.sendMessage({ chat_id: chatId, text: 'Не удалось выполнить поиск.', ...reply });
+                return;
+            }
+            journal?.step(`jubilee.search.lookup.done candidates=${candidates.length}`);
+            const rec = wedding && findWeddingSearch(candidates.filter(r => r.fx), wedding);
+            const person = findPersonSearch(candidates.filter(r => r.xref).map(r => ({ name: r.n, d: r.d, abt: r.abt, key: r.xref })), parsed);
+            const resolved = rec || person && candidates.find(r => r.xref === person.key);
+            if (resolved) return showMatch(resolved);
+        }
+        if (local) snapshot = await flatRows(chatId);
+        else {
+            await cardCheckpoint(journal, 'jubilee.search.snapshot.start');
+            try {
+                const trace = { step: name => journal?.step(name), checkpoint: name => cardCheckpoint(journal, name) };
+                snapshot = flatRowsFrom(await readGedcom(chatId, Date.now() + 2000, trace, 'jubilee.search.snapshot'));
+            } catch (error) {
+                journal?.error('jubilee.search.snapshot', error);
+                await api.sendMessage({ chat_id: chatId, text: 'Не удалось выполнить поиск.', ...reply });
+                return;
+            }
+        }
         if (wedding && !searchOnly) {
-            const rec = findWeddingSearch(await weddingRows(chatId, !local), wedding);
+            const rec = findWeddingSearch(candidates ?? await weddingRows(chatId, !local), wedding);
             if (rec) {
                 await showMatch(rec);
                 return;
             }
         }
+        if (!local) await cardCheckpoint(journal, 'jubilee.search.match.start');
         const exact = singleLine ? findPersonSearch(snapshot[0], parsed, ambiguous) : null;
         if (!searchOnly && exact?.d != null) {
-            const rec = await recordByXref(chatId, exact.key);
+            const rec = local ? await recordByXref(chatId, exact.key) : await eventAt(chatId, exact.key, 'person');
             if (rec?.xref === exact.key && rec.d === exact.d && rec.n === exact.name) {
                 await showMatch(rec);
                 return;
@@ -791,15 +857,17 @@ async function handleTreeInput(message, ctx, journal, { chatId, text, resolved, 
 
         const hits = exact === false ? personSearchLines(snapshot, ambiguous.map(p => p.key))
             : flatSearch(await chatFlatText(chatId, null, snapshot), parsed);
+        if (!local) journal?.step(`jubilee.search.done hits=${hits.length}`);
         if (hits.length) {
             // ровно одно попадание, резолвящееся в персону, — фокус
             // с клавиатурой, реплаем на запрос; нерезолвимое (свадьба,
             // заглушка, тёзки) — списком
             if (!searchOnly && exact === null && hits.length === 1) {
-                const people = await personRows(chatId);
+                const people = local ? await personRows(chatId) : snapshot[0].filter(p => p.d != null)
+                    .map(p => ({ n: p.name, d: p.d, abt: p.abt, xref: p.key }));
                 const key = flatHitKey(hits[0], people);
                 const matches = !local && key ? people.filter(r => `${r.n} ${r.d}` === key) : [];
-                const rec = local ? key && await recordOf(chatId, key) : matches.length === 1 ? matches[0] : null;
+                const rec = local ? key && await recordOf(chatId, key) : matches.length === 1 ? await eventAt(chatId, matches[0].xref, 'person') : null;
                 if (rec && rec.xref) { // резолвится в персону (xref есть)
                     await showMatch(rec, key);
                     console.log("flat search:", JSON.stringify(text), "-> фокус", key, "чат", chatId);

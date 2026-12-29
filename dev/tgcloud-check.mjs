@@ -103,7 +103,7 @@ if (process.argv[2] === '--run-bundle') {
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     const activeGates = async () => (await db.all('SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now', { ':now': Date.now() }))[0].n;
     if (jubileeCards) {
-        const { indi, edges, fam, focusView } = await import(new URL('schema.js', bundle));
+        const { indi, edges, fam, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const root = 'Анна & 1950-01-07', bot = { id: 999, is_bot: true };
         const people = Array.from({ length: 6 }, (_, i) => ({ chatId: chat.id, xref: `P${i + 1}`,
@@ -114,6 +114,27 @@ if (process.argv[2] === '--run-bundle') {
         const keyOf = p => `${p.name} ${p.birtD}`;
         await db.insert(edges).values(people.slice(1).map((p, i) => ({ chatId: chat.id, parent: keyOf(people[i]), child: keyOf(p), who: 'm' }))).run();
         await db.insert(fam).values({ chatId: chat.id, xref: 'F1', husb: 'P2', wife: 'P7', marrD: '2000-01-07' }).run();
+        const select = db.select.bind(db), all = db.all.bind(db);
+        let limitReads = true;
+        db.select = (...fields) => ({ from(table) {
+            const base = select(...fields).from(table);
+            if (![indi, fam].includes(table)) return base;
+            return { ...base, where(...where) {
+                const query = base.where(...where);
+                return { ...query, get: () => query.get(), all() {
+                    if (limitReads) throw new Error('SQLITE_TOOBIG unbounded tree read');
+                    return query.all();
+                } };
+            } };
+        } });
+        let failDepth = false;
+        db.all = (sql, args) => {
+            if (limitReads && /ORDER BY (?:\w+\.)?id LIMIT :size$/.test(sql)) {
+                if (failDepth && / FROM edges WHERE /.test(sql)) throw new Error('SQLITE_BUSY');
+                if (args[':size'] > 4) throw new Error('SQLITE_TOOBIG');
+            }
+            return all(sql, args);
+        };
         let msgId = 100;
         const sent = [], edits = [], toasts = [];
         const labels = p => p.reply_markup.inline_keyboard.map(row => row.map(button => button.text));
@@ -139,7 +160,7 @@ if (process.argv[2] === '--run-bundle') {
             };
             let original;
             for (const request of [() => send(root), () => send('/', { ...original, text: original.text.replaceAll('&amp;', '&') }),
-                () => send('/' + root), () => send('/Анн')]) {
+                () => send('/', { message_id: 14, chat, from, text: root }), () => send('/' + root), () => send('/Анн')]) {
                 const { card, target } = await request();
                 original ??= card;
                 assert.deepEqual(labels(card), rows);
@@ -151,7 +172,21 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal((await view(card.message_id)).radius, 1);
                 assert.equal(card.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
             }
+            failDepth = true;
+            await send('/' + root);
+            assert.match(current.text, /<tg-spoiler>/);
+            assert.ok(labels(current).flat().includes('🔔'));
+            assert.ok(!labels(current).flat().includes('2'));
+            failDepth = false;
+            await send('/' + root);
+            limitReads = false;
             assert.equal(await db.$count(indi, eq(indi.name, 'Анна &')), 1);
+            const initialLog = (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
+            assert.match(initialLog, /route=reader reply=1[\s\S]*jubilee\.reply\.resolve\.done found=1/);
+            assert.match(initialLog, /jubilee\.search\.lookup\.done candidates=1[\s\S]*jubilee\.send\.done confirmed=1/);
+            assert.match(initialLog, /jubilee\.search\.snapshot\.read\.indi[\s\S]*jubilee\.search\.match\.start/);
+            assert.match(initialLog, /jubilee\.depth: SQLITE_BUSY[\s\S]*jubilee\.depth\.done available=0/);
+            assert.match(initialLog, /jubilee\.bind\.done/);
             const tap = async label => {
                 const button = current.reply_markup.inline_keyboard.flat().find(b => b.text === label);
                 assert.ok(button);
@@ -201,8 +236,14 @@ if (process.argv[2] === '--run-bundle') {
             await tap('🔔');
             assert.match(toasts.at(-1).text, /устарела/);
             assert.equal(edits.length, beforeStale);
+            await post({ text: '/', message_thread_id: 41, external_reply: { message_id: original.message_id } });
+            assert.match(sent.at(-1).text, /Не удалось найти цитируемую запись/);
+            assert.equal(sent.at(-1).message_thread_id, 41);
             await send('/');
             assert.match(current.text, /^Отправьте событие/);
+            const log = (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
+            assert.match(log, /external_reply=1 slash=1[^\n]*\n[^\n]*jubilee\.reply\.external/);
+            assert.match(log, /route=direct reply=0[^\n]*\n[^\n]*slash\.menu/);
         });
         console.log('jubilee-cards-ok');
     } else if (exportOrigin) {

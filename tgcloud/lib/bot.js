@@ -275,8 +275,8 @@ export async function setLinkCand(link, cand) {
 // (половины без дат рождения) с marr/div
 export async function upsertPerson(chatId, rec, plan) {
     if (rec.n.includes("+")) return upsertWedding(chatId, rec, plan);
-    const existing = plan ? plan.dated.get(JSON.stringify([rec.n, rec.d])) : (await indiRows(chatId))
-        .find(r => r.name === rec.n && r.birtD != null && r.birtD === rec.d);
+    const existing = plan ? plan.dated.get(JSON.stringify([rec.n, rec.d])) : rec.d == null ? null
+        : await db.select().from(indi).where(eq(indi.chatId, chatId), eq(indi.name, rec.n), eq(indi.birtD, rec.d)).get();
     if (existing) {
         const set = {};
         if (rec.h !== undefined) { set.birtH = rec.h; set.birtM = rec.m ?? 0; }
