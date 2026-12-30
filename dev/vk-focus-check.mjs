@@ -227,7 +227,7 @@ test('VK addressed exports and streamed bell use the real SQLite and VK handlers
             const close = JSON.parse(params.keyboard).buttons.flat().find(button => button.action.label === '❌');
             cancel = close.action.payload;
             active.resolve();
-            if (params.message.endsWith('⏳.')) dot.resolve();
+            if (params.message.endsWith('⏳..')) dot.resolve();
         };
         const work = tap(card('I1', 'Hero', '1963-09-27', 'foc:bell'), 61);
         try {
@@ -237,7 +237,7 @@ test('VK addressed exports and streamed bell use the real SQLite and VK handlers
             assert.ok((await send('/bell', null, other)).text.includes('Only Elsewhere'));
             await Promise.race([dot.promise, bound]);
             await tap(cancel, 61);
-            assert.match(await work, /⏳\.$/);
+            assert.match(await work, /⏳\.{2,}$/);
             assert.ok(!events.some(({ method, params }) => method === 'messages.edit'
                 && params.conversation_message_id === '61' && !params.message.includes('⏳')));
         } finally {

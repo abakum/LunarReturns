@@ -6,7 +6,7 @@ import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwn
     ownsExport, wakeExport } from './export-watchdog.js';
 import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
 import { fileBaseOf } from './chart.cjs';
-import { exportIcons, isSlashMenu } from './menu-layout.cjs';
+import { exportProgress, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
@@ -219,7 +219,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const origin = state.origin;
     const source = state.source;
     const sourceMarkup = message.reply_markup ?? emptyButtons;
-    const icon = exportIcons[state.format] + '⏳';
+    const icon = exportProgress(state.format);
     const dotsLimit = 30;
     const head = state.focus?.head ?? (state.focus && focusHead(state.focus.pkey, state.focus.radius));
     const sourceMedia = Boolean(message.document || message.photo);
@@ -513,7 +513,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                     if (origin) {
                         if (!await patchFile(i, { panel: source, phase: 'panel' })) return;
                     } else {
-                        const label = (format === 'gedcom' ? 'ged' : format) + '⏳';
+                        const label = exportProgress(format);
                         if (!await patchFile(i, { label, phase: 'creating' })) return;
                         const sent = await api.sendMessage({ chat_id: chatId, ...topic(message), text: label, reply_parameters });
                         if (!sent?.message_id) throw new Error('Unconfirmed file panel');

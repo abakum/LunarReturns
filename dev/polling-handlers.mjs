@@ -13,13 +13,13 @@ import cards from '../tgcloud/lib/card-buttons.cjs';
 import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.cjs';
 import { addressedEvents, eventAt, focusBell, familyFocusSelection } from '../tgcloud/lib/local-focus.cjs';
-import { addressedExport, telegramCaption, TREE_EXPORT_COMMAND } from '../tgcloud/lib/text.cjs';
-import { exportIcons } from '../tgcloud/lib/menu-layout.cjs';
+import { telegramCaption } from '../tgcloud/lib/text.cjs';
+import { callbackToast, exportProgress } from '../tgcloud/lib/menu-layout.cjs';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
 const mime = { gedcom: 'text/plain', html: 'text/html', epub: 'application/epub+zip', pdf: 'application/pdf' };
-const fileProgress = format => `${format === 'gedcom' ? 'ged' : format}⏳`;
+const isFileProgress = /^(?:🧬|🖨️|📖|🌐|🔗|🧾|🔔)⏳\.*$/m;
 const tgSourceFormat = data => /^(?:foc:)?export:(gedcom|html|epub|pdf|links|csv|bell)$/.exec(data)?.[1]
     ?? (['bell', 'bell:help'].includes(data) ? 'bell' : undefined);
 const tgSourceVersion = msg => JSON.stringify([msg.edit_date, msg.document?.file_id, msg.photo?.at(-1)?.file_id, msg.text, msg.caption, msg.reply_markup]);
@@ -32,6 +32,11 @@ export async function openPollingHandlers({ bot, file, loadSnapshot, call, downl
 }
 
 export function createPollingDispatch({ bot, call, download, state, file, platform = 'tg', wait = delay, pool = exportPool, log = console }) {
+    const answerCallback = (query, text, params) => {
+        const card = cards.decodeCard(query.data);
+        const action = card ? cards.pollingAction(card) : query.data;
+        return call('answerCallbackQuery', { ...params, callback_query_id: query.id, text: callbackToast(query, text, action) });
+    };
     const backups = new Map();
     const exports = new Map();
     const standalone = new Map();
@@ -50,8 +55,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const valid = Number.isSafeInteger(work.user) && work.user > 0 && query.from?.id === work.user
                 && query.data === work.button && !work.committed && !work.signal.aborted;
             if (valid) work.controller.abort();
-            await call('answerCallbackQuery', { callback_query_id: query.id,
-                text: valid ? 'Отменяю замену' : 'Запрос устарел или недоступен' }).catch(() => {});
+            await answerCallback(query, valid ? 'Отменяю замену' : 'Запрос устарел или недоступен').catch(() => {});
             return true;
         }
         if (importOnly) return false;
@@ -59,7 +63,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         if (origin && query.data === 'close') return origin.cancel(query);
         if (!work && /^work:cancel:\d+:[a-f0-9]{24}$/.test(query?.data ?? '')) {
             if (urgentOnly) return false;
-            await call('answerCallbackQuery', { callback_query_id: query.id, text: 'Запрос устарел или недоступен' }).catch(() => {});
+            await answerCallback(query, 'Запрос устарел или недоступен').catch(() => {});
             const buttons = query.message?.reply_markup?.inline_keyboard;
             if (platform === 'wb' && buttons?.length === 1 && buttons[0]?.length === 1 && buttons[0][0].callback_data === query.data)
                 await call('editMessageReplyMarkup', { chat_id: query.message.chat.id, message_id: query.message.message_id,
@@ -71,8 +75,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const valid = Number.isSafeInteger(query.from?.id) && query.from.id > 0 && !exporting.controller.signal.aborted
                 && (!work || work.user === query.from.id && query.data === (work.button ?? `work:cancel:${work.user}`));
             if (valid) exporting.controller.abort();
-            await call('answerCallbackQuery', { callback_query_id: query.id,
-                text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+            await answerCallback(query, valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен').catch(() => {});
             if (valid) {
                 const chat_id = query.message.chat.id;
                 try {
@@ -92,8 +95,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             && query.from?.id === job.user && query.message?.chat?.id === job.chat
             && query.message.message_id === job.message && !job.controller.signal.aborted;
         if (valid) job.controller.abort();
-        await call('answerCallbackQuery', { callback_query_id: query.id,
-            text: valid ? 'Замена отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+        await answerCallback(query, valid ? 'Замена отменена' : 'Запрос устарел или недоступен').catch(() => {});
         return true;
     };
     const local = { ...state, platform, cards, eventConflicts,
@@ -165,14 +167,14 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return;
             }
             record('gate.acquired');
-            const panel = await call('sendMessage', { ...reply, text: fileProgress('gedcom'), reply_markup: markup }, signal, true);
+            const panel = await call('sendMessage', { ...reply, text: exportProgress('gedcom'), reply_markup: markup }, signal, true);
             const panelId = panel?.message_id;
             if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('Export panel not confirmed');
             target = { chat_id: chatId, message_id: panelId };
             key = `${chatId}:${panelId}`;
             standalone.set(key, { controller, user, button });
             stop = state.watchWork?.();
-            dots = indicator(target, fileProgress('gedcom'), markup, signal, error => record('progress.failed', { panelId, code: failCode(error) }));
+            dots = indicator(target, exportProgress('gedcom'), markup, signal, error => record('progress.failed', { panelId, code: failCode(error) }));
 
             const saveGate = async (step, phase, retryAt) => {
                 signal.throwIfAborted();
@@ -394,6 +396,133 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
         }
     }
+    async function cloudHtmlStand(incoming, command, radius, budgetMs) {
+        const chatId = incoming.chat.id, user = incoming.from?.id, key = randomBytes(12).toString('hex');
+        const reply = { chat_id: chatId, ...(incoming.message_thread_id > 0 && { message_thread_id: incoming.message_thread_id }),
+            reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } };
+        const controller = new AbortController(), signal = AbortSignal.any([controller.signal, ...(state.pollSignal ? [state.pollSignal] : [])]);
+        const button = `work:cancel:${user}:${key}`, markup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
+        const empty = { inline_keyboard: [] };
+        const record = (stage, fields = {}) => log.log('WB Chat: chtml ' + JSON.stringify({ operation: key, radius, budgetMs, stage, ...fields }));
+        let target, stop, dots, gate, created = false, lastStage, lastStep;
+        try {
+            if (!file || file === ':memory:') return await call('sendMessage', { ...reply, text: 'Для /chtml нужна SQLite-база на диске.' }, signal, true);
+            const { wbViewerSchema, readWbViewerOutput } = await import('../runtime/wb-chtml.mjs');
+            const quoted = incoming.reply_to_message;
+            const whole = !command && !quoted;
+            const card = !command && quoted?.from?.id === bot.id
+                ? quoted.reply_markup?.inline_keyboard?.flat().map(b => cards.decodeCard(b.callback_data)).find(c => c?.chat === chatId) : null;
+            const matches = await state.isolated(() => {
+                if (card) {
+                    const rec = eventAt(state.connection, chatId, card.xref, card.kind);
+                    return rec && cards.fingerprint(rec) === card.hash ? [rec] : [];
+                }
+                const text = command || (quoted?.text ?? quoted?.caption ?? '').split('\n', 1)[0].replace(/^[1-9] /, '');
+                return addressedEvents(state.connection, chatId, text);
+            });
+            const rec = matches[0];
+            if (!whole && (matches.length !== 1 || rec?.d == null)) return await call('sendMessage', { ...reply, text: matches.length > 1
+                ? eventConflicts.report(matches) : 'Для /chtml укажите однозначное имя и дату или ответьте на карточку.' }, signal, true);
+            await state.isolated(() => state.connection.exec(`CREATE TABLE IF NOT EXISTS ged_export_job (
+                job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL); ${wbViewerSchema}`));
+            gate = await acquireGate(chatId, { status: 'export', operation: key, user });
+            if (!gate) return await call('sendMessage', { ...reply, text: 'Древо чата занято.' }, signal, true);
+            if (whole && !await state.isolated(() => state.connection.prepare(`SELECT 1 FROM fam WHERE chat=? AND (husb IS NOT NULL OR wife IS NOT NULL)
+                UNION ALL SELECT 1 FROM chil WHERE chat=? LIMIT 1`).get(chatId, chatId)))
+                return await call('sendMessage', { ...reply, text: 'связей пока нет' }, signal, true);
+            const settings = await getSettings(chatId);
+            let viewer = { format: 'html', stage: 'read', settings, input: whole ? { head: 'Древо чата', radius: 1 } : { heroKey: `${rec.n} ${rec.d}`,
+                heroXref: rec.fx ?? rec.xref, family: !!rec.fx, radius, dd: rec.dd, dabt: rec.dabt } };
+            const label = `${whole ? viewer.input.head : `${radius} ${viewer.input.heroKey}`}\n${exportProgress('html')}`;
+            const panel = await call('sendMessage', { ...reply, text: label, reply_markup: markup }, signal, true);
+            if (!(Number.isSafeInteger(panel?.message_id) && panel.message_id > 0)) throw new Error('HTML panel not confirmed');
+            target = { chat_id: chatId, message_id: panel.message_id };
+            standalone.set(`${chatId}:${panel.message_id}`, { controller, user, button });
+            stop = state.watchWork?.();
+            dots = indicator(target, label, markup, signal);
+            const renew = async (step, phase) => {
+                signal.throwIfAborted();
+                if (gate.expires <= Date.now()) throw new Error('HTML stand gate expired');
+                const next = await updateGate(gate, { status: 'export', operation: key, user, panelId: panel.message_id, step, phase }, Date.now() + budgetMs);
+                if (!next) throw new Error('HTML stand gate lost');
+                gate = next;
+            };
+            const queue = [];
+            await withTaskQueue((name, data) => {
+                if (name !== 'chtml' || data.operation !== key || queue.length) throw new Error('Invalid HTML stand handoff');
+                queue.push(data.step);
+                record('enqueue', { step: data.step });
+            }, async () => {
+                const persist = async step => {
+                    await renew(step, viewer.stage);
+                    await state.isolated(() => {
+                        signal.throwIfAborted();
+                        if (!created) {
+                            state.connection.prepare(`DELETE FROM lr_chtml_block WHERE expires<=? AND NOT EXISTS (
+                                SELECT 1 FROM lr_chtml_job WHERE lr_chtml_job.job_key=lr_chtml_block.job_key AND lr_chtml_job.expires>?)`).run(Date.now(), Date.now());
+                            state.connection.prepare('DELETE FROM lr_chtml_job WHERE expires<=?').run(Date.now());
+                        }
+                        state.connection.prepare(`INSERT INTO lr_chtml_job VALUES (?,?,?,?) ON CONFLICT(job_key)
+                            DO UPDATE SET step=excluded.step,progress=excluded.progress,expires=excluded.expires`).run(key, step,
+                            JSON.stringify(viewer), Date.now() + budgetMs + 60000);
+                        created = true;
+                    });
+                    await tasks.enqueue('chtml', { operation: key, step });
+                };
+                await persist(0);
+                while (queue.length) {
+                    await yieldIO(undefined, { signal });
+                    const step = queue.shift(), phase = viewer.stage, start = performance.now();
+                    lastStep = step;
+                    lastStage = phase;
+                    await renew(step, phase);
+                    record('start', { step, phase, cursor: viewer.cursor ?? 0 });
+                    if (phase === 'publish') {
+                        const { name, type, size, caption } = viewer.document;
+                        const bytes = await state.isolated(() => readWbViewerOutput(state.connection, key, size));
+                        await dots.flush();
+                        const file = new InputFile(bytes, name, { type });
+                        const result = await call('editMessageMedia', multipart({ ...target, reply_markup: empty,
+                            media: { type: 'document', media: file, caption: telegramCaption(caption) } }, file),
+                            AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]), true);
+                        signal.throwIfAborted();
+                        if (result?.message_id !== panel.message_id) throw new Error('HTML publication not confirmed');
+                        record('sent', { step, phase, bytes: size, ms: Math.round(performance.now() - start) });
+                        continue;
+                    }
+                    const stepSignal = AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]);
+                    const lease = await pool.open({ manualCancel: true }, { platform, chat: chatId }, stepSignal, 0, ({ stage }) => {
+                        if (stage) { lastStage = stage.split(' ', 1)[0]; record(stage, { step, phase }); void dots.show(); }
+                    });
+                    let result;
+                    try { result = await lease.step('wb_viewer_step', { file, chatId, step, key, budgetMs, gate }); }
+                    finally { lease.release(); }
+                    signal.throwIfAborted();
+                    stepSignal.throwIfAborted();
+                    record('done', { step, phase, ms: Math.round(performance.now() - start), cursor: result.viewer?.cursor });
+                    viewer = result.viewer ?? { stage: 'publish', document: result.document };
+                    await persist(step + 1);
+                }
+            });
+        } catch (error) {
+            record(signal.aborted ? 'cancelled' : 'failed', { step: lastStep, at: lastStage,
+                code: /^HTML: лимит /.test(error.message) ? 'VIEWER_LIMIT' : error.code ?? error.name });
+            if (target && !signal.aborted) {
+                await dots.flush();
+                const text = /^HTML: лимит /.test(error.message) ? error.message : 'Не удалось завершить шаг HTML за заданный бюджет или подтвердить отправку.';
+                await call('editMessageText', { ...target, text, reply_markup: empty }, signal, true).catch(() => {});
+            }
+        } finally {
+            if (target) standalone.delete(`${chatId}:${target.message_id}`);
+            stop?.();
+            try {
+                if (created) await state.isolated(() => {
+                    state.connection.prepare('DELETE FROM lr_chtml_job WHERE job_key=?').run(key);
+                    state.connection.prepare('DELETE FROM lr_chtml_block WHERE job_key=?').run(key);
+                });
+            } finally { if (gate) await releaseGate(gate); }
+        }
+    }
     return function dispatch(update) {
         const event = pollingEvent(update);
         if (!router.accepts(event.type)) return;
@@ -403,20 +532,30 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const tgKey = platform === 'tg' && state && cq && panelKey(cq);
         if (tgKey && tgOrigins.has(tgKey)) {
             if (cq.data === 'close') return state.cancelWork(cq);
-            return call('answerCallbackQuery', { callback_query_id: cq.id, text: 'Выгрузка уже выполняется' });
+            return answerCallback(cq, 'Выгрузка уже выполняется');
         }
         if (tgKey) {
             const recent = recentOrigins.get(tgKey);
             if (recent && recent.expires > Date.now()) {
-                const label = exportIcons[recent.format] + '⏳';
+                const label = exportProgress(recent.format).slice(0, -1);
                 const body = incoming.caption ?? incoming.text ?? '';
                 const fromProgress = body.startsWith(label) && /^\.*$/.test(body.slice(label.length));
                 if (recent.closed || recent.format === tgSourceFormat(cq.data) && (fromProgress || recent.version === tgSourceVersion(incoming)))
-                    return call('answerCallbackQuery', { callback_query_id: cq.id, text: 'Запрос уже обработан' });
+                    return answerCallback(cq, 'Запрос уже обработан');
             }
         }
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
+        const htmlStand = platform === 'wb' && state && update.message && !incoming.from?.is_bot
+            && /^\/chtml([1-9])?(?:@(\w+))?(?:[ \t]+(.*))?$/i.exec(incoming.text?.trim() ?? '');
+        if (htmlStand) {
+            if (htmlStand[2] && htmlStand[2].toLowerCase() !== bot.username?.toLowerCase()) return;
+            const arg = htmlStand[3] ?? '', budgetArg = /(?:^|\s)--budget=(\S+)$/.exec(arg);
+            const budget = budgetArg ? Number(budgetArg[1]) : 9;
+            if (!Number.isSafeInteger(budget) || budget < 1 || budget > 300) return call('sendMessage', { chat_id: incoming.chat.id,
+                text: 'Укажите бюджет шага от 1 до 300 с: /chtml3 Имя ДР --budget=3', ...(thread > 0 && { message_thread_id: thread }) });
+            return cloudHtmlStand(incoming, budgetArg ? arg.slice(0, budgetArg.index).trim() : arg, +(htmlStand[1] ?? 1), budget * 1000);
+        }
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
             const today = /^\/ctoday(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');
             if (today) {
@@ -449,7 +588,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             ? { chat_id: incoming.chat.id, message_id: incoming.message_id } : null;
         const sourceMarkup = incoming?.reply_markup ?? { inline_keyboard: [] };
         let focusHead;
-        const sourceLabel = source && exportIcons[tappedFormat] + '⏳';
+        const sourceLabel = source && exportProgress(tappedFormat);
         // Previously published 1x1 placeholders can also be replaced with plain text.
         const focusPhoto = source && /^(?:foc:export:|focbell$)/.test(action ?? '') && incoming.photo?.length > 0;
         const sourceMedia = source && (incoming.document || focusPhoto);
@@ -477,7 +616,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const media = Boolean(incoming.document || incoming.photo?.length);
             const editMethod = media ? 'editMessageCaption' : 'editMessageText';
             const field = media ? 'caption' : 'text';
-            const label = exportIcons[format] + '⏳';
+            const label = exportProgress(format);
             const topic = thread > 0 ? { message_thread_id: thread } : {};
             const controller = new AbortController();
             const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
@@ -555,8 +694,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     const valid = Number.isSafeInteger(user) && user > 0 && user === query.from?.id && !signal.aborted && !closed;
                     if (valid) { closed = true; controller.abort(); }
                     const cancelling = (async () => {
-                        await call('answerCallbackQuery', { callback_query_id: query.id,
-                            text: valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен' }).catch(() => {});
+                        await answerCallback(query, valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен').catch(() => {});
                         if (valid) {
                             await close(origin, true);
                             if (target !== origin) await close(target, false);
@@ -693,7 +831,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const started = performance.now();
             let target, key, stop, dots, inPlace = false;
             try {
-                const label = progressLabel() || fileProgress(format);
+                const label = progressLabel() || exportProgress(format);
                 const usePanel = panel => {
                     if (key) standalone.delete(key);
                     target = panel;
@@ -922,7 +1060,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const acknowledge = (text, params = {}) => {
             if (answered) return Promise.resolve();
             answered = true;
-            return call('answerCallbackQuery', { ...params, callback_query_id: cq.id, text: text?.trim() ? text : 'Готово' });
+            return answerCallback(cq, text, params);
         };
         return withBotApi(async (method, params) => {
             if (cq?.id && method === 'answerCallbackQuery') return acknowledge(params?.text, params);
@@ -934,14 +1072,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return download(result.file_path, importWork?.signal);
             }
             const args = { ...params };
-            const isExportPanel = state && (update.message || tappedFormat) && method === 'sendMessage' && /^(?:🧬|🖨️|📖|🌐|🔗|🧾|🔔)⏳$/m.test(args.text ?? '')
+            const isExportPanel = state && (update.message || tappedFormat) && method === 'sendMessage' && isFileProgress.test(args.text ?? '')
                 && args.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data === `work:cancel:${(cq?.from ?? incoming.from)?.id}`;
             if (isExportPanel && source) args.text = progressLabel();
-            else if (isExportPanel && !args.text.endsWith('🔔⏳')) {
-                const command = incoming.text?.trim() ?? '';
-                const format = platform === 'wb' && (tappedFormat ?? addressedExport(command)?.format ?? TREE_EXPORT_COMMAND.exec(command)?.[1].toLowerCase());
-                args.text = format ? fileProgress(format) : '⏳';
-            }
             if (['sendMessage', 'sendDocument'].includes(method) && args.chat_id === incoming?.chat?.id
                 && Number.isSafeInteger(thread) && thread > 0) args.message_thread_id ??= thread;
             let body = args;
@@ -950,7 +1083,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 if (tgOrigin && args.chat_id === tgOrigin.origin.chat_id) {
                     tgOrigin.signal.throwIfAborted();
                     // Adapt the shared Bell work panel and empty/error notices, not other callbacks or commands.
-                    if (method === 'sendMessage') return args.text === '🔔⏳'
+                    if (method === 'sendMessage') return args.text === exportProgress('bell')
                         && args.reply_parameters?.message_id === tgOrigin.origin.message_id ? tgOrigin.origin : tgOrigin.finish(args.text);
                     if (method === 'editMessageText' && args.message_id === tgOrigin.origin.message_id) return tgOrigin.finish(args.text);
                 }
@@ -1088,9 +1221,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     if (isExportPanel && bellReplacesFile) args.reply_parameters = originalReply;
                     result = await call(method, body, exportSignal || exportWork?.signal, Boolean(isExportPanel && publishAttachment));
                 }
-                if (exportWork && method === 'editMessageText' && args.message_id === exportWork.messageId && !args.text?.endsWith('⏳'))
+                if (exportWork && method === 'editMessageText' && args.message_id === exportWork.messageId && !/⏳\.*$/.test(args.text ?? ''))
                     exportWork.status = /(?:💥|Не удалось)/.test(args.text ?? '') ? 'error' : 'ok';
-                if (dna && method === 'editMessageText' && args.message_id === incoming.message_id && args.text?.endsWith('⏳')) {
+                if (dna && method === 'editMessageText' && args.message_id === incoming.message_id && /⏳\.*$/.test(args.text ?? '')) {
                     dnaProgress = indicator({ chat_id: args.chat_id, message_id: args.message_id }, args.text, args.reply_markup, exportSignal);
                 }
                 if (isExportPanel && Number.isSafeInteger(result?.message_id) && result.message_id > 0) {

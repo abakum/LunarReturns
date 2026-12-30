@@ -776,8 +776,7 @@ for (const platform of ['tg', 'vk']) {
     const sendMethod = platform === 'tg' ? 'sendMessage' : 'messages.send';
     const editMethod = platform === 'tg' ? 'editMessageText' : 'messages.edit';
     for (const label of ['🔔', '🖨️', '📖', '🧬', '🔗']) {
-        const indicator = platform === 'tg' ? ({ '🔔': '🔔', '🖨️': 'pdf⏳', '📖': 'epub⏳', '🧬': 'ged⏳', '🔗': 'ged.txt⏳' })[label] : null;
-        const hold = waiting.events.findIndex(e => e.method === sendMethod && messageText(e).endsWith(indicator ?? label + '⏳'));
+        const hold = waiting.events.findIndex(e => e.method === sendMethod && messageText(e).endsWith(label + '⏳.'));
         assert.ok(hold >= 0, 'missing progress for ' + label);
         const ext = { '🖨️': '.pdf', '📖': '.epub', '🧬': '.ged' }[label];
         if (ext) {

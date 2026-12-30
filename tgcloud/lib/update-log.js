@@ -1,5 +1,6 @@
 import { api } from 'sdk';
 import { appendRuntimeLog } from './runtime-journal.js';
+import { callbackToast } from './menu-layout.cjs';
 
 function errorCode(error) {
     const code = error?.code;
@@ -66,7 +67,7 @@ export function withUpdateLog(kind, handle) {
         } catch (error) {
             journal.error(null, error);
             if (kind === 'callback_query' && !answered) {
-                try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: 'Не удалось выполнить действие.' }); }
+                try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: callbackToast(payload, 'Не удалось выполнить действие.') }); }
                 catch { /* The button may already have been answered. */ }
             }
             throw error;

@@ -8,7 +8,7 @@ import { fileBaseOf } from '../lib/chart.cjs';
 import { datelessFocusList } from '../lib/flat.cjs';
 import { sendFlatPack } from '../lib/bot.js';
 import { REL_DEFS, religiousYear } from '../lib/religion.cjs';
-import { isSlashMenu } from '../lib/menu-layout.cjs';
+import { callbackToast, exportProgress, isSlashMenu } from '../lib/menu-layout.cjs';
 import { telegramCaption } from '../lib/text.cjs';
 import {
     isHelpText, GED_TTL, relMarkup, getSettings, patchSetting, startMarkup, chatAdmin, jubileeMarkup,
@@ -48,7 +48,7 @@ const confirmedEdit = (result, id) => result === true || result?.message_id === 
 export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     const answer = async text => {
         journal.answered();
-        await api.answerCallbackQuery({ callback_query_id: cq.id, text });
+        await api.answerCallbackQuery({ callback_query_id: cq.id, text: callbackToast(cq, text) });
     };
     const data = cq.data ?? '';
     const focusEdit = /^(?:foc[1-5]$|foc:(?:det|mon):)/.test(data);
@@ -75,7 +75,7 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
     if (data === 'close') return run();
     if (data === 'tree:delete' || data.startsWith('tree:delete:no:') || staleDelete.test(data)) return runPanel();
     const busy = async () => {
-        await api.answerCallbackQuery({ callback_query_id: cq.id, text: 'Древо чата занято. Повторите позже.' });
+        await api.answerCallbackQuery({ callback_query_id: cq.id, text: callbackToast(cq, 'Древо чата занято. Повторите позже.') });
         journal.answered();
     };
     if (!/^(?:doc:yes:|job:(?:yes|resume|no):|ged:|tree:delete:yes:|del1:|dateless:delete$|rel:)/.test(cq.data ?? ''))
@@ -256,7 +256,7 @@ export async function handleCallback(cq, ctx, journal) {
     const timed = (timing, stage, run) => timing ? timing.measure(stage, run) : run();
     const fileExport = ctx?.fileExport;
     const answer = (text, alert) => fileExport ? undefined :
-        api.answerCallbackQuery({ callback_query_id: cq.id, text: text?.trim() ? text : 'Готово', show_alert: !!alert })
+        api.answerCallbackQuery({ callback_query_id: cq.id, text: ctx?.local ? text?.trim() || 'Готово' : callbackToast(cq, text, data), show_alert: !!alert })
             .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
     if (data === 'tree:delete' || treeDeleteTap.test(data) || staleDelete.test(data))
@@ -598,7 +598,7 @@ export async function handleCallback(cq, ctx, journal) {
             try {
                 if (ctx?.local?.platform === 'wb') {
                     await answer('Готовлю выгрузку…');
-                    work = await startWork(chatId, { ...cq.message, ownerId: cq.from?.id }, '🔔⏳');
+                    work = await startWork(chatId, { ...cq.message, ownerId: cq.from?.id }, exportProgress('bell'));
                 }
                 const result = await stream(chatId, key, row.radius, {
                     mmdd: mmddToday(), chain: (await getSettings(chatId)).fynny, dateless: { expected },
@@ -893,7 +893,7 @@ export async function handleCallback(cq, ctx, journal) {
         const legacyMarkup = s => cardMarkup(isFocused || !fxref
             ? focusMarkup(cq.message.chat, chatId, s, radius, depth, fxref, currentDetail)
             : jubileeMarkup(fxref, depth, currentDetail, rec.n.includes('+')), radius);
-        const loading = "🔔⏳";
+        const loading = exportProgress('bell');
         if (data === "focbell") {
             let kb = cq.message.reply_markup;
             // Не создаём отдельное сообщение с вечными часами, если правка недоступна.

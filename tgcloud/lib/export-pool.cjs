@@ -38,6 +38,7 @@ function createExportPool(timing, testOptions, idleMs = 90000) {
                 active.onProgress?.(msg.progress);
                 return;
             }
+            if (msg.stage !== undefined) { active.onProgress?.({ stage: msg.stage }); return; }
             if (msg.ms !== undefined) timing?.('worker_done', { ...active.trace, op: pending.op, ms: msg.ms,
                 status: msg.error !== undefined ? 'error' : 'ok' });
             if (active.signal?.aborted) {

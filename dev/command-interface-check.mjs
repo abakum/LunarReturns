@@ -549,12 +549,13 @@ for (const platform of Object.keys(platforms)) {
             if (platform === 'tg') {
                 const original = trace.find(row => row.method === 'sendMessage' && row.params.text.startsWith('Отправьте событие'));
                 for (const doc of docs) assert.deepEqual(doc.params.reply_markup, original.params.reply_markup);
-                assert.deepEqual(trace.filter(row => row.method === 'editMessageCaption' && /^[🔗🧾]⏳$/u.test(row.params.caption))
-                    .map(row => row.params.caption), ['🔗⏳', '🧾⏳']);
+                assert.deepEqual(trace.filter(row => row.method === 'editMessageCaption' && /^[🔗🧾]⏳\.$/u.test(row.params.caption))
+                    .map(row => row.params.caption), ['🔗⏳.', '🧾⏳.']);
             }
         }
-        assert.equal(trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)
-            && (row.params.event_data ?? row.params.text)?.trim()).length, 3);
+        const toasts = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method))
+            .map(({ params }) => params.event_data ? JSON.parse(params.event_data).text : params.text);
+        assert.deepEqual(toasts.map(text => text.split(' ', 1)[0]), ['🧬', '🔗', '🧾']);
     });
 
     if (platform === 'tg') test('tg: slash menu publishes all seven exports and keeps the final attachment with Bell', async t => {
@@ -568,7 +569,8 @@ for (const platform of Object.keys(platforms)) {
         assert.match(Buffer.from(files[3].base64, 'base64').toString(), /Анна/);
         assert.equal(Buffer.from(files[4].base64, 'base64').subarray(0, 2).toString(), 'PK');
         assert.equal(Buffer.from(files[5].base64, 'base64').subarray(0, 4).toString(), '%PDF');
-        assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text), Array(7).fill('Готовлю выгрузку…'));
+        assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text),
+            ['🧬', '🔗', '🧾', '🌐', '📖', '🖨️', '🔔'].map(icon => icon + ' Готовлю выгрузку…'));
         const result = trace.findLast(row => row.method === 'editMessageCaption' && /Анна/.test(row.params.caption) && /Борис/.test(row.params.caption));
         assert.ok(result);
         assert.equal(result.params.message_id, panel.message_id);

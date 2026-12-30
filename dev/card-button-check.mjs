@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import cards from '../tgcloud/lib/card-buttons.cjs';
-import { focusLayout, focusMarkupState, mainLayout } from '../tgcloud/lib/menu-layout.cjs';
+import { callbackToast, exportProgress, focusLayout, focusMarkupState, mainLayout } from '../tgcloud/lib/menu-layout.cjs';
 import { REL_DEFS } from '../tgcloud/lib/religion.cjs';
 
 const base = { chat: -123, kind: 'person', hash: cards.fingerprint({ n: 'Анна', d: '2000-02-01' }), radius: 3, action: 'foc', target: 5 };
@@ -11,6 +11,16 @@ const actions = rows => rows.flat().map(([, action]) => action);
 const markup = rows => ({ inline_keyboard: rows.map(row => row.map(([text, callback_data]) => ({ text, callback_data }))) });
 const exportActions = (rows, prefix = 'export:') => actions(rows).filter(data => data.startsWith(prefix))
     .map(data => data.slice(prefix.length)).sort();
+
+test('export labels have a first dot and toasts prefer the tapped button label', () => {
+    assert.deepEqual(['html', 'pdf', 'epub', 'ged.txt', 'ged.csv'].map(exportProgress), ['🌐⏳.', '🖨️⏳.', '📖⏳.', '🔗⏳.', '🧾⏳.']);
+    const tap = (data, rows) => ({ data, message: { reply_markup: markup(rows) } });
+    assert.equal(callbackToast(tap('rel:orth', mainLayout('private', { orth: true })), 'Календарь'), `${REL_DEFS.orth.icon}🔔 Календарь`);
+    assert.equal(callbackToast(tap('close', [[['Нет', 'close']]]), 'Отменено'), 'Отменено');
+    assert.equal(callbackToast({ data: 'close' }, ' '), '❌ Готово');
+    assert.equal(callbackToast({ data: 'export:pdf' }, '🖨️ Готовлю'), '🖨️ Готовлю');
+    assert.equal(callbackToast({ data: 'close' }, 'a'.repeat(197) + '🌐').length, 199);
+});
 
 test('card callback packs xref and radii into 44 bytes without changing leading zeros', () => {
     for (const xref of ['I4703', 'I004703', 'I0', 'I000', 'F18446744073709551615', 'P' + '0'.repeat(254)]) {

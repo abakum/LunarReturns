@@ -108,7 +108,7 @@ const { sq, qa, q1, qr, close: closeStore } = createStore(DB_FILE);
 
 const pkey = r => r.n + " " + r.d;
 const cards = reqLib('card-buttons');
-const { mainLayout, focusLayout } = reqLib('menu-layout');
+const { mainLayout, focusLayout, exportIcons: vkExportLabel, exportProgress, actionEmoji, formatToast } = reqLib('menu-layout');
 const eventConflicts = reqLib('event-conflicts');
 const localFocus = reqLib('local-focus');
 const addressedEvents = (peer, target) => localFocus.addressedEvents(sq(), peer, target);
@@ -1192,7 +1192,6 @@ function prepareChart(peerId, keys, title, heroKey, range, diagnose = false, fyn
     return exportData(peerId).prepareChart(keys, title, heroKey, range, diagnose, fynnySetting);
 }
 
-const vkExportLabel = Object.freeze({ gedcom: '🧬', html: '🌐', epub: '📖', pdf: '🖨️', links: '🔗', csv: '🧾', bell: '🔔' });
 
 async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId, cmid, keyboard, bellView, current } = {}) {
     const heroKey = hero?.d == null ? null : pkey(hero);
@@ -1207,7 +1206,7 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
         else await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
         return;
     }
-    const label = vkExportLabel[format] + '⏳';
+    const label = exportProgress(format);
     const timing = reqLib('import-timing').createExportTiming({ platform: 'vk', chat: peerId, message_id: cmid ?? convMsgId,
         scope: cmid ? (hero ? 'focus' : 'chat') : 'command', command: '/' + format });
     let status = 'error';
@@ -1834,7 +1833,7 @@ function menuKeyboard(rows) {
         let payload;
         if (data.startsWith('rel:')) {
             const [, rel, shown] = data.split(':');
-            payload = { rel, ...(shown ? { shown: true } : {}) };
+            payload = { rel, bell: label.endsWith('🔔'), ...(shown ? { shown: true } : {}) };
         } else if (data.startsWith('foc:export:') || data.startsWith('export:')) {
             const at = data.lastIndexOf(':');
             payload = { c: data.slice(0, at), f: data.slice(at + 1) };
@@ -1859,18 +1858,18 @@ function bellKeyboard() {
     return menuKeyboard(mainLayout('member'));
 }
 
-const snackbar = text => JSON.stringify({ type: "show_snackbar", text: text?.trim() ? text : 'Готово' });
-
 async function answerEvent(eventId, userId, peerId, text) {
     // тост — косметика: ВК отвечает 100 invalid event_id на повторный/старый
     // event (reconnect long poll, черновик старой клавиатуры) — не роняем
     // обработчик, древо уже применено, правку сообщения (editOrigin) делаем
     try {
+        const context = workerUpdates.getStore();
         return await vkApi("messages.sendMessageEventAnswer", {
             event_id: eventId,
             user_id: userId,
             peer_id: peerId,
-            event_data: snackbar(text)
+            event_data: JSON.stringify({ type: 'show_snackbar', text: formatToast(text,
+                context?.callbackId === eventId ? context.emoji : undefined) })
         });
     } catch (e) {
         console.error("answerEvent:", e.message, "(peer", peerId, "event", String(eventId).slice(0, 24) + ")");
@@ -3100,7 +3099,17 @@ const updateRouter = createUpdateRouter({
     datelessPanel, datelessView, closeDatelessPanel, deleteDatelessPerson, sendExactSearchResult,
     sendDatelessCard, datelessCardLine, datelessKeyboard, cardRecordByXref, eventRows, addressedEvents, legacyBellReply,
     matchesBot: username => [groupScreenName, groupId > 0 && 'club' + groupId].some(name => name && name.toLowerCase() === username.toLowerCase()),
-    withWorkerUpdate: (peerId, run) => workerUpdates.run({ peerId }, run),
+    withWorkerUpdate(peerId, run, callback) {
+        const p = unpay(callback?.payload);
+        const action = cards.decodeCard(p?.card)?.action ?? (p?.rel ? 'rel:' + p.rel
+            : p?.c === 'export' || p?.c === 'foc:export' ? `${p.c}:${p.f}`
+                : p?.c === 'dateless' ? `dateless:${p.a}` : p?.c ?? p);
+        let emoji = action === 'voice:list' ? (p.clear ? '👎' : '❌')
+            : action === 'voice:binding' ? (p.action === 'play' ? '▶️' : p.action === 'remove' ? '👎' : undefined)
+                : actionEmoji(action);
+        if (emoji && p?.rel && typeof p.bell === 'boolean') emoji += p.bell ? '🔔' : '🔕';
+        return workerUpdates.run({ peerId, callbackId: callback?.event_id || callback?.id, emoji }, run);
+    },
     get groupId() { return groupId; }, get ownerId() { return ownerId; },
 }, byPeer);
 

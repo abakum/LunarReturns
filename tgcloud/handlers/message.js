@@ -26,6 +26,7 @@ import { withChatGate, withChatReader } from '../lib/chat-gate.js';
 import { queueManualToday } from '../lib/manual-today.js';
 import { report as conflictReport } from '../lib/event-conflicts.cjs';
 import { addressedEvents, eventAt, eventForFocusCard, focusCardDepth } from '../lib/cloud-focus.js';
+import { exportProgress } from '../lib/menu-layout.cjs';
 import { readGedcom } from '../lib/gedcom-job.js';
 
 const todayCommand = /^\/today(?:@[a-z0-9_]+)?$/i;
@@ -592,7 +593,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const report = fileExport?.report ?? (text => api.sendMessage({ chat_id: chatId, text,
         ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}) }));
     if (format === 'bell') {
-        const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, fileExport ? '🔔' : '🔔⏳');
+        const { finish } = await (fileExport?.startWork ?? startWork)(chatId, message, exportProgress('bell'));
         try {
         if (resolved && focus?.focusBell) {
             const key = resolved.n + ' ' + resolved.d;
@@ -692,6 +693,12 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
             await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal, fileExport);
             if (!focus?.addressedEvents) console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
+        }
+        if (format === 'html' && fileExport?.startViewer) {
+            const linked = await db.get(`SELECT 1 FROM fam WHERE chat_id=:chat AND (husb IS NOT NULL OR wife IS NOT NULL)
+                UNION ALL SELECT 1 FROM chil WHERE chat_id=:chat LIMIT 1`, { ':chat': chatId });
+            if (!linked) return await report('связей пока нет');
+            return await fileExport.startViewer(format, { head: 'Древо чата', radius: 1 });
         }
         await gedcomStage?.('check');
         if (!(await hasTree(chatId, gedcomStage))) {

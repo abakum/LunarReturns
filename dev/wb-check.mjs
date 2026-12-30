@@ -264,7 +264,7 @@ test(`WB updates focused Bell dots and can cancel while the worker is busy: ${vi
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && p.text === '🔔⏳') {
+        if (method === 'sendMessage' && p.text === '🔔⏳.') {
             assert.equal(via, 'command', 'A button edits the source instead of opening a reply panel');
             panel = p;
         }
@@ -276,16 +276,16 @@ test(`WB updates focused Bell dots and can cancel while the worker is busy: ${vi
         if (method === editMethod && p.message_id === 88) {
             if (via !== 'command') assert.deepEqual(p.reply_markup, markup);
             const label = p.text ?? p.caption;
-            const base = via === 'command' ? '🔔⏳' : '1 Анна 1970-01-07\n🔔⏳';
+            const base = via === 'command' ? '🔔⏳.' : '1 Анна 1970-01-07\n🔔⏳.';
             if (via !== 'command' && label === base) return ok({ message_id: 88 });
             assert.ok(label.startsWith(base) && /^\.+$/.test(label.slice(base.length)), 'Cancelled Bell must not publish its list');
             assert.equal(Atomics.load(running, 0), 1);
             if (via === 'command') assert.deepEqual(p.reply_markup, panel.reply_markup);
             dots.resolve();
         }
-        if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === 'Выгрузка отменена';
+        if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === '❌ Выгрузка отменена';
         if (method === 'deleteMessage' && p.message_id === 88) { removed.resolve(); return ok(true); }
-        return ok({ message_id: p.message_id ?? (panel && p.text === '🔔⏳' ? 88 : 89) });
+        return ok({ message_id: p.message_id ?? (panel && p.text === '🔔⏳.' ? 88 : 89) });
     }, { pool });
     assert.ok(cancelled);
     assert.ok(otherChat);
@@ -378,6 +378,170 @@ test('WB /ctoday hands off paged reads and publications with SQLite marks and no
     assert.ok(marks.some(mark => mark.stage === 'today.end' && mark.outcome === 'unconfirmed' && mark.overBudget));
 });
 
+test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
+    const s = await setup(t);
+    const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
+    t.after(() => db.close());
+    localSqlite.ensureSchema(db, 'polling');
+    localState.initState(db, 22);
+    db.exec(`INSERT INTO indi(chat,xref,name,birt_d) VALUES
+        (55,'I1','Анна','1950-01-07'),(55,'10','Борис','1970-01-07'),(55,'2','Вера','1990-01-07'),(55,'I4','Дарья','2010-01-07');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4996)
+        INSERT INTO indi(chat,xref,name,birt_d) SELECT 55,'N'||i,'Noise '||i,'1980-05-01' FROM n;
+        INSERT INTO fam(chat,xref,husb) VALUES (55,'F1','I1'),(55,'F2','10'),(55,'F3','2');
+        INSERT INTO chil(chat,fam,indi) VALUES (55,'F1','10'),(55,'F2','2'),(55,'F3','I4');
+        INSERT INTO links(chat,p,c) VALUES (55,'Анна 1950-01-07','Борис 1970-01-07'),(55,'Борис 1970-01-07','Вера 1990-01-07'),(55,'Вера 1990-01-07','Дарья 2010-01-07');
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1800)
+        INSERT INTO indi(chat,xref,name,birt_d,note) SELECT 56,'I'||i,'Member '||i||' '||hex(zeroblob(175)),
+            '1950-01-07',replace(hex(zeroblob(105)),'00','annotation text') FROM n;
+        INSERT INTO fam(chat,xref,husb) VALUES (56,'F1','I1');
+        INSERT INTO chil(chat,fam,indi) VALUES (56,'F1','I2');
+        INSERT INTO links(chat,p,c) SELECT 56, a.name||' 1950-01-07', b.name||' 1950-01-07'
+            FROM indi a JOIN indi b ON a.chat=b.chat WHERE a.chat=56 AND a.xref='I1' AND b.xref='I2';`);
+    db.prepare("UPDATE indi SET note=? WHERE chat=55 AND xref='I1'").run('Text </script> \\ " \u2028 \u2029 \u{1F642}');
+    const uploads = [], outputs = [];
+    const refs = cards.pollingMarkup({ inline_keyboard: [[{ text: '🔔', callback_data: 'focbell' }]] },
+        cards.cardRecord(55, { n: 'Анна', d: '1950-01-07', xref: 'I1' }, 1));
+    const quoted = { message_id: 41, chat: { id: 55, type: 'private' }, from: { id: 22, is_bot: true }, text: 'Анна 1950-01-07', reply_markup: refs };
+    await s.run(async (method, params, stop) => {
+        if (method === 'getUpdates') {
+            if (params.offset === 0) return ok([message(1, '/chtml3@another_bot Анна 1950-01-07'), message(2, '/chtml3@test_bot Анна 1950-01 --budget=3'),
+                { update_id: 3, message: { ...message(3, '/chtml3').message, reply_to_message: quoted } }, message(4, '/html3 Анна 1950-01-07'),
+                ...['/chtml', '/html'].map((command, i) => ({ update_id: 5 + i, message: { ...message(5 + i, command).message, chat: { id: 56, type: 'private' } } }))]);
+            await stop.abort();
+            return ok([]);
+        }
+        if (method === 'editMessageMedia' || method === 'sendDocument') {
+            if (method === 'editMessageMedia') assert.equal(params.get('message_id'), '88');
+            const bytes = Buffer.from(await params.get(method === 'editMessageMedia' ? 'file' : 'document').arrayBuffer());
+            uploads.push({ chat: Number(params.get('chat_id')), bytes });
+        }
+        if (method === 'sendMessage' || method === 'editMessageText') outputs.push([params.chat_id, params.text]);
+        return ok({ message_id: 88 });
+    });
+    assert.equal(uploads.length, 5, JSON.stringify({ chats: uploads.map(row => row.chat), outputs: outputs.filter(row => row[0] === 56),
+        failures: s.logs.filter(line => /failed|limit/i.test(line)).slice(-15) }));
+    const focused = uploads.filter(row => row.chat === 55).map(row => row.bytes);
+    const whole = uploads.filter(row => row.chat === 56).map(row => row.bytes);
+    assert.ok(focused.every(html => html.equals(focused[0])), 'Same bytes for both stand routes and the ordinary command');
+    assert.ok(whole[0].equals(whole[1]), 'Same bytes for whole-tree exports');
+    assert.match(whole[0].toString(), /Member 1800/);
+    assert.ok(whole[0].length > 4 * 1024 * 1024);
+    assert.match(focused[0].toString(), /Дарья/);
+    assert.doesNotMatch(focused[0].toString(), /Noise 1/);
+    const json = /<script id="tree-data" type="application\/json">(.*?)<\/script>/s.exec(focused[0].toString())[1];
+    assert.match(json, /\\u003c\/script>.*\\u2028.*\\u2029.*\u{1F642}/u);
+    assert.deepEqual(Object.keys(JSON.parse(json).annotations), ['2', '10', 'I1', 'I4']);
+    const marks = s.logs.filter(line => line.startsWith('WB Chat: chtml ')).map(line => JSON.parse(line.slice('WB Chat: chtml '.length)));
+    assert.equal(marks.filter(mark => mark.phase === 'render' && mark.stage.startsWith('export.viewer.render.stream blocks=')).length, 3);
+    assert.ok(!marks.some(mark => mark.phase === 'render' && mark.stage.startsWith('export.viewer.gedcom.restore')));
+    const first = marks.filter(mark => mark.budgetMs === 3000);
+    assert.equal(first.filter(mark => mark.stage === 'export.viewer.read.indi').length, 10);
+    const large = marks.find(mark => mark.stage.startsWith('export.viewer.model.size') && mark.stage.includes('chart=skipped'));
+    assert.ok(large);
+    assert.match(large.stage, /chart=skipped chartUnits=0.*annotationUnits=0.*limitUnits=33554432$/);
+    assert.ok(Number(/modelUnits=(\d+)/.exec(large.stage)[1]) < 4 * 1024 * 1024);
+    const slices = marks.filter(mark => mark.operation === large.operation && mark.stage.startsWith('export.viewer.annotations.saved'));
+    let cursor = 0, units = 0;
+    for (const { stage, phase } of slices) {
+        assert.equal(phase, 'annotations');
+        const [, from, next, size] = /from=(\d+) cursor=(\d+).*units=(\d+)/.exec(stage);
+        assert.equal(+from, cursor);
+        assert.ok(+next > cursor && +next - cursor <= 256);
+        cursor = +next;
+        units = +size;
+    }
+    assert.equal(cursor, 1800);
+    assert.ok(units > 1024 * 1024, 'Fixture exercises multi-block annotation storage');
+    for (const stage of ['export.viewer.model.selection', 'export.viewer.gedcom', 'export.viewer.gedcom.restore', 'export.viewer.model.chart', 'export.viewer.annotations', 'export.viewer.render'])
+        assert.ok(first.some(mark => mark.stage === stage), stage);
+    const yielded = marks.find(mark => mark.stage.startsWith('export.viewer.gedcom.yield from=0 cursor=2048'));
+    assert.ok(yielded);
+    assert.ok(!marks.some(mark => mark.stage.startsWith('export.viewer.gedcom.replay')));
+    const positions = marks.filter(mark => mark.operation === yielded.operation && mark.stage.startsWith('export.viewer.gedcom.position'));
+    let record = 0, line = 0, partial = false;
+    assert.ok(positions.length > 2);
+    for (const mark of positions) {
+        const [, fromRecord, fromLine, nextRecord, nextLine] = /fromRecord=(\d+) fromLine=(\d+) record=(\d+) line=(\d+)/.exec(mark.stage);
+        assert.deepEqual([+fromRecord, +fromLine], [record, line]);
+        partial ||= +fromLine > 0;
+        [record, line] = [+nextRecord, +nextLine];
+    }
+    assert.ok(partial, 'Fixture resumes inside a partially saved record');
+    assert.equal(line, 0);
+    assert.equal(marks.filter(mark => mark.stage === 'sent').length, 3);
+    for (const table of ['lr_chtml_job', 'lr_chtml_block', 'ged_export_job']) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
+});
+
+test('WB /chtml cancellation or budget timeout stops worker and leaves no staging', async t => {
+    for (const stopStage of ['timeout', 'read', 'annotations', 'render']) {
+        const s = await setup(t);
+        const abort = stopStage !== 'timeout';
+        const entered = Promise.withResolvers();
+        const hook = 'data:text/javascript,' + encodeURIComponent(`
+            import { parentPort } from 'node:worker_threads';
+            const stall = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12000);
+            if (${stopStage === 'render'}) {
+                const post = parentPort.postMessage.bind(parentPort);
+                parentPort.postMessage = (...args) => {
+                    post(...args);
+                    if (args[0].stage === 'export.viewer.render.first-block') stall();
+                };
+            } else {
+                const on = parentPort.on.bind(parentPort);
+                parentPort.on = (type, cb) => on(type, type !== 'message' ? cb : message => {
+                    if (message.op === 'wb_viewer_step' && message.input.step === ${stopStage === 'annotations' ? 7 : 0}) stall();
+                    cb(message);
+                });
+            }
+        `);
+        const workers = createExportPool(undefined, { execArgv: ['--import', hook] });
+        t.after(() => workers.close());
+        const pool = { async open(...args) {
+            if (stopStage === 'render') {
+                const onProgress = args[4];
+                args[4] = mark => {
+                    onProgress(mark);
+                    if (mark.stage === 'export.viewer.render.first-block') entered.resolve();
+                };
+                return workers.open(...args);
+            }
+            const lease = await workers.open(...args);
+            return { ...lease, step(op, input) {
+                if (input.step === (stopStage === 'annotations' ? 7 : 0)) entered.resolve();
+                return lease.step(op, input);
+            } };
+        } };
+        let cancel, failure, removed;
+        await s.run(async (method, params, stop) => {
+            if (method === 'getUpdates') {
+                if (params.offset === 0) return ok([message(1, 'Анна 1950-01-07'), message(2, `/chtml3 Анна 1950-01-07 --budget=${abort ? 9 : 1}`)]);
+                if (abort && params.offset === 3) {
+                    await entered.promise;
+                    if (stopStage === 'render') {
+                        const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+                        try { assert.ok(db.prepare("SELECT count(*) AS n FROM lr_chtml_block WHERE kind='bytes'").get().n > 0); }
+                        finally { db.close(); }
+                    }
+                    return ok([{ update_id: 3, callback_query: { id: 'cancel', from: { id: 11 }, data: cancel,
+                        message: { chat: { id: 55, type: 'private' }, message_id: 88 } } }]);
+                }
+                await stop.abort(); return ok([]);
+            }
+            if (method === 'sendMessage' && params.text.endsWith('🌐⏳.')) cancel = params.reply_markup.inline_keyboard[0][0].callback_data;
+            if (method === 'editMessageText' && params.text.startsWith('Не удалось завершить шаг')) failure = true;
+            if (method === 'deleteMessage' && params.message_id === 88) { removed = true; return ok(true); }
+            assert.notEqual(method, 'editMessageMedia');
+            return ok({ message_id: 88 });
+        }, { pool });
+        assert.ok(abort ? removed : failure);
+        if (stopStage === 'annotations') assert.ok(s.logs.some(line => /"stage":"start".*"phase":"annotations"/.test(line)));
+        const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
+        try { for (const table of ['lr_chtml_job', 'lr_chtml_block', 'ged_export_job']) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0); }
+        finally { db.close(); }
+    }
+});
+
 test('WB /cgedcom replays the stored line prefix and resumes across task calls', async t => {
     const s = await setup(t);
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
@@ -415,7 +579,7 @@ test('WB /cgedcom replays the stored line prefix and resumes across task calls',
                 update.message.message_thread_id = 42;
                 return ok([update]);
             }
-            if (method === 'sendMessage' && params.text === 'ged⏳') {
+            if (method === 'sendMessage' && params.text === '🧬⏳.') {
                 panels.push(params);
                 return ok({ message_id: 88 });
             }
@@ -515,7 +679,7 @@ test('WB /cgedcom holds its chat but permits urgent cancellation and other chats
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && params.text === 'ged⏳') button = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'sendMessage' && params.text === '🧬⏳.') button = params.reply_markup.inline_keyboard[0][0].callback_data;
         if (method === 'sendMessage' && params.chat_id === 56) {
             const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
             try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 2); }
@@ -528,7 +692,7 @@ test('WB /cgedcom holds its chat but permits urgent cancellation and other chats
         return ok({ message_id: 88 });
     }, { pool });
     assert.ok(interrupted);
-    assert.deepEqual(toasts, ['Запрос устарел или недоступен', 'Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Запрос устарел или недоступен', '❌ Выгрузка отменена']);
     assert.equal((await s.cursor()).offset, 7);
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
     try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 3); }
@@ -553,7 +717,7 @@ test('WB /cgedcom stop removes the output and releases its chat during a publica
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && params.text === 'ged⏳') button = params.reply_markup.inline_keyboard[0][0].callback_data;
+        if (method === 'sendMessage' && params.text === '🧬⏳.') button = params.reply_markup.inline_keyboard[0][0].callback_data;
         if (method === 'editMessageMedia') { attempts++; return error(502); }
         if (method === 'deleteMessage') { cancelled.resolve(); return ok(true); }
         return ok({ message_id: 88 });
@@ -592,7 +756,7 @@ test('WB /cgedcom refuses an occupied SQLite semaphore but can reclaim an expire
                 db.prepare('UPDATE ged_export_job SET expires=0 WHERE job_key=?').run('chat:55');
             } finally { db.close(); }
         }
-        if (method === 'sendMessage' && params.text === 'ged⏳') panel = true;
+        if (method === 'sendMessage' && params.text === '🧬⏳.') panel = true;
         return ok({ message_id: 88 });
     });
     assert.ok(busy && panel);
@@ -604,7 +768,7 @@ test('WB rejects every stale card action and supports exact reply deletion witho
     const sent = [];
     const run = batch => s.run(async (method, params, stop, signal) => {
         if (method === 'getUpdates') {
-            if (!batch.length && sent.some(([m, p]) => m === 'sendMessage' && /^(?:ged|html|pdf|epub)⏳$/.test(p.text))
+            if (!batch.length && sent.some(([m, p]) => m === 'sendMessage' && /^(?:🧬|🌐|🖨️|📖)⏳\.$/.test(p.text))
                 && !sent.some(([m]) => m === 'editMessageMedia')) {
                 await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
                 signal.throwIfAborted();
@@ -628,7 +792,7 @@ test('WB rejects every stale card action and supports exact reply deletion witho
     await run(oldButtons.map((btn, i) => ({ update_id: i + 2, callback_query: { id: String(i), data: btn.callback_data,
         from: { id: 11 }, message: { message_id: 101, chat: { id: 55, type: 'private' } } } })));
     const effects = sent.slice(start);
-    assert.equal(effects.filter(([m, p]) => m === 'answerCallbackQuery' && p.text === cards.STALE).length, oldButtons.length - 1);
+    assert.equal(effects.filter(([m, p]) => m === 'answerCallbackQuery' && p.text.endsWith(cards.STALE)).length, oldButtons.length - 1);
     assert.equal(effects.filter(([m, p]) => m === 'editMessageText' && p.text.startsWith('1 Мария')).length, oldButtons.length - 1);
     assert.deepEqual(effects.filter(([m]) => m === 'deleteMessage').map(([, p]) => p.message_id), [101]);
     assert.ok(!effects.some(([m, p]) => m === 'editMessageMedia' || m === 'editMessageText' && p.message_id === 101));
@@ -1184,7 +1348,7 @@ test('WB accepts backup cancellation from the next poll while upload waits', { t
     finally { db.close(); }
     assert.ok(done);
     assert.equal(uploads, 1);
-    assert.deepEqual(toasts.slice(-2), [['4', 'Запрос устарел или недоступен'], ['5', 'Замена отменена']]);
+    assert.deepEqual(toasts.slice(-2), [['4', '❌ Запрос устарел или недоступен'], ['5', '❌ Замена отменена']]);
     assert.equal((await s.cursor()).offset, 6);
 });
 
@@ -1239,7 +1403,7 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
         if (method === 'editMessageText' && params.text === '🧬 Идёт замена древа ⏳')
             button = params.reply_markup.inline_keyboard[0][0].callback_data;
         if (method === 'answerCallbackQuery' && params.callback_query_id === '5') {
-            assert.equal(params.text, 'Отменяю замену');
+            assert.equal(params.text, '❌ Отменяю замену');
             assert.equal((await s.cursor()).offset, 4);
             cancelSeen.resolve();
         }
@@ -1284,9 +1448,9 @@ test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage') assert.doesNotMatch(params.text, /⏳$/, 'No separate progress panel for a button');
+        if (method === 'sendMessage') assert.doesNotMatch(params.text, /⏳\.$/, 'No separate progress panel for a button');
         if (method === (format === 'csv' ? 'editMessageCaption' : 'editMessageText') && params.message_id === 90) {
-            assert.equal(params.text ?? params.caption, icon + '⏳');
+            assert.equal(params.text ?? params.caption, icon + '⏳.');
             assert.deepEqual(params.reply_markup, markup);
             sawProgress = true;
         }
@@ -1309,7 +1473,7 @@ test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000
     assert.equal(files.length, 1);
     assert.equal(files[0], 'Древо чата.' + extension);
     assert.deepEqual(removed, [90]);
-    assert.deepEqual(toasts.slice(-2), [['2', 'Готовлю выгрузку…'], ['3', 'Выгрузка отменена']]);
+    assert.deepEqual(toasts.slice(-2), [['2', icon + ' Готовлю выгрузку…'], ['3', '❌ Выгрузка отменена']]);
     assert.equal((await s.cursor()).offset, 4);
 });
 
@@ -1332,7 +1496,7 @@ test('WB interrupts standalone export while retry waits', { timeout: 15000 }, as
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && params.text === 'ged⏳') panel = params;
+        if (method === 'sendMessage' && params.text === '🧬⏳.') panel = params;
         if (method === 'editMessageMedia') { uploads++; return error(502); }
         if (method === 'deleteMessage') { assert.equal(params.message_id, 88); closedSignal.resolve(); }
         if (method === 'answerCallbackQuery') toasts.push(params.text);
@@ -1343,7 +1507,7 @@ test('WB interrupts standalone export while retry waits', { timeout: 15000 }, as
         await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
         signal.throwIfAborted();
     } });
-    assert.deepEqual(toasts, ['Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Выгрузка отменена']);
     assert.equal(uploads, 1);
     assert.equal((await s.cursor()).offset, 4);
 });
@@ -1447,9 +1611,9 @@ test('WB updates progress and cancels /html while its worker is computing', { ti
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && params.text === 'html⏳') prompt = params;
-        if (method === 'editMessageText' && /^html⏳\.+$/.test(params.text) && Atomics.load(running, 0) === 1) duringSilence++;
-        if (method === 'editMessageText' && /^html⏳\.+$/.test(params.text) && Atomics.load(running, 0) === 2) {
+        if (method === 'sendMessage' && params.text === '🌐⏳.') prompt = params;
+        if (method === 'editMessageText' && /^🌐⏳\.{2,}$/.test(params.text) && Atomics.load(running, 0) === 1) duringSilence++;
+        if (method === 'editMessageText' && /^🌐⏳\.{2,}$/.test(params.text) && Atomics.load(running, 0) === 2) {
             assert.equal(params.message_id, 88);
             assert.deepEqual(params.reply_markup, prompt.reply_markup);
             progress.resolve();
@@ -1461,7 +1625,7 @@ test('WB updates progress and cancels /html while its worker is computing', { ti
     }, { pool });
     assert.equal(closed, true);
     assert.equal(duringSilence, 0);
-    assert.deepEqual(toasts, ['Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Выгрузка отменена']);
     assert.equal((await s.cursor()).offset, 4);
 });
 
@@ -1478,7 +1642,7 @@ for (const progressError of [null, 429, 502]) test(`WB retries standalone GEDCOM
             return ok([]);
         }
         seen.push([method, params]);
-        if (progressError && method === 'editMessageText' && /^ged⏳\.+$/.test(params.text)) return error(progressError);
+        if (progressError && method === 'editMessageText' && /^🧬⏳\.{2,}$/.test(params.text)) return error(progressError);
         if (method === 'editMessageMedia') {
             assert.ok(params instanceof FormData);
             assert.equal(params.get('chat_id'), '55');
@@ -1497,11 +1661,11 @@ for (const progressError of [null, 429, 502]) test(`WB retries standalone GEDCOM
     assert.match(exported, /Анна/);
     assert.deepEqual(targets, Array(5).fill('88'));
     assert.deepEqual(waits, Array(4).fill(10000));
-    const dots = seen.filter(([method, params]) => method === 'editMessageText' && /^ged⏳\.+$/.test(params.text));
+    const dots = seen.filter(([method, params]) => method === 'editMessageText' && /^🧬⏳\.{2,}$/.test(params.text));
     const counts = progressError ? [1] : [1, 2, 3, 4, 5];
     assert.equal(dots.length, counts.length);
     assert.deepEqual(dots.map(([, params]) => [params.message_id, params.text, params.reply_markup.inline_keyboard[0][0].text]),
-        counts.map(count => [88, 'ged⏳' + '.'.repeat(count), '❌']));
+        counts.map(count => [88, '🧬⏳.' + '.'.repeat(count), '❌']));
 });
 
 test('WB publishes one HTML from a button and one full register from /links', async t => {
@@ -1520,7 +1684,7 @@ test('WB publishes one HTML from a button and one full register from /links', as
             stop.abort();
             return ok([]);
         }
-        if (['sendMessage', 'editMessageText'].includes(method) && params.text.endsWith('⏳')) progress.push([method, params.text, params.message_id]);
+        if (['sendMessage', 'editMessageText'].includes(method) && params.text.endsWith('⏳.')) progress.push([method, params.text, params.message_id]);
         if (method === 'editMessageMedia') {
             documents.push(params.get('file').name);
             if (documents.at(-1).endsWith('.html')) {
@@ -1533,8 +1697,8 @@ test('WB publishes one HTML from a button and one full register from /links', as
         return ok({ message_id: params.message_id ?? 90 });
     });
     assert.deepEqual(documents.map(name => name.match(/(?:\.ged\.txt|\.html)$/)?.[0]), ['.ged.txt', '.html']);
-    assert.deepEqual(progress.filter(([, label]) => /^(?:ged\.txt|🌐)⏳$/.test(label)),
-        [['sendMessage', 'ged.txt⏳', undefined], ['editMessageText', '🌐⏳', 91]]);
+    assert.deepEqual(progress.filter(([, label]) => /^(?:🔗|🌐)⏳\.$/.test(label)),
+        [['sendMessage', '🔗⏳.', undefined], ['editMessageText', '🌐⏳.', 91]]);
     const stages = log.mock.calls.filter(({ arguments: args }) => args[0] === 'DNA export timing:')
         .map(({ arguments: args }) => {
             assert.match(args[1], /^chat:55 /);
@@ -1577,7 +1741,7 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
         return ok({ message_id: params.message_id ?? 100 });
     }, { wait: async () => {} });
     const changes = calls.filter(([method]) => method === 'editMessageCaption').map(([, params]) => params);
-    assert.deepEqual(changes.map(p => p.caption), ['delete refused', 'unconfirmed send'].includes(scenario) ? ['🔔⏳', caption] : ['🔔⏳']);
+    assert.deepEqual(changes.map(p => p.caption), ['delete refused', 'unconfirmed send'].includes(scenario) ? ['🔔⏳.', caption] : ['🔔⏳.']);
     assert.ok(changes.every(p => p.message_id === source && JSON.stringify(p.reply_markup) === JSON.stringify(markup)));
     assert.equal(calls.filter(([method, params]) => method === 'editMessageText' && params.message_id === source).length,
         scenario === 'caption refused' ? 0 : 1);
@@ -1585,7 +1749,7 @@ test(`WB Bell replaces a file post only after text delivery is confirmed: ${scen
     const result = calls.filter(([method, params]) => method === (scenario === 'caption refused' ? 'editMessageText' : 'sendMessage') && params.text === content);
     assert.equal(result.length, 1);
     assert.deepEqual(result[0][1].reply_markup, markup);
-    const panel = calls.find(([method, params]) => method === 'sendMessage' && params.text === '🔔⏳');
+    const panel = calls.find(([method, params]) => method === 'sendMessage' && params.text === '🔔⏳.');
     const sent = scenario === 'caption refused' ? panel[1] : result[0][1];
     assert.equal(sent.message_thread_id, 42);
     assert.deepEqual(sent.reply_parameters, scenario === 'no original reply' ? undefined : { message_id: quoted });
@@ -1646,8 +1810,8 @@ test(`WB focused Bell tries a text edit on the same media post: ${scenario}`, as
         : scenario === 'unconfirmed' ? 'text.unconfirmed' : 'text.confirmed', source]]);
     assert.deepEqual(calls.filter(([method]) => method === 'editMessageMedia').map(([, kind]) => kind), ['document']);
     const edits = calls.filter(([method]) => method === 'editMessageText' || method === 'editMessageCaption').map(([, params]) => params);
-    assert.ok(edits.some(p => p.text === `${head}\n🧬⏳` && p.message_id === source));
-    assert.ok(edits.some(p => p.caption === `${head}\n🔔⏳` && p.message_id === source));
+    assert.ok(edits.some(p => p.text === `${head}\n🧬⏳.` && p.message_id === source));
+    assert.ok(edits.some(p => p.caption === `${head}\n🔔⏳.` && p.message_id === source));
     if (scenario === 'success' || scenario === 'old pixel') {
         assert.match(media.text, /^1 Анна 1970-01-07[\s\S]+Борис/);
         assert.equal(edits.filter(p => p.text?.includes('Борис') && p.message_id === source).length, scenario === 'success' ? 2 : 1);
@@ -1693,7 +1857,7 @@ test(`WB only falls back to a reply panel after a definitive refusal: ${scenario
         }
         return ok({ message_id: params.message_id ?? 100 });
     }, { wait: async () => {} });
-    const extra = calls.filter(([method, params]) => method === 'sendMessage' && params.text === '🧬⏳');
+    const extra = calls.filter(([method, params]) => method === 'sendMessage' && params.text === '🧬⏳.');
     if (scenario === 'unsupported media') {
         assert.deepEqual(targets, [90, 100]);
         assert.equal(files[1], files[0]);
@@ -1733,7 +1897,7 @@ test('WB cancels one standalone format during retry without losing the other fil
         calls.push([method, params]);
         if (method === 'editMessageText' && params.message_id === 90)
             return Response.json({ ok: false, error_code: 400, description: "message can't be edited" }, { status: 400 });
-        if (method === 'sendMessage' && /^(?:🧬|📖|🌐)⏳$/.test(params.text)) panels.push({ ...params, id: ++id });
+        if (method === 'sendMessage' && /^(?:🧬|📖|🌐)⏳\.$/.test(params.text)) panels.push({ ...params, id: ++id });
         if (method === 'editMessageMedia') {
             const target = Number(params.get('message_id'));
             const name = params.get('file').name;
@@ -1754,7 +1918,7 @@ test('WB cancels one standalone format during retry without losing the other fil
         retry.resolve();
         return delay(ms, value, { signal });
     } });
-    assert.deepEqual(panels.map(panel => panel.text), ['🧬⏳', '📖⏳', '🌐⏳']);
+    assert.deepEqual(panels.map(panel => panel.text), ['🧬⏳.', '📖⏳.', '🌐⏳.']);
     assert.ok(panels.every(p => p.reply_parameters.message_id === 90 && p.message_thread_id === 42));
     const buttons = panels.map(p => p.reply_markup.inline_keyboard[0][0].callback_data);
     assert.equal(new Set(buttons).size, 3);
@@ -1766,9 +1930,9 @@ test('WB cancels one standalone format during retry without losing the other fil
     assert.deepEqual(calls.filter(([m]) => m === 'deleteMessage').map(([, p]) => p.message_id), [panels[1].id]);
     assert.ok(calls.some(([m, p]) => m === 'editMessageReplyMarkup' && p.message_id === panels[0].id));
     const toast = id => calls.find(([m, p]) => m === 'answerCallbackQuery' && p.callback_query_id === id)?.[1].text;
-    assert.equal(toast('6'), 'Запрос устарел или недоступен');
-    assert.equal(toast('7'), 'Выгрузка отменена');
-    assert.equal(toast('8'), 'Запрос устарел или недоступен');
+    assert.equal(toast('6'), '❌ Запрос устарел или недоступен');
+    assert.equal(toast('7'), '❌ Выгрузка отменена');
+    assert.equal(toast('8'), '❌ Запрос устарел или недоступен');
     assert.ok(!calls.some(([m]) => m === 'sendDocument'));
 });
 
@@ -1782,8 +1946,8 @@ test('WB /links does not recreate a file panel with an unknown ID; /csv is indep
             stop.abort();
             return ok([]);
         }
-        if (method === 'sendMessage' && /^(?:ged\.txt|ged\.csv)⏳$/.test(params.text)) {
-            assert.equal(params.text, attempts === 0 ? 'ged.txt⏳' : 'ged.csv⏳');
+        if (method === 'sendMessage' && /^(?:🔗|🧾)⏳\.$/.test(params.text)) {
+            assert.equal(params.text, attempts === 0 ? '🔗⏳.' : '🧾⏳.');
             if (++attempts === 1) throw new Error('panel creation response lost');
             assert.equal(params.reply_parameters.message_id, message(3, '/csv').message.message_id);
             return ok({ message_id: 91 });

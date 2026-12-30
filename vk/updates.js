@@ -14,11 +14,14 @@ function createUpdateRouter(deps, byPeer) {
         const { type, payload, chatId: peerId, source, update } = event;
         if (type === 'message_event') logCallback(console, 'vk', { chat: peerId, messageId: payload.conversation_message_id,
             callback: payload.event_id || payload.id, payload: deps.unpay(payload.payload) });
-        if (source === 'long_poll' && await deps.routeGroupAccess?.(update.type, payload, peerId)) return;
-        if (deps.groupAllowed?.(peerId) === false) return;
-        const run = () => router.invoke(event, { deps, peerId, source, update, groupId, ownerId: deps.ownerId, apply });
+        const run = async () => {
+            if (source === 'long_poll' && await deps.routeGroupAccess?.(update.type, payload, peerId)) return;
+            if (deps.groupAllowed?.(peerId) === false) return;
+            return router.invoke(event, { deps, peerId, source, update, groupId, ownerId: deps.ownerId, apply });
+        };
         try {
-            return await (source === 'long_poll' && deps.withWorkerUpdate ? deps.withWorkerUpdate(peerId, run) : run());
+            return await ((source === 'long_poll' || type === 'message_event') && deps.withWorkerUpdate
+                ? deps.withWorkerUpdate(source === 'long_poll' ? peerId : undefined, run, type === 'message_event' ? payload : undefined) : run());
         } catch (e) {
             if (!deps.isWorkerCancelled?.(e)) throw e;
         }

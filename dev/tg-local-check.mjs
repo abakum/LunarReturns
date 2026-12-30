@@ -271,7 +271,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     await run({ updates: [focused, message(1001, 44, '/csv Юбиляр <&> 1980-12-28'),
         message(1002, 44, '/bell@another_bot Юбиляр <&> 1980-12-28')] });
     const checks = replies.slice(beforeFocus);
-    const loading = checks.findIndex(([method, args]) => method === 'sendMessage' && args.text === '🔔⏳');
+    const loading = checks.findIndex(([method, args]) => method === 'sendMessage' && args.text === '🔔⏳.');
     assert.equal(checks[loading][1].message_thread_id, 42);
     const focus = checks.find(([method, args]) => method === 'editMessageText' && args.message_id === 101 + beforeFocus + loading);
     assert.match(focus?.[1].text, /^1 Юбиляр <&> 1980-12-28/);
@@ -339,7 +339,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     await run({ updates: [exportTap, repeat, repeatProgress] });
     let calls = sourceCalls(start, exportTap, repeat, repeatProgress);
     assert.ok(calls.every(([method, args]) => method.startsWith('editMessage') && Number(args.message_id) === source.message_id));
-    assert.deepEqual(calls.slice(0, 2).map(([, args]) => args.text), ['🧬⏳', '🧬⏳.']);
+    assert.deepEqual(calls.slice(0, 2).map(([, args]) => args.text), ['🧬⏳.', '🧬⏳..']);
     assert.equal(calls.filter(([method]) => method === 'editMessageMedia').length, 1, JSON.stringify(calls));
     assert.match(await calls.at(-1)[1].file.text(), /0 HEAD/);
     assert.deepEqual(JSON.parse(calls.at(-1)[1].reply_markup), markup);
@@ -350,7 +350,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         await run({ updates: [bell] });
         calls = sourceCalls(start, bell);
         assert.deepEqual(calls.slice(0, 2).map(([method, args]) => [method, args.caption, args.reply_markup]),
-            [['editMessageCaption', '🔔⏳', markup], ['editMessageCaption', '🔔⏳.', markup]]);
+            [['editMessageCaption', '🔔⏳.', markup], ['editMessageCaption', '🔔⏳..', markup]]);
         const [method, list] = calls.at(-1);
         assert.equal(method, 'editMessageCaption');
         assert.match(list.caption, /Юбиляр/, JSON.stringify(calls));
@@ -369,7 +369,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
 
     start = replies.length;
     const refusedCaption = originTap('export:bell', media());
-    await run({ updates: [refusedCaption], onReply: (method, args) => method === 'editMessageCaption' && args.caption === '🔔⏳'
+    await run({ updates: [refusedCaption], onReply: (method, args) => method === 'editMessageCaption' && args.caption === '🔔⏳.'
         && sendFailure("Bad Request: message can't be edited") });
     calls = sourceCalls(start, refusedCaption);
     assert.deepEqual(calls.map(([method]) => method), ['editMessageCaption']);
@@ -452,7 +452,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
             return [stranger, owner];
         }, async onReply(method, args, callSignal) {
             if (method === 'deleteMessage') deleted.resolve();
-            if (during === 'progress' ? method === 'editMessageText' && args.text === '🧬⏳.' : method === 'editMessageMedia') {
+            if (during === 'progress' ? method === 'editMessageText' && args.text === '🧬⏳..' : method === 'editMessageMedia') {
                 entered.resolve();
                 await deleted.promise;
                 assert.ok(callSignal.aborted);

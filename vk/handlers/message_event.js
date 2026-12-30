@@ -6,6 +6,7 @@ const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
 const { helpText } = require('../../tgcloud/lib/text.cjs');
 const { localDbStats, localTreeRowCount, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } = require('../../tgcloud/lib/tree-stats.cjs');
 const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs');
+const { exportProgress } = require('../../tgcloud/lib/menu-layout.cjs');
 const { createImportTiming } = require('../../tgcloud/lib/import-timing.cjs');
 const cards = require('../../tgcloud/lib/card-buttons.cjs');
 const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
@@ -119,7 +120,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
                     { heroXref: panel.xref, keys: { xrefs }, title: panel.name, current });
                 return;
             }
-            const loading = head + '\n🔗⏳';
+            const loading = head + '\n' + exportProgress('links');
             const indicator = { cmid, text: loading, keyboard: kb };
             const pack = await computeExport(peerId, 'branch', {}, { xref: panel.xref }, indicator);
             if (!current()) return;

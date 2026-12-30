@@ -52,7 +52,7 @@ install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcl
 cp -R -- tgcloud/handlers tgcloud/lib tgcloud/tasks "$app/tgcloud/"
 install -o root -g root -m 644 dev/polling-handlers.mjs "$app/dev/"
 install -d -o root -g root -m 755 "$app/runtime"
-install -o root -g root -m 644 runtime/*.cjs runtime/wb-ctoday.mjs "$app/runtime/"
+install -o root -g root -m 644 runtime/*.cjs runtime/wb-ctoday.mjs runtime/wb-chtml.mjs "$app/runtime/"
 install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"
 install -o root -g root -m 644 dev/tg-sqlite.mjs "$app/node_modules/sdk/db.js"
 install -o root -g root -m 644 lunarreturns-wb.js "$app/lunarreturns-wb.js"

@@ -5,6 +5,44 @@ const { isHelpText } = require('./text.cjs');
 
 const icons = Object.freeze({ gedcom: '🧬', links: '🔗', csv: '🧾', html: '🌐', epub: '📖', pdf: '🖨️', bell: '🔔' });
 const exportFormats = Object.freeze(Object.keys(icons));
+const exportProgress = format => {
+    const key = { 'ged.txt': 'links', 'ged.csv': 'csv' }[format] ?? format;
+    const icon = Object.hasOwn(icons, key) ? icons[key] : null;
+    return icon ? icon + '⏳.' : format + '⏳';
+};
+
+function actionEmoji(action) {
+    const data = typeof action === 'string' ? action : '';
+    const format = /^(?:foc:)?export:(gedcom|links|csv|html|epub|pdf|bell)$/.exec(data)?.[1];
+    if (format) return icons[format];
+    if (/^(?:close$|dateless:close$|work:cancel(?::|$)|backup:cancel:|gedexport:stop(?::|$)|job:stop:|xf:|voice:cancel$)/.test(data)) return '❌';
+    if (/^(?:del1(?::|$)|dateless:delete$|voice:delete$)/.test(data)) return '👎';
+    if (/^(?:foc:)?det(?::|$)/.test(data)) return '👀';
+    if (/^(?:foc:)?mon(?::|$)/.test(data)) return '🌙';
+    if (/^(?:bell(?::help)?|foc:?bell|dateless:bell)$/.test(data)) return icons.bell;
+    if (/^(?:tree|foc:?tree|dateless:tree)$/.test(data)) return icons.gedcom;
+    if (/^(?:flat|foc:?flat|dateless:flat|dateless:branch)$/.test(data)) return icons.links;
+    if (data === 'tree:delete') return '🗑️';
+    if (data === 'menu:calendar') return '📅';
+    if (data === 'menu:main') return '↩️';
+    if (data === 'voice:original') return '🎧';
+    if (data === 'voice:play') return '▶️';
+    const religion = /^rel:([a-z]+)(?::shown)?$/.exec(data)?.[1];
+    if (religion && Object.hasOwn(REL_DEFS, religion)) return REL_DEFS[religion].icon;
+}
+
+function formatToast(text, emoji, limit = 200) {
+    const body = text?.trim() || 'Готово';
+    const result = !emoji || body.startsWith(emoji) ? body : `${emoji} ${body}`;
+    return result.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function callbackToast(query, text, action = query?.data) {
+    const button = query?.message?.reply_markup?.inline_keyboard?.flat().find(item => item.callback_data === query.data);
+    const emoji = button ? button.text?.match(/\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*/gu)?.join('')
+        : actionEmoji(action);
+    return formatToast(text, emoji);
+}
 const fileButton = (format, focus = false) => [icons[format], (focus ? 'foc:' : '') + 'export:' + format];
 const close = ['❌', 'close'];
 const trash = ['🗑️', 'tree:delete'];
@@ -43,4 +81,4 @@ function isSlashMenu(markup, text) {
     return buttons.some(button => /^export:(?:gedcom|links|csv|html|epub|pdf|bell)$/.test(button.callback_data ?? '')) || isHelpText(text);
 }
 
-module.exports = { exportFormats, exportIcons: icons, mainLayout, focusLayout, focusMarkupState, isSlashMenu };
+module.exports = { exportFormats, exportIcons: icons, exportProgress, actionEmoji, formatToast, callbackToast, mainLayout, focusLayout, focusMarkupState, isSlashMenu };

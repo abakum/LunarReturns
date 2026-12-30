@@ -473,13 +473,52 @@ if (process.argv[2] === '--run-bundle') {
                 await assertClean();
             }
 
+            const [whole] = await sendViewer('html', chat.id, undefined, 'Древо чата', null, null, { message_id: 1 },
+                null, null, { publishAttachment: async (_chat, _reply, _format, make) => make() });
+            await submit('/');
+            const menu = [...panels.values()].at(-1);
+            const menuMarkup = menu.reply_markup;
+            for (const origin of [false, true]) {
+                const count = uploads().length;
+                const target = origin ? (await tap(menu, '🌐'), menu.message_id) : await submit('/html');
+                const reports = await drain();
+                assert.ok(reports.some(report => report.pages.length > 0));
+                const reading = reports.find(report => report.state.viewer?.stage === 'read');
+                assert.equal(reading.state.viewer.input.heroKey, undefined);
+                assert.ok(reports.some(report => report.log.includes('export.viewer.gedcom.position')));
+                assert.ok(reports.some(report => report.log.includes('export.viewer.annotations.saved')));
+                assert.ok(reports.some(report => report.log.includes('export.viewer.render.stream')));
+                assert.equal(await settle(reports.at(-1).input), 'done');
+                assert.equal(uploads().length, count + 1);
+                const { params } = uploads().at(-1);
+                const { media: document, caption } = params.media;
+                assert.equal(caption, 'Древо чата');
+                assert.equal(document.filename, 'Древо чата.html');
+                assert.equal(document.type, 'text/html');
+                assert.ok(NodeBuffer.from(document.bytes).equals(NodeBuffer.from(whole.bytes)), 'Whole-tree HTML matches the old renderer byte for byte');
+                const data = JSON.parse(strFromU8(document.bytes).match(/<script id="tree-data" type="application\/json">(.*?)<\/script>/s)[1]);
+                assert.equal(data.heroXref, null);
+                assert.match(data.gedcom, /0 @I54@ INDI\n1 NAME Unrelated/);
+                assert.doesNotMatch(data.gedcom, /PrivateBirthday|PrivateWedding|OtherChat/);
+                const panel = panels.get(params.message_id);
+                assert.equal(panel.message_thread_id, thread);
+                if (origin) {
+                    assert.equal(params.message_id, target);
+                    assert.deepEqual(params.reply_markup, menuMarkup);
+                } else {
+                    assert.equal(panel.reply_to_message.message_id, target);
+                    assert.deepEqual(params.reply_markup, { inline_keyboard: [] });
+                }
+                await assertClean();
+            }
+
             const before = uploads().length;
             const cancel = await submit(`/epub2 ${person}`);
             const read = await reach(step => step.next.viewer?.stage === 'model');
             const cancelPanel = filePanel(cancel);
             assert.ok(cancelPanel && (await partsOf(read.input)).length > 0);
             await tap(cancelPanel, '❌', { ...from, id: 9 });
-            assert.equal(lastToast(), 'Только инициатор операции');
+            assert.equal(lastToast(), '❌ Только инициатор операции');
             await tap(cancelPanel, '❌');
             assert.match(lastToast(), /отменена/);
             assert.ok((await drain()).every(step => !step.pages.length && !stagesOf(step).length));
@@ -555,7 +594,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(await settle(firstGedcom), 'cancelled');
             await assertClean();
 
-            const staleStart = await submit(`/html2 ${person}`);
+            const staleStart = await submit('/html');
             await reach(step => step.next.viewer?.stage === 'render');
             const late = pendingTasks.shift();
             const entering = Promise.withResolvers(), unblock = Promise.withResolvers();
@@ -758,10 +797,10 @@ if (process.argv[2] === '--run-bundle') {
             await tap('🔗');
             assert.equal(current.message_id, source);
             assert.match(current.text, /^2 Анна & 1950-01-07[\s\S]*Борис/);
-            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🔗⏳' && p.message_id === source));
+            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🔗⏳.' && p.message_id === source));
             await tap('🧬');
             assert.equal(sent.length, beforeFiles, 'Focused exports must not send new panels');
-            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🧬⏳' && p.message_id === source));
+            assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🧬⏳.' && p.message_id === source));
             assert.equal(current.media.media.filename.endsWith('.ged'), true);
             assert.equal(current.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
             const file = current.document;
@@ -791,7 +830,7 @@ if (process.argv[2] === '--run-bundle') {
             }
             assert.equal(sent.length, beforeFiles);
             assert.equal(deleted.length, 0);
-            assert.ok(edits.some(p => p.caption === '3 Анна & 1950-01-07\n🔔⏳' && p.message_id === source));
+            assert.ok(edits.some(p => p.caption === '3 Анна & 1950-01-07\n🔔⏳.' && p.message_id === source));
             assert.equal((await view(source)).radius, 3);
             assert.match(await trace(), /export\.origin\.caption\.edit[\s\S]*export\.origin\.caption\.confirmed/);
 
@@ -827,7 +866,7 @@ if (process.argv[2] === '--run-bundle') {
             const progress = edits.slice(longStart).find(p => p.method === 'editMessageCaption').caption;
             assert.ok(progress.length <= 1024);
             assert.ok(progress.isWellFormed());
-            assert.match(progress, /^1 Длинное имя [\s\S]+…\n🔔⏳$/);
+            assert.match(progress, /^1 Длинное имя [\s\S]+…\n🔔⏳\.$/);
             assert.match(current.caption, /…$/);
             assert.equal(current.document.file_id, 'long-ged');
             assert.equal(sent.length, beforeFiles);
@@ -918,8 +957,13 @@ if (process.argv[2] === '--run-bundle') {
                 const start = calls.length;
                 await click(panels.get(empty), 'export:' + format);
                 assert.equal(calls.length, start + 1, 'The callback queues without opening a separate progress post');
+                if (format === 'html') {
+                    await next();
+                    assert.equal(pendingTasks.length, 0, 'A tree without relations needs no viewer continuation');
+                }
                 await drain();
-                assert.equal(calls[start + 1].params.text, icon + '⏳');
+                assert.equal(calls[start].params.text, icon + ' Готовлю выгрузку…');
+                assert.equal(calls[start + 1].params.text, icon + '⏳.');
                 assert.equal(panels.get(empty).text, format === 'bell' ? 'Событий нет' : 'связей пока нет');
                 assert.deepEqual(panels.get(empty).reply_markup, originalMarkup);
             }
@@ -947,7 +991,7 @@ if (process.argv[2] === '--run-bundle') {
             const sentBeforeBell = count('sendMessage'), mediaBeforeBell = count('editMessageMedia');
             await click(sourcePanel, 'bell');
             await drain();
-            assert.equal(calls[beforeBell + 1].params.caption, '🔔⏳');
+            assert.equal(calls[beforeBell + 1].params.caption, '🔔⏳.');
             assert.equal(last('editMessageCaption').message_id, source);
             assert.match(last('editMessageCaption').caption, /Анна/);
             assert.equal(sourcePanel.document, lastAttachment);
@@ -989,7 +1033,7 @@ if (process.argv[2] === '--run-bundle') {
             const editTask = next();
             await editing.entered;
             await click(abortEdit, 'close');
-            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
+            assert.equal(last('answerCallbackQuery').text, '❌ Выгрузка остановлена');
             editing.release();
             await editTask;
             assert.ok(!panels.has(abortEdit.message_id));
@@ -1023,9 +1067,9 @@ if (process.argv[2] === '--run-bundle') {
             await click(lost, 'export:bell');
             assert.match(last('answerCallbackQuery').text, /занято/);
             await click(lost, 'close', { id: 9 });
-            assert.equal(last('answerCallbackQuery').text, 'Только инициатор операции');
+            assert.equal(last('answerCallbackQuery').text, '❌ Только инициатор операции');
             await click(lost, 'close');
-            assert.equal(last('answerCallbackQuery').text, 'Выгрузка остановлена');
+            assert.equal(last('answerCallbackQuery').text, '❌ Выгрузка остановлена');
             upload.release();
             await task;
             assert.ok(!panels.has(lost.message_id));
@@ -1077,7 +1121,7 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'sendMessage') {
                 const message_id = ++id;
                 sentPanels.push({ message_id, params });
-                if (/^[\w.]+⏳$/.test(params.text)) {
+                if (/^(?:🧬|🖨️|📖|🌐|🔗|🧾|🔔)⏳\.$/.test(params.text)) {
                     assert.equal(params.message_thread_id, 42);
                     panelsByLabel.set(params.text, { message_id, params });
                 }
@@ -1121,16 +1165,16 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(panelsByLabel.size, 0, 'The update handler only queues the export');
             while (!delayed.length) await runNext();
             assert.deepEqual(delayed, [17]);
-            assert.deepEqual([...panelsByLabel.keys()], ['ged.txt⏳', 'ged.csv⏳']);
+            assert.deepEqual([...panelsByLabel.keys()], ['🔗⏳.', '🧾⏳.']);
             assert.match(new TextDecoder().decode(media[0].bytes), /Анна/);
-            const csv = panelsByLabel.get('ged.csv⏳');
+            const csv = panelsByLabel.get('🧾⏳.');
             const button = csv.params.reply_markup.inline_keyboard[0][0].callback_data;
             await click(csv.message_id, button, { id: 42 });
-            assert.equal(toasts.at(-1), 'Только инициатор операции');
+            assert.equal(toasts.at(-1), '❌ Только инициатор операции');
             failEnqueue = verifyRelease = true;
             try { await click(csv.message_id, button); }
             finally { failEnqueue = verifyRelease = false; }
-            assert.equal(toasts.at(-1), 'Выгрузка отменена');
+            assert.equal(toasts.at(-1), '❌ Выгрузка отменена');
             assert.equal(await activeGates(), 0, 'Cancellation releases before the delayed task runs');
             await drain();
             assert.deepEqual(deletes, [csv.message_id]);
@@ -1275,7 +1319,7 @@ if (process.argv[2] === '--run-bundle') {
             await drain();
 
             await Promise.all([submit('/gedcom'), submit('/links')]);
-            const ged = panelsByLabel.get('ged⏳');
+            const ged = panelsByLabel.get('🧬⏳.');
             await click(ged.message_id, ged.params.reply_markup.inline_keyboard[0][0].callback_data);
             assert.equal(await activeGates(), 1, 'Cancel touches only its own export');
             await drain();
@@ -1358,7 +1402,7 @@ if (process.argv[2] === '--run-bundle') {
             const id = params.message_id ?? ++requestId;
             trace.push({ method, params, id });
             if (method === 'getFileContent') return new TextEncoder().encode(params === 'ged' ? gedTree : tree);
-            if (rejectDots && method === 'editMessageText' && /^ged⏳\.+$/.test(params.text))
+            if (rejectDots && method === 'editMessageText' && /^🧬⏳\.{2,}$/.test(params.text))
                 throw new BotApiError('Too many requests', 429);
             if (method === 'editMessageMedia') {
                 const panel = trace.find(row => row.method === 'sendMessage' && row.id === id);
@@ -1377,7 +1421,7 @@ if (process.argv[2] === '--run-bundle') {
             const exportStart = async () => {
                 await deliver(message, 'message', { ...topic, from, message_id: ++updateId, text: '/gedcom' }, false);
                 const panel = trace.findLast(row => row.method === 'sendMessage');
-                assert.equal(panel.params.text, 'ged⏳');
+                assert.equal(panel.params.text, '🧬⏳.');
                 return panel.id;
             };
             const firstPanel = await exportStart();
@@ -1396,7 +1440,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(files.length, 0);
             assert.equal(pendingTasks.length, 1);
             await drain();
-            assert.ok(trace.some(row => row.id === firstPanel && row.params.text === 'ged⏳.'
+            assert.ok(trace.some(row => row.id === firstPanel && row.params.text === '🧬⏳..'
                 && row.params.reply_markup.inline_keyboard[0][0].callback_data.startsWith('gedexport:stop:')));
             const full = files.at(-1).ged;
             const parsed = parseGedcom(full);
@@ -1410,7 +1454,7 @@ if (process.argv[2] === '--run-bundle') {
             const privatePanel = await exportStart();
             await drain();
             rejectDots = false;
-            assert.equal(trace.filter(row => row.id === privatePanel && /^ged⏳\.+$/.test(row.params.text)).length, 1);
+            assert.equal(trace.filter(row => row.id === privatePanel && /^🧬⏳\.{2,}$/.test(row.params.text)).length, 1);
             assert.doesNotMatch(files.at(-1).ged, /личное примечание|7 FEB 1990/);
             assert.equal(parseGedcom(files.at(-1).ged).indis.length, 5000);
 
@@ -1423,7 +1467,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(trace.at(-1).params.reply_markup.inline_keyboard, []);
             assert.equal(await activeGates(), 1);
             await tap(cancelled, stopButton(cancelled), { id: 42 });
-            assert.equal(trace.at(-1).params.text, 'Только инициатор операции');
+            assert.equal(trace.at(-1).params.text, '❌ Только инициатор операции');
             await tap(cancelled, stopButton(cancelled));
             await drain();
             assert.equal(files.length, 2);
@@ -1443,7 +1487,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(files.at(-1).name, 'Древо чата.ged.txt');
             assert.ok(files.at(-1).ged.includes('Персона 4999'));
             assert.doesNotMatch(files.at(-1).ged, /Другой чат/);
-            assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.text === 'ged.txt⏳'));
+            assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.text === '🔗⏳.'));
             assert.equal(await db.$count(gedExportPart), 0);
 
             const bellStart = trace.length;
@@ -1638,7 +1682,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap('tree:delete', 35, from, other);
             role = 'administrator';
             await tap('tree:delete', 35, from, other);
-            assert.equal(toast(), 'Только владелец чата');
+            assert.equal(toast(), '🗑️ Только владелец чата');
             assert.ok(!trace.slice(before).some(row => row.method === 'sendDocument'));
             role = 'creator';
             const groupPreview = await prompt(other);
@@ -2207,7 +2251,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap(panel, 1, false);
             const stoppedDuringRead = trace.at(-1);
             await stop(cancelled);
-            assert.equal(trace.at(-1).text, 'Кнопка недоступна');
+            assert.equal(trace.at(-1).text, '❌ Кнопка недоступна');
             mode = 'stop-reading';
             pendingRace = () => stop(stoppedDuringRead);
             await runTask(pendingTasks.shift());
@@ -2259,7 +2303,7 @@ if (process.argv[2] === '--run-bundle') {
             const afterStart = trace.length;
             await runTask(pendingTasks.shift());
             assert.equal(pendingTasks.length, 0);
-            assert.ok(trace.slice(afterStart).some(row => row.text === 'остановка запрошена'));
+            assert.ok(trace.slice(afterStart).some(row => row.text === '❌ остановка запрошена'));
             assert.match(trace.at(-1).text, /Древо очищено/);
             assert.deepEqual(await people(), []);
             assert.equal(await pending(), null);
@@ -2469,7 +2513,7 @@ if (process.argv[2] === '--run-bundle') {
         const out = run(['dev/tgcloud-check.mjs', '--run-bundle'], { env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') } });
         const cloud = JSON.parse(out.split('\n').find(line => line.startsWith('TRACE ')).slice(6));
 
-        function report(trace, loading = '🔔⏳') {
+        function report(trace, loading = '🔔⏳.') {
             const changes = trace.filter(row => row.method === 'editMessageText').map(row => row.params.text);
             assert.equal(changes[0], 'Событий нет');
             const summary = trace.find(row => row.method === 'sendMessage' && /^✅ древо: персон 3\b/.test(row.params.text))?.params.text;
@@ -2480,7 +2524,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(trace.filter(row => row.method === 'sendMessage' && row.params.text === loading).length, 2);
             return { summary, list };
         }
-        const expected = report(cloud, '🔔');
+        const expected = report(cloud);
         for (const platform of ['local', 'wb']) {
             const trace = join(dir, `${platform}.jsonl`);
             const output = run(['dev/repl.mjs', `--${platform}`, '--private', '--fresh'], {

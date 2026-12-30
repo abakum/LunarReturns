@@ -5,6 +5,7 @@ import { ambiguousExportPublication, appendGedcom, emptyButtons, exportPublicati
     readGedcom, sendGedcomBuffer } from '../lib/gedcom-job.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport } from '../lib/export-watchdog.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
+import { exportProgress } from '../lib/menu-layout.cjs';
 import { withUpdateLog } from '../lib/update-log.js';
 
 const markup = id => ({ inline_keyboard: [[{ text: '❌', callback_data: `gedexport:stop:${id}` }]] });
@@ -26,7 +27,7 @@ export async function queueGedcomExport(message, journal, tap) {
         if (tap) await tap.answer('Готовлю выгрузку…');
         journal.step('export.gedcom.command');
         await journal.flush(!await hasOtherReaders(chatId, row));
-        ({ message_id: panelId } = await api.sendMessage({ ...target, text: 'ged⏳' }));
+        ({ message_id: panelId } = await api.sendMessage({ ...target, text: exportProgress('gedcom') }));
         if (!Number.isSafeInteger(panelId) || panelId <= 0) throw new Error('GEDCOM panel not confirmed');
         const saved = await changeExport(row, { ...state, panelId });
         if (!saved) return;
@@ -102,7 +103,7 @@ export default withUpdateLog('task', async ({ chatId, panelId, step, exportId: i
         if (state.noDots || now - (state.lastDot ?? -Infinity) < 5000 || now >= deadline - 500) return;
         const dots = Math.min(4000, (state.dots ?? 0) + 1);
         if (!await save({ dots, lastDot: now })) return;
-        try { await api.editMessageText({ ...target, text: 'ged⏳' + '.'.repeat(dots), reply_markup: markup(id) }); }
+        try { await api.editMessageText({ ...target, text: exportProgress('gedcom') + '.'.repeat(dots), reply_markup: markup(id) }); }
         catch (error) {
             journal.error('gedcom.progress', error);
             await save({ noDots: true });

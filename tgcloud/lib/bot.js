@@ -5,7 +5,7 @@ import { indi, fam, chil, edges, settings, focusView } from '../schema.js';
 import { TZ_MS, mskToday } from './astro.cjs';
 import { kinLabel, fynny } from './kinship.cjs';
 import { todayCalendar } from './today.cjs';
-import { mainLayout, focusLayout } from './menu-layout.cjs';
+import { exportProgress, mainLayout, focusLayout } from './menu-layout.cjs';
 export { focusMarkupState } from './menu-layout.cjs';
 import { normalizeSettings, settingPatch } from './settings.cjs';
 import { jubileeText, approxOut } from './text.js';
@@ -1937,8 +1937,7 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
         });
     const label = format.toUpperCase();
     await trace?.('panel');
-    const icon = { pdf: '🖨️', gedcom: '🧬', html: '🌐', epub: '📖', 'ged.txt': '🔗', 'ged.csv': '🧾' }[format];
-    const work = await startWork(chatId, message, icon + '⏳');
+    const work = await startWork(chatId, message, exportProgress(format));
     try {
         const [caption, media, text] = await make();
         if (!media) return await work.finish(text);
@@ -2663,8 +2662,7 @@ export function sendFlatDocument(chatId, key, head, message, local, journal, fil
 // Older cards keep the register preview on the source card.
 export async function sendFlatPack(chatId, key, head, message, origin, local, journal, fileExport) {
     const prefix = head ? head + "\n" : "";
-    const label = '🔗';
-    const loading = prefix + label + '⏳';
+    const loading = prefix + exportProgress('links');
     const work = origin?.edit ? null : await (fileExport?.startWork ?? startWork)(chatId, message, loading);
     const holdId = origin?.edit?.message_id ?? work.message_id;
     const edit = text => work ? work.finish(text) : editWorkText(chatId, holdId, text, origin.edit.markup);

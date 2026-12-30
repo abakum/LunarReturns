@@ -25,6 +25,14 @@ parentPort.on('message', async ({ op, input }) => {
         const getChart = () => job.chart ??= data.exportChart(job.keys, head, heroKey, radius, settings.fynny, heroXref);
         let result;
         switch (op) {
+        case 'wb_viewer_step': {
+            const { DatabaseSync } = require('node:sqlite');
+            const { runWbViewerStep } = await import('../../runtime/wb-chtml.mjs');
+            const db = new DatabaseSync(input.file, { timeout: 1000 });
+            try { result = await runWbViewerStep(db, input, stage => parentPort.postMessage({ stage })); }
+            finally { db.close(); }
+            break;
+        }
         case 'local_focus_bell': {
             const { DatabaseSync } = require('node:sqlite');
             const { focusBell } = require('./local-focus.cjs');

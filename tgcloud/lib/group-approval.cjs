@@ -1,5 +1,7 @@
 'use strict';
 
+const { callbackToast } = require('./menu-layout.cjs');
+
 const positiveId = id => Number.isSafeInteger(id) && id > 0;
 const groupButtons = [{ label: 'Да', approved: true }, { label: 'Нет', approved: false }];
 const identityLine = (id, name) => `${id}${typeof name === 'string' && /^@?[\w.]+$/.test(name)
@@ -69,7 +71,7 @@ function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, 
             reply_markup: { inline_keyboard: [buttons.map(({ label, approved }) => ({
                 text: label, callback_data: `group:${approved ? 'yes' : 'no'}:${groupId}`,
             }))] } }))?.message_id,
-        answer: (event, text) => call('answerCallbackQuery', { callback_query_id: event.id, text }),
+        answer: ({ callback }, text) => call('answerCallbackQuery', { callback_query_id: callback.id, text: callbackToast(callback, text) }),
         welcome,
         async describe(group) {
             const chat = !group.title ? await lookup('getChat', { chat_id: group.id }) : undefined;
@@ -112,7 +114,7 @@ function createPollingGroupApproval({ bot, call, lookup = call, isGroup, owner, 
         const handled = await approval.tap({ id: typeof callback.id === 'string' ? callback.id : undefined,
             userId: callback.from?.is_bot === false ? callback.from.id : undefined,
             chatId: callback.message?.chat?.type === 'private' ? callback.message.chat.id : undefined,
-            messageId: callback.message?.message_id, text: callback.message?.text }, choice, !dispatch);
+            messageId: callback.message?.message_id, text: callback.message?.text, callback }, choice, !dispatch);
         return dispatch && !handled;
     };
 }
