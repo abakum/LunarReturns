@@ -112,7 +112,7 @@ for (const platform of (process.argv.includes('--vk-only') ? ['vk'] : ['tg', 'vk
         commands[0] = '/trim1';
         commands[2] = '/' + button[1] + ' 1'; // Reject must never replace the tree.
         log = run();
-        assert.match(log, platform === 'vk' ? /toast: не добавлено/ : /Файл не добавлен/);
+        assert.match(log, /Файл не добавлен/);
         assert.match(log, /Событий нет|связей пока нет/i);
     }
     commands.splice(0, commands.length, flat.replaceAll('\n', '\\n'), 'Foo Bar 1960-01-01', '/trim1');

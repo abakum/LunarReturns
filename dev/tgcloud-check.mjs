@@ -520,7 +520,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap(cancelPanel, '❌', { ...from, id: 9 });
             assert.equal(lastToast(), '❌ Только инициатор операции');
             await tap(cancelPanel, '❌');
-            assert.match(lastToast(), /отменена/);
+            assert.equal(lastToast(), '❌ Экспорт отменён');
             assert.ok((await drain()).every(step => !step.pages.length && !stagesOf(step).length));
             assert.equal(await settle(read.input), 'cancelled');
             assert.equal(uploads().length, before);
@@ -907,7 +907,7 @@ if (process.argv[2] === '--run-bundle') {
         });
         console.log('jubilee-cards-ok');
     } else if (exportOrigin) {
-        const { gedExportPart } = await import(new URL('schema.js', bundle));
+        const { gedExportPart, indi, fam, chil, edges, focusView } = await import(new URL('schema.js', bundle));
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
         let serial = 100, hook;
@@ -953,7 +953,9 @@ if (process.argv[2] === '--run-bundle') {
         }, async () => {
             const empty = await open();
             const originalMarkup = panels.get(empty).reply_markup;
-            for (const [format, icon] of Object.entries({ gedcom: '🧬', links: '🔗', csv: '🧾', html: '🌐', epub: '📖', pdf: '🖨️', bell: '🔔' })) {
+            for (const [format, icon, name] of [['gedcom', '🧬', 'древа'], ['links', '🔗', 'родословной росписи'],
+                ['csv', '🧾', 'таблицы родословной росписи'], ['html', '🌐', 'интерактивного древа'],
+                ['epub', '📖', 'электронной книги древа'], ['pdf', '🖨️', 'диаграммы родства'], ['bell', '🔔', 'списка событий']]) {
                 const start = calls.length;
                 await click(panels.get(empty), 'export:' + format);
                 assert.equal(calls.length, start + 1, 'The callback queues without opening a separate progress post');
@@ -962,7 +964,7 @@ if (process.argv[2] === '--run-bundle') {
                     assert.equal(pendingTasks.length, 0, 'A tree without relations needs no viewer continuation');
                 }
                 await drain();
-                assert.equal(calls[start].params.text, icon + ' Готовлю выгрузку…');
+                assert.equal(calls[start].params.text, `${icon} Экспорт ${name}`);
                 assert.equal(calls[start + 1].params.text, icon + '⏳.');
                 assert.equal(panels.get(empty).text, format === 'bell' ? 'Событий нет' : 'связей пока нет');
                 assert.deepEqual(panels.get(empty).reply_markup, originalMarkup);
@@ -970,6 +972,16 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(count('sendMessage'), 1);
 
             await post({ text: '-Анна 1970-01-07\n--Борис 2000-01-07' });
+            const lostAck = panels.get(await open());
+            const beforeLostAck = count('answerCallbackQuery');
+            hook = method => { if (method === 'answerCallbackQuery') throw new Error('Lost callback response'); };
+            await click(lostAck, 'export:links');
+            hook = undefined;
+            await drain();
+            assert.equal(count('answerCallbackQuery'), beforeLostAck + 1);
+            assert.equal(last('answerCallbackQuery').text, '🔗 Экспорт родословной росписи');
+            assert.ok(lostAck.document.filename.endsWith('.ged.txt'));
+
             const source = await open();
             const sourcePanel = panels.get(source);
             sourcePanel.reply_to_message = { message_id: 11, chat };
@@ -1000,6 +1012,16 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(count('sendMessage'), sentBeforeBell);
             assert.equal(count('editMessageMedia'), mediaBeforeBell);
             assert.equal(count('deleteMessage'), 0);
+
+            const failedClose = panels.get(await open());
+            const alternativeClose = { ...failedClose, text: 'Карточка',
+                reply_markup: { inline_keyboard: [[{ text: '🚪 Закрыть', callback_data: 'close' }]] } };
+            hook = method => { if (method === 'deleteMessage') throw new BotApiError('Forbidden', 403); };
+            const beforeFailedClose = count('answerCallbackQuery');
+            await click(alternativeClose, 'close');
+            assert.equal(count('answerCallbackQuery'), beforeFailedClose + 1);
+            assert.equal(last('answerCallbackQuery').text, '🚪 Не удалось удалить сообщение');
+            hook = undefined;
 
             const documentPanel = async () => {
                 const panel = panels.get(await open());
@@ -1033,7 +1055,7 @@ if (process.argv[2] === '--run-bundle') {
             const editTask = next();
             await editing.entered;
             await click(abortEdit, 'close');
-            assert.equal(last('answerCallbackQuery').text, '❌ Выгрузка остановлена');
+            assert.equal(last('answerCallbackQuery').text, '❌ Экспорт отменён');
             editing.release();
             await editTask;
             assert.ok(!panels.has(abortEdit.message_id));
@@ -1069,7 +1091,7 @@ if (process.argv[2] === '--run-bundle') {
             await click(lost, 'close', { id: 9 });
             assert.equal(last('answerCallbackQuery').text, '❌ Только инициатор операции');
             await click(lost, 'close');
-            assert.equal(last('answerCallbackQuery').text, '❌ Выгрузка остановлена');
+            assert.equal(last('answerCallbackQuery').text, '❌ Экспорт отменён');
             upload.release();
             await task;
             assert.ok(!panels.has(lost.message_id));
@@ -1096,6 +1118,33 @@ if (process.argv[2] === '--run-bundle') {
                 await runTask(old);
                 assert.equal(calls.length, beforeReplay, 'Old task and watchdog cannot alter the current result');
             } finally { Date.now = clock; }
+            assert.equal(await db.$count(gedExportPart), 0);
+
+            const hero = 'Родитель 1950-01-01', chatId = chat.id;
+            const children = Array.from({ length: 1000 }, (_, i) => ({ chatId, xref: `I${i + 3}`, name: `Ребёнок ${i}`, birtD: '1980-01-01' }));
+            await db.insert(indi).values([{ chatId, xref: 'I1', name: 'Родитель', birtD: '1950-01-01' },
+                { chatId, xref: 'I2', name: 'Мать', birtD: '1951-01-01' }, ...children]).run();
+            await db.insert(fam).values({ chatId, xref: 'F1', husb: 'I1', wife: 'I2' }).run();
+            await db.insert(chil).values(children.map(({ xref }) => ({ chatId, fam: 'F1', indi: xref }))).run();
+            await db.insert(edges).values(children.flatMap(({ name, birtD }) => [
+                { chatId, parent: hero, child: `${name} ${birtD}`, who: 'p' },
+                { chatId, parent: 'Мать 1951-01-01', child: `${name} ${birtD}`, who: 'm' },
+            ])).run();
+            const full = panels.get(await open());
+            const focus = panels.get(await open());
+            const previous = { file_id: 'previous' };
+            Object.assign(focus, { text: undefined, caption: '1 ' + hero, document: previous,
+                reply_markup: { inline_keyboard: [[{ text: '🖨️', callback_data: 'foc:export:pdf' }]] } });
+            await db.insert(focusView).values({ chatId, messageId: focus.message_id, pkey: hero, radius: 1, ts: Date.now() }).run();
+            for (const [panel, action, field] of [[full, 'export:pdf', 'text'], [focus, 'foc:export:pdf', 'caption']]) {
+                const acks = count('answerCallbackQuery'), uploads = count('editMessageMedia') + count('sendDocument');
+                await click(panel, action);
+                await drain();
+                assert.equal(panel[field], '🖨️ Лимит 1000 персон превышен.');
+                assert.equal(count('answerCallbackQuery'), acks + 1);
+                assert.equal(count('editMessageMedia') + count('sendDocument'), uploads);
+            }
+            assert.equal(focus.document, previous);
             assert.equal(await db.$count(gedExportPart), 0);
         });
     } else if (filePanels) {
@@ -1174,7 +1223,7 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = verifyRelease = true;
             try { await click(csv.message_id, button); }
             finally { failEnqueue = verifyRelease = false; }
-            assert.equal(toasts.at(-1), '❌ Выгрузка отменена');
+            assert.equal(toasts.at(-1), '❌ Экспорт отменён');
             assert.equal(await activeGates(), 0, 'Cancellation releases before the delayed task runs');
             await drain();
             assert.deepEqual(deletes, [csv.message_id]);
@@ -1306,7 +1355,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.ok(matches.some(([, action, id]) => action === 'set' && matches.some(([, end, other]) => end === 'clear' && other === id)));
             }
             await click(importPanel, `doc:yes:${importSource}`);
-            assert.match(toasts.at(-1), /идёт замена/);
+            assert.equal(toasts.at(-1), 'Начинаю замену древа');
             assert.equal(pendingTasks.length, 1);
             await Promise.all([submit('/links'), submit('/gedcom'), submit('Импорт ещё идёт 1990-01-01')]);
             assert.equal(pendingTasks.length, 1, 'Queued import excludes exports and edits');
@@ -1654,7 +1703,7 @@ if (process.argv[2] === '--run-bundle') {
             await tap(cancelYes, cancelled.id, from, { ...chat, id: 2 });
             assert.match(toast(), /устарел/);
             await tap(no, cancelled.id);
-            assert.equal(toast(), 'Отменено');
+            assert.equal(toast(), 'Удаление отменено');
             assert.equal(trace.at(-1).method, 'editMessageReplyMarkup');
             await tap(cancelYes, cancelled.id);
             assert.match(toast(), /устарел/);
@@ -1737,7 +1786,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok((await log(1)).startsWith(beforeFailure), 'A rejected upload must not discard the journal');
             assert.match(fallback.text, /Удалить всё древо чата\?[\s\S]+Журнал не приложен/);
             await tap(buttons(fallback)[1], fallback.id);
-            assert.equal(toast(), 'Отменено');
+            assert.equal(toast(), 'Удаление отменено');
             await post({ chat: other, text: '/rm gedcom' });
             assert.match(await log(-1), /delete\.command\.denied/);
             assert.equal(await db.$count(indi, eq(indi.chatId, chat.id)), 3);
@@ -1759,11 +1808,13 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(trace.slice(beforeCalendar).filter(row => row.method === 'answerCallbackQuery').every(row => /только в личном чате/.test(row.params.text)));
             assert.ok(!trace.slice(beforeCalendar).some(row => /^(?:editMessage|sendMessage)/.test(row.method)));
             await tap('rel:orth', 48, from, chat, slashMenu);
+            assert.equal(toast(), '☦️ Православный календарь');
             const calendar = trace.at(-1).params;
             assert.equal(calendar.message_id, 48);
             assert.match(calendar.text, /^☦️ Православные дни/);
             assert.equal(JSON.parse((await db.select().from(settings).where(eq(settings.chatId, chat.id)).get()).config).orth, undefined);
             await tap('rel:orth:shown', 48, from, chat, { ...slashMenu, text: calendar.text, reply_markup: calendar.reply_markup });
+            assert.equal(toast(), '☦️🔕 Подписка включена');
             assert.equal(JSON.parse((await db.select().from(settings).where(eq(settings.chatId, chat.id)).get()).config).orth, true);
 
             const beforeLostLog = trace.length;
@@ -2303,7 +2354,7 @@ if (process.argv[2] === '--run-bundle') {
             const afterStart = trace.length;
             await runTask(pendingTasks.shift());
             assert.equal(pendingTasks.length, 0);
-            assert.ok(trace.slice(afterStart).some(row => row.text === '❌ остановка запрошена'));
+            assert.ok(trace.slice(afterStart).some(row => row.text === '❌ Остановка импорта запрошена'));
             assert.match(trace.at(-1).text, /Древо очищено/);
             assert.deepEqual(await people(), []);
             assert.equal(await pending(), null);
@@ -2586,7 +2637,7 @@ if (process.argv[2] === '--run-bundle') {
             const toast = trace.findIndex(row => row.method === 'answerCallbackQuery' && row.params.callback_query_id === document.file_id);
             const applied = trace.findIndex((row, at) => at > toast && row.method === 'editMessageText'
                 && row.params.text.startsWith('✅ древо: персон ' + (i ? 3 : 1)));
-            assert.match(trace[toast]?.params.text, /идёт замена/);
+            assert.equal(trace[toast]?.params.text, 'Начинаю замену древа');
             assert.ok(toast >= 0 && toast < applied);
         }
         const reports = trace.filter(row => row.method === 'editMessageText' && /^Галина |^Анна |^Борис |^Вера /.test(row.params.text));

@@ -25,7 +25,10 @@ const {LIFESPAN_YEARS, DEAT_Y_ABT} = require('./event-time.cjs');
 // Called after adapter additions (including anchored dateless spouses).
 // The label cache belongs to this render and is reused by chartModel.
 function chartRows(rows, rel, check) {
-    if (!rel || !rel.hero || !rel.range) return rows;
+    if (!rel || !rel.hero || !rel.range) {
+        checkChartLimit(rows.length);
+        return rows;
+    }
     const candidates = new Set(focusKeys(rel.pairs, rel.hero, rel.range, undefined, check));
     const blood = new Set(candidates);
     for (const [a, b] of rel.spouses) {
@@ -34,21 +37,28 @@ function chartRows(rows, rel, check) {
     }
     rel.labels = new Map();
     const labelOf = createKinLabels(rel.pairs, rel.spouses, k => rel.sex[k] ?? null, check);
+    let count = 0;
     return rows.filter(r => {
         const key = r.k ?? r.name + " " + r.birth;
-        if (key === rel.hero) return true;
+        if (key === rel.hero) {
+            checkChartLimit(++count);
+            return true;
+        }
         if (!candidates.has(key)) return false;
         check?.();
         const label = labelOf(rel.hero, key, rel.range, rel.fynny);
         rel.labels.set(key, label);
         const chain = (rel.fynny ?? fynny) ? label : labelOf(rel.hero, key, rel.range, true);
-        return !!chain && chain.trim().split(/\s+/).length <= rel.range;
+        if (!chain || chain.trim().split(/\s+/).length > rel.range) return false;
+        checkChartLimit(++count);
+        return true;
     });
 }
 
 const CHART_MAX = 1000;  // персон (PDF многостраничный, режется по высоте)
+const CHART_LIMIT_MESSAGE = `🖨️ Лимит ${CHART_MAX} персон превышен.`;
 function checkChartLimit(count) {
-    if (count > CHART_MAX) throw new RangeError(`PDF: лимит ${CHART_MAX} персон, в диаграмме ${count}. Выберите меньший фрагмент.`);
+    if (count > CHART_MAX) throw new RangeError(CHART_LIMIT_MESSAGE);
 }
 
 // «диапазон» радиуса: 1 родители-дети, 2 деды-внуки, 3 прадеды-правнуки,
@@ -808,4 +818,4 @@ function chartFont() {
 
 
 // ——— общий канон: экспорт (shorthand-идентификаторы под cjs-module-lexer)
-module.exports = { CHART_MAX, checkChartLimit, b64ToBytes, chartFont, chartDiagnostics, chartModel, chartPdf, chartRows, chartSvg, fileBaseOf, parseTtf, rangeLevel };
+module.exports = { CHART_MAX, CHART_LIMIT_MESSAGE, checkChartLimit, b64ToBytes, chartFont, chartDiagnostics, chartModel, chartPdf, chartRows, chartSvg, fileBaseOf, parseTtf, rangeLevel };

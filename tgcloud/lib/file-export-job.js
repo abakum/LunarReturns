@@ -5,8 +5,8 @@ import { acquireSourcePanel, hasOtherReaders, readExportGate, releaseGate, retir
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport,
     ownsExport, wakeExport } from './export-watchdog.js';
 import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
-import { fileBaseOf } from './chart.cjs';
-import { exportProgress, isSlashMenu } from './menu-layout.cjs';
+import { CHART_LIMIT_MESSAGE, fileBaseOf } from './chart.cjs';
+import { exportProgress, exportToast, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
 import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
@@ -19,6 +19,8 @@ import { telegramCaption } from './text.cjs';
 import { advanceViewer } from './viewer-relay.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
+const exportLimitMessage = error => error.message === CHART_LIMIT_MESSAGE ? CHART_LIMIT_MESSAGE
+    : /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
 const task = 'exportFiles';
 const options = (state, index) => ({ inline_keyboard: [[{ text: '❌', callback_data: `xf:${state.id}:${index}` }]] });
 const key = (state, index) => exportPartPrefix(state) + index;
@@ -77,7 +79,7 @@ export async function queueFileExport(kind, source, format, journal, answer, { o
             if (!saved) return await onBusy();
             row = saved;
         }
-        if (answer) await answer('Готовлю выгрузку…');
+        if (answer) await answer(exportToast(format, source.data));
         journal.step(`export.files.route origin=${+origin} focus=${+Boolean(exportState(row).focus)} format=${format ?? 'legacy'}`);
         journal.step(`export.files.accept id=${state.id}`);
         await journal.flush(!await hasOtherReaders(chatId, row));
@@ -112,7 +114,7 @@ async function closeOrigin(cq, answer, journal, verified) {
             if (state.stopping) break;
             if ((row = await changeExport(row, { ...state, stopping: true }))) break;
         }
-        await answer(row ? 'Выгрузка остановлена' : 'Закрываю');
+        await answer(row ? 'Экспорт отменён' : 'Закрываю');
         if (row && state.replacement) {
             // Fence the replacement too if the worker releases its lease during close.
             const replacement = await acquireSourcePanel(chat.id, state.replacement, cq.id, true, panel);
@@ -178,7 +180,7 @@ export async function cancelFileExport(cq, answer, journal, closing = false, { o
         const terminal = state.lifecycle === 'queued' && (all || state.phase === 'viewer'
             || state.phase === 'publish' && !Object.values(files).some(item => item.phase === 'ready'));
         if (terminal) await finishExport(saved, journal, 'cancelled');
-        await answer(all ? 'Выгрузка остановлена' : 'Выгрузка отменена');
+        await answer('Экспорт отменён');
         if (all) remove.push(['all', panel]);
         for (const [, message_id] of remove) if (message_id)
             await api.deleteMessage({ chat_id: chat.id, message_id }).catch(error => { if (!missingWorkMessage(error)) journal.error('export.files.cancel', error); });
@@ -573,7 +575,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 journal.error('export.files.render', error);
                 if (handedOff) return;
                 if (await patchFile(i, { phase: 'failed' }, file ? 'panel' : 'creating')) {
-                    const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
+                    const limit = exportLimitMessage(error);
                     if (origin && missingWorkMessage(error)) return;
                     if (origin && format === 'pdf' && error.message?.includes('персоны пусты'))
                         await showError(source, 'Нет персон с датами для диаграммы.');
@@ -612,7 +614,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             } catch (error) {
                 journal.error('export.viewer', error);
                 if (!handedOff && await patchFile('0', { phase: 'failed' }, 'panel')) {
-                    const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
+                    const limit = exportLimitMessage(error);
                     const text = limit ?? (error instanceof GedcomDeadline ? 'Не удалось подготовить файл за 9 секунд. Выберите меньший радиус.'
                         : viewer.format === 'pdf' && error.message?.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
                             : 'Не удалось подготовить файл.');

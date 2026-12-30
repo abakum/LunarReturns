@@ -842,7 +842,7 @@ test('existing binding shows a quoted gift row with play and dislike controls', 
     await s.tapAudioDelete(dislike, 60, 43, owner);
     assert.equal(s.rows().length, 1);
     await s.tapAudioDelete(play, 60);
-    assert.deepEqual(toasts, ['Показываю подарок']);
+    assert.deepEqual(toasts, ['Открываю подарок']);
     assert.ok(s.calls.some(([method, params]) => method === 'messages.send' && params.attachment === 'photo42_7'));
     assert.equal(s.metadata()[0].sent_count, 3);
     const deleted = () => s.calls.filter(([method]) => method === 'messages.delete').map(([, params]) => params.conversation_message_ids);
@@ -866,7 +866,7 @@ test('anchor play shows the same gift as ls without advancing rotation', async t
     await s.tapAudioDelete(play, 5);
     assert.deepEqual(sends(), []);
     await s.tapAudioDelete(play, 4);
-    assert.equal(toasts.at(-1), 'Показываю подарок');
+    assert.equal(toasts.at(-1), 'Открываю подарок');
     await s.offer([], owner, owner, { text: '/ls #Фотофайл2' });
     const expected = { peer_ids: owner, attachment: 'photo42_2', message: 'Private caption' };
     assert.deepEqual(sends(), [expected, expected]);
@@ -1337,7 +1337,7 @@ test('headphones repack only the matching track without transcoding it', async t
     const s = setup(t, {
         download: () => new Response(archive), save: { doc: { owner_id: -99, id: 51 } },
         lookup: ({ peer_id: peer, conversation_message_ids: cmid }) => {
-            assert.equal(toasts.at(-1), 'Готовлю исходное вложение…');
+            assert.equal(toasts.at(-1), 'Готовлю исходное вложение');
             return { items: Number(cmid) === 90
                 ? [{ peer_id: peer, conversation_message_id: 90, from_id: -99, text: title, keyboard: JSON.stringify({ buttons: [[button]] }) }]
                 : [{ peer_id: peer, conversation_message_id: 5, attachments: [{ type: 'doc', doc: { id: 100, owner_id: owner, title: name, url: fileUrl, ext: 'tgz' } }] }] };
@@ -1388,7 +1388,7 @@ test('headphones repack only the matching track without transcoding it', async t
     await s.tapAudioDelete(button, 90, 43, group);
     assert.deepEqual(sends().at(-1), [group, 'doc42_100']);
     assert.equal(s.sent.at(-1)[1], 'Не удалось загрузить дорожку. Отправлен весь исходный архив.');
-    assert.ok(toasts.every(text => text === 'Готовлю исходное вложение…'));
+    assert.ok(toasts.every(text => text === 'Готовлю исходное вложение'));
     const delivered = sends().length;
     cancelUpload = true;
     await s.tapAudioDelete(button, 90, 43, group);

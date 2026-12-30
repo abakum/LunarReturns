@@ -151,7 +151,7 @@ globalThis.__tgdev = {
                 console.log(`[${m.n}] клавиатура убрана`);
             }
             return { message_id: m.n, reply_markup: m.markup };
-        } else if (method === 'editMessageCaption' && localSQLite) {
+        } else if (method === 'editMessageCaption') {
             const m = messages.find(x => x.n === params.message_id);
             if (!m) throw new BotApiError('message to edit not found', 400);
             if (!m.document && !m.photo) throw new BotApiError('there is no media in the message to edit', 400);
@@ -180,7 +180,7 @@ globalThis.__tgdev = {
             String(m.text).split('\n').forEach(l => console.log('    ' + l));
             if (m.flat.length) { console.log('    клавиатура →'); showButtons(m); }
             else if (hadButtons) console.log('    клавиатура убрана');
-            if (localSQLite) return { message_id: m.n, text: m.text, reply_markup: m.markup };
+            return { message_id: m.n, text: m.text, reply_markup: m.markup };
         } else if (method === 'deleteMessage') {
             const i = messages.findIndex(x => x.n === params.message_id);
             if (i < 0) throw new BotApiError('message to delete not found', 400);

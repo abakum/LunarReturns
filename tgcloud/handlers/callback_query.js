@@ -8,7 +8,7 @@ import { fileBaseOf } from '../lib/chart.cjs';
 import { datelessFocusList } from '../lib/flat.cjs';
 import { sendFlatPack } from '../lib/bot.js';
 import { REL_DEFS, religiousYear } from '../lib/religion.cjs';
-import { callbackToast, exportProgress, isSlashMenu } from '../lib/menu-layout.cjs';
+import { callbackToast, calendarToast, detailToast, exportProgress, exportToast, isSlashMenu } from '../lib/menu-layout.cjs';
 import { telegramCaption } from '../lib/text.cjs';
 import {
     isHelpText, GED_TTL, relMarkup, getSettings, patchSetting, startMarkup, chatAdmin, jubileeMarkup,
@@ -46,10 +46,7 @@ const notModified = error => error?.code === 400 && /not modified/i.test(error.d
 const confirmedEdit = (result, id) => result === true || result?.message_id === id;
 
 export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
-    const answer = async text => {
-        journal.answered();
-        await api.answerCallbackQuery({ callback_query_id: cq.id, text: callbackToast(cq, text) });
-    };
+    const answer = text => answerCallback(cq, text, journal);
     const data = cq.data ?? '';
     const focusEdit = /^(?:foc[1-5]$|foc:(?:det|mon):)/.test(data);
     const run = () => handleCallback(cq, ctx, journal);
@@ -74,16 +71,22 @@ export default withUpdateLog('callback_query', async (cq, ctx, journal) => {
         return handleCallback(cq, ctx, journal);
     if (data === 'close') return run();
     if (data === 'tree:delete' || data.startsWith('tree:delete:no:') || staleDelete.test(data)) return runPanel();
-    const busy = async () => {
-        await api.answerCallbackQuery({ callback_query_id: cq.id, text: callbackToast(cq, 'Древо чата занято. Повторите позже.') });
-        journal.answered();
-    };
+    const busy = () => answer('Древо чата занято. Повторите позже.');
     if (!/^(?:doc:yes:|job:(?:yes|resume|no):|ged:|tree:delete:yes:|del1:|dateless:delete$|rel:)/.test(cq.data ?? ''))
         return withChatReader(cq.message.chat.id, `callback:${cq.id}`, busy,
             async () => await importBlocksEdit(cq.message.chat.id) ? busy() : focusEdit ? runPanel() : run(), journal);
     return withChatGate(cq.message.chat.id, cq.id, busy, () => /^(?:rel:|tree:delete:yes:)/.test(data) ? runPanel() : run(), journal,
         /^(?:doc:yes:|job:(?:yes|resume|no):)/.test(cq.data ?? '') ? 'import-admission' : 'mutation');
 });
+
+async function answerCallback(cq, text, journal, local = false, alert) {
+    if (journal?.answered() === false) return;
+    try {
+        await api.answerCallbackQuery({ callback_query_id: cq.id,
+            text: local ? text?.trim() || 'Готово' : callbackToast(cq, text),
+            ...(alert !== undefined && { show_alert: alert }) });
+    } catch (error) { journal?.error('callback.answer', error); }
+}
 
 async function handleTreeDelete(cq, ctx, journal, answer) {
     const { chat, message_id, message_thread_id } = cq.message;
@@ -203,7 +206,7 @@ async function handleTreeDelete(cq, ctx, journal, answer) {
     if (!row) return answer(stale);
     if (action === 'no') {
         if (!await consume(row)) return answer(stale);
-        await answer('Отменено');
+        await answer('Удаление отменено');
         if (sourcePanel) await updatePanel('Удаление отменено.', emptyInline).catch(error => journal?.error('delete.panel', error));
         else await strip(message_id);
         return;
@@ -255,9 +258,7 @@ export async function handleCallback(cq, ctx, journal) {
         callback: cq.id, scope: data === 'tree' ? 'chat' : 'focus' });
     const timed = (timing, stage, run) => timing ? timing.measure(stage, run) : run();
     const fileExport = ctx?.fileExport;
-    const answer = (text, alert) => fileExport ? undefined :
-        api.answerCallbackQuery({ callback_query_id: cq.id, text: ctx?.local ? text?.trim() || 'Готово' : callbackToast(cq, text, data), show_alert: !!alert })
-            .then(() => journal?.answered(), error => journal?.error('callback.answer', error));
+    const answer = (text, alert) => fileExport ? undefined : answerCallback(cq, text, journal, !!ctx?.local, !!alert);
     if (chatId == null || !cq.message.message_id) { await answer('Кнопка недоступна'); return; }
     if (data === 'tree:delete' || treeDeleteTap.test(data) || staleDelete.test(data))
         return handleTreeDelete(cq, ctx, journal, answer);
@@ -300,7 +301,7 @@ export async function handleCallback(cq, ctx, journal) {
             state = JSON.parse(job?.progress ?? '{}');
             if (state.attempt === attempt) status = await stopPanelImport(job, state);
         }
-        await answer(status === 'stale' ? 'запрос устарел или недоступен' : 'остановка запрошена');
+        await answer(status === 'stale' ? 'Запрос устарел или недоступен' : 'Остановка импорта запрошена');
         if (status === 'cancelled' && !await finishInterruptedImport(job, 'cancelled', 'Импорт остановлен. Прежнее древо цело.', journal)) {
             const current = await readImportTask(chatId, panelId);
             const progress = JSON.parse(current?.progress ?? '{}');
@@ -422,7 +423,7 @@ export async function handleCallback(cq, ctx, journal) {
                 return;
             }
         }
-        await answer('Готовлю выгрузку…');
+        await answer(exportToast(format));
         if (focused && ctx?.local?.platform === 'wb') ctx.local.setFocusExportHead?.(focusHead(`${rec.n} ${rec.d}`, radius, rec.dd, rec.dabt));
         const { chat, message_id, message_thread_id } = cq.message;
         const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
@@ -471,7 +472,7 @@ export async function handleCallback(cq, ctx, journal) {
         if (telegram && (cq.message.chat.type !== 'private' || cq.from?.id !== chatId))
             return answer('Календарь доступен только в личном чате');
         const key = data.slice(4).replace(/:shown$/, '');
-        if (!Object.hasOwn(REL_DEFS, key)) { await answer(); return; }
+        if (!Object.hasOwn(REL_DEFS, key)) { await answer('Календарь недоступен'); return; }
         const head = REL_DEFS[key].icon + " " + REL_DEFS[key].name + " дни";
         // календарь уже показан в этом сообщении (заголовок совпадает) — toggle,
         // иначе первый тап: показать календарь (как в VK-боте)
@@ -479,9 +480,9 @@ export async function handleCallback(cq, ctx, journal) {
         const shown = cards ? data === `rel:${key}:shown` : cur?.split('\n', 1)[0] === head;
         if (shown) {
             const enabled = await patchSetting(chatId, key);
-            await answer((enabled ? "🔔 " : "🔕 ") + key);
+            await answer(enabled ? 'Подписка включена' : 'Подписка выключена');
         } else {
-            await answer("календарь на год");
+            await answer(calendarToast(key));
         }
         const text = head + '\n' + religiousYear(key);
         const markup = relMarkup(chatId, await getSettings(chatId), key);
@@ -523,7 +524,7 @@ export async function handleCallback(cq, ctx, journal) {
             await answer("Событий нет");
             return;
         }
-        await answer("список событий");
+        await answer(exportToast('bell'));
         // список в этом же сообщении, клавиатура с той же подпиской
         const markup = await startMarkup(cq.message.chat, await canDeleteChatTree(cq.message.chat, cq.from?.id, journal),
             chatId, await getSettings(chatId));
@@ -537,10 +538,10 @@ export async function handleCallback(cq, ctx, journal) {
         // «-+=» — родословная роспись -+= древа чата: ВСЕГДА файлом .ged.txt — правка
         // этого сообщения «⏳», файл ответом на него, потом ⏳ → невидимый
         // символ (sendFlatPack с key=null; клавиатура остаётся на сообщении)
-        if (ctx?.local) await answer('родословная роспись чата');
+        if (ctx?.local) await answer(exportToast('links'));
         const markup = await startMarkup(cq.message.chat, await canDeleteChatTree(cq.message.chat, cq.from?.id, journal),
             chatId, await getSettings(chatId));
-        if (!ctx?.local) await answer("родословная роспись чата");
+        if (!ctx?.local) await answer(exportToast('links'));
         await sendFlatPack(chatId, null, "", null,
             { edit: { message_id: cq.message.message_id, markup } }, ctx?.local, journal, fileExport);
         return;
@@ -571,10 +572,10 @@ export async function handleCallback(cq, ctx, journal) {
             await answer('Только инициатор операции');
             return;
         }
-        if (ctx?.local) await answer(work ? 'Отменяю' : 'Закрываю');
+        if (ctx?.local) await answer(work ? 'Экспорт отменён' : 'Закрываю');
         if (await removePanel()) {
             if (!work) await db.delete(focusView).where(and(eq(focusView.chatId, chatId), eq(focusView.messageId, cq.message.message_id))).run();
-            if (!ctx?.local) await answer(work ? 'работа отменена' : 'закрыто');
+            if (!ctx?.local) await answer(work ? 'Экспорт отменён' : 'Закрываю');
         }
         return;
     }
@@ -582,7 +583,7 @@ export async function handleCallback(cq, ctx, journal) {
     if (data.startsWith('dateless:')) {
         const action = data.slice('dateless:'.length);
         const select = /^[1-5]$/.test(action);
-        if (!select && !['close', 'delete', 'bell', 'tree', 'flat'].includes(action)) { await answer(); return; }
+        if (!select && !['close', 'delete', 'bell', 'tree', 'flat'].includes(action)) { await answer('Кнопка недоступна'); return; }
         const messageId = cq.message?.message_id;
         const stale = 'сообщение устарело — найдите персону заново';
         const stream = ctx?.local?.focusBell ?? fileExport?.focusBell;
@@ -597,7 +598,7 @@ export async function handleCallback(cq, ctx, journal) {
             let work;
             try {
                 if (ctx?.local?.platform === 'wb') {
-                    await answer('Готовлю выгрузку…');
+                    await answer(exportToast('bell'));
                     work = await startWork(chatId, { ...cq.message, ownerId: cq.from?.id }, exportProgress('bell'));
                 }
                 const result = await stream(chatId, key, row.radius, {
@@ -607,7 +608,7 @@ export async function handleCallback(cq, ctx, journal) {
                 if (!result) { if (work) await work.finish(stale); else await answer(stale); return; }
                 const { label, person, body, radius, depth, hasEvents } = result;
                 const title = NOT_FOR_GRAFT + '\n' + (label.length > 3000 ? label.slice(0, 2999) + '…' : label);
-                await answer('список ' + focusLabel(radius));
+                if (!work) await answer(exportToast('bell'));
                 const text = focusListMessage(title, '\n' + focusHead(person.name, radius) + '\n' + (hasEvents ? body : '(в радиусе нет событий)'));
                 const markup = cardMarkup(datelessMarkup(radius, depth), radius);
                 if (work) await work.finish(text);
@@ -630,7 +631,7 @@ export async function handleCallback(cq, ctx, journal) {
         if (action === 'close') {
             if (await removePanel()) {
                 if (!card) await db.delete(focusView).where(rowWhere).run();
-                await answer('закрыто');
+                await answer('Закрываю');
             }
             return;
         }
@@ -646,7 +647,7 @@ export async function handleCallback(cq, ctx, journal) {
             };
             if (await (card ? ctx.local.replaceTree(remove) : remove())) {
                 await editText('🗑 Персона удалена: ' + person.name, { inline_keyboard: [] });
-                await answer();
+                await answer('Персона удалена');
             } else await answer(card ? cards.STALE : stale);
             return;
         }
@@ -667,10 +668,10 @@ export async function handleCallback(cq, ctx, journal) {
             if (select) {
                 if (Number(action) !== radius) { await answer('радиус недоступен'); return; }
                 if (!card) await db.update(focusView).set({ radius }).where(rowWhere).run();
-                await answer(focusLabel(radius));
+                await answer(`${radius}: ${focusLabel(radius)}`);
                 await edit(focusListMessage(text, head));
             } else if (action === 'bell') {
-                await answer('список ' + focusLabel(radius));
+                await answer(exportToast('bell'));
                 const body = datelessFocusList(snapshot, scope, person.key, radius, mmddToday(), (await getSettings(chatId)).fynny);
                 await edit(focusListMessage(text, '\n' + head + '\n' + (body || '(в радиусе нет событий)')));
             } else if (action === 'tree') {
@@ -681,12 +682,12 @@ export async function handleCallback(cq, ctx, journal) {
                 const pack = await timed(timing, 'pack', () => ctx?.local?.buildFlat
                     ? ctx.local.buildFlat(chatId, keys) : chatFlatText(chatId, keys, snapshot));
                 if (!pack) { status = 'empty'; await answer('древо пусто'); return; }
-                await answer('древо ' + focusLabel(radius));
+                await answer(exportToast('gedcom'));
                 status = await sendGedPdf(chatId, keys, head, person.name, pack, await getSettings(chatId), messageId, kb, snapshot, person.key,
                      timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
                 } finally { timing?.finish(status); }
             } else {
-                await answer('роспись ветви');
+                await answer(exportToast('links'));
                 await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
                       { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local, journal, fileExport);
             }
@@ -724,7 +725,7 @@ export async function handleCallback(cq, ctx, journal) {
             if (!deleted) { await answer(cards.STALE); return; }
         } else await deleteEventCascade(chatId, rec.n + " " + rec.d);
         await editText("🗑 Событие удалено: " + rec.n + " " + rec.d, { inline_keyboard: [] });
-        await answer();
+        await answer('Событие удалено');
         console.log("deleted:", rec.n, rec.d, "xref", xref, "chat", chatId);
         return;
     }
@@ -749,7 +750,7 @@ export async function handleCallback(cq, ctx, journal) {
             if (!row || !card && row.pkey !== rec.n + ' ' + rec.d) { await answer('Карточка устарела'); return; }
             const radius = normalizeFocusRadius(row.radius, depth);
             await renderFocus(rec, radius, depth, expand, cloudFocus || ctx?.local?.platform === 'wb');
-            await answer(expand ? 'подробно' : 'сжато');
+            await answer(detailToast(expand));
             return;
         }
         // строка focusView по id сообщения — чтобы foc*/focbell/foctree
@@ -762,13 +763,13 @@ export async function handleCallback(cq, ctx, journal) {
         }
         await editText(jubileeText(rec, '', expand),
             cardMarkup(jubileeMarkup(xref, depth, expand, rec.n.includes('+'), ctx?.local?.platform === 'wb')), 'HTML');
-        await answer(expand ? "подробно" : "сжато");
+        await answer(detailToast(expand));
         return;
     }
 
     // 🧬 — роспись всего чата, включая персоны без связей.
     if (data === "tree") {
-        if (ctx?.local) await answer('роспись древа чата');
+        if (ctx?.local) await answer(exportToast('gedcom'));
         const kb = cq.message.reply_markup ?? (ctx?.local ? startMarkup(cq.message.chat,
             await canDeleteChatTree(cq.message.chat, cq.from?.id, journal), chatId, await getSettings(chatId)) : undefined);
         const timing = exportTiming();
@@ -783,7 +784,7 @@ export async function handleCallback(cq, ctx, journal) {
                 else await answer('древо пусто');
                 return;
             }
-            if (!ctx?.local) await answer("древо чата");
+            if (!ctx?.local) await answer(exportToast('gedcom'));
             status = await sendGedPdf(chatId, undefined, "Древо чата", null, pack,
                 await getSettings(chatId), cq.message.message_id, kb, snapshot, undefined, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
         } catch (e) {
@@ -820,7 +821,7 @@ export async function handleCallback(cq, ctx, journal) {
             return answer('Не удалось рассчитать радиус');
         }
         if (radius !== want) return answer('Этот радиус недоступен');
-        await answer(focusLabel(radius));
+        await answer(`${radius}: ${focusLabel(radius)}`);
         const detail = focusMarkupState(cq.message.reply_markup).detail;
         const markup = focusMarkup(cq.message.chat, chatId, null, radius, depth, rec.xref ?? rec.fx, detail);
         const utf8 = new TextEncoder();
@@ -873,7 +874,7 @@ export async function handleCallback(cq, ctx, journal) {
         const byFull = false;
         const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
         if (selectRadius && ctx?.local?.platform === 'tg' && (cq.message.document || cq.message.photo?.length)) {
-            await answer(focusLabel(radius));
+            await answer(`${radius}: ${focusLabel(radius)}`);
             const markup = cardMarkup(focusMarkup(cq.message.chat, chatId, null, radius, depth, fxref, currentDetail), radius);
             try {
                 await editMediaRadius(head, markup);
@@ -883,8 +884,7 @@ export async function handleCallback(cq, ctx, journal) {
         }
         if (selectRadius && !card)
             await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
-        if (data !== "foctree") await answer(data === "focbell" ? "список " + focusLabel(radius)
-            : (data === "focflat" ? "роспись ветви " : "") + focusLabel(radius));
+        if (data !== 'foctree') await answer(selectRadius ? `${radius}: ${focusLabel(radius)}` : exportToast(null, data));
         if (selectRadius) {
             await renderFocus(rec, radius, depth, currentDetail);
             return;
@@ -932,7 +932,7 @@ export async function handleCallback(cq, ctx, journal) {
                 const pack = snapshot ? await timed(timing, 'pack', () => ctx?.local?.buildFlat
                     ? ctx.local.buildFlat(chatId, keys) : chatFlatText(chatId, keys, snapshot)) : '';
                 if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) { status = 'empty'; await answer("древо пусто"); return; }
-                await answer("древо " + focusLabel(radius));
+                await answer(exportToast('gedcom'));
                 const s = await getSettings(chatId);
                 status = await sendGedPdf(chatId, keys, head, row.pkey, pack, s, cq.message.message_id,
                     (card ? null : kb) ?? legacyMarkup(s), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
@@ -1063,11 +1063,11 @@ export async function handleCallback(cq, ctx, journal) {
             if (deferred) {
                 if (!local && await importBlocksEdit(chatId)) { await answer('Идёт импорт древа'); return; }
                 const removed = await removeRequest();
-                await answer(removed ? 'не добавлено' : 'запрос устарел или недоступен');
+                await answer(removed ? 'Файл не добавлен' : 'запрос устарел или недоступен');
                 if (removed) { await deletePanel(cq.message.message_id); local?.importLog('cancelled'); journal?.step('import.cancelled'); }
                 return;
             }
-            await answer('не добавлено');
+            await answer('Файл не добавлен');
             await local?.imports.consume(chatId, id);
             await editText("Файл не добавлен: " + row.fileName, emptyMarkup);
             journal?.step('import.cancelled');
@@ -1085,7 +1085,7 @@ export async function handleCallback(cq, ctx, journal) {
             if (!attempt) { await answer('импорт уже запущен или недоступен'); return; }
             journal.step(`tree.WO.set operation=import attempt=${attempt}`);
             journal.step('import.confirmed');
-            await answer('идёт замена древа…');
+            await answer('Начинаю замену древа');
             const saved = JSON.parse((await readImportTask(chatId, message.message_id))?.progress ?? '{}');
             await queueImport({ ...input, attempt }, saved, true);
             await journal.flush();
@@ -1101,7 +1101,7 @@ export async function handleCallback(cq, ctx, journal) {
             { text: 'Да', callback_data: `doc:yes:${id}` }]] } : emptyMarkup;
         try {
         journal?.checkpoints();
-        await measure('ack', () => answer('идёт замена древа…'));
+        await measure('ack', () => answer('Начинаю замену древа'));
         if (deferred) {
             const notice = text => api.sendMessage({ chat_id: chatId, text,
                 reply_parameters: { message_id: cq.message.message_id, allow_sending_without_reply: true } });
@@ -1238,5 +1238,5 @@ export async function handleCallback(cq, ctx, journal) {
         } finally { timing?.finish(status); }
     }
 
-    await answer();
+    await answer('Кнопка недоступна');
 }

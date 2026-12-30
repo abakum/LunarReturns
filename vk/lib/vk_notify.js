@@ -530,7 +530,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 await vkApi('messages.delete', { peer_id: peer, conversation_message_ids: o.conversation_message_id, delete_for_all: 1 });
             } catch (err) { console.error('VK voice library: prompt cleanup:', err.message); }
         };
-        if (!p.accept) { trace('declined'); await answer(''); return clearPrompt(); }
+        if (!p.accept) { trace('declined'); await answer('Запись не сохранена'); return clearPrompt(); }
         const existing = (item.uniqueSource && formattedSource(peer, item.cmid)) || stored(item.key, peer);
         if (existing) {
             trace('already-saved', { kind: existing.media_kind || item.kind });
@@ -655,7 +655,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
                 return await finish(mediaAnchor(item.kind, cmid));
         };
         try {
-            await answer(processing ? 'Обрабатываю вложение' : 'Сохраняю запись');
+            await answer('Сохраняю запись');
             if (processing) {
                 try {
                     return await convert();
@@ -920,7 +920,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
             if (reason) trace('failed', { reason });
             return messagesSend(peer, 'Исходное вложение недоступно.');
         };
-        await answerEvent(o.event_id || o.id, o.user_id, peer, 'Готовлю исходное вложение…');
+        await answerEvent(o.event_id || o.id, o.user_id, peer, 'Готовлю исходное вложение');
         try {
             const row = q1(`SELECT g.source_peer,g.source_cmid,g.stereo_cmid,g.person_key,c.original_pick FROM voice_gift_copies c
                 JOIN voice_greetings g USING(source_key) WHERE c.peer=? AND c.cmid=?`, peer, cmid);
@@ -1237,7 +1237,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const answer = text => answerEvent(o.event_id || o.id, o.user_id, peer, text);
         if (!rows.length) return answer('Запись не найдена в медиатеке этой лички.');
         if (rows.length > 1) return answer('Этому якорю соответствует несколько подарков.');
-        await answer('Показываю подарок');
+        await answer('Открываю подарок');
         const result = await show(peer, o.user_id, greetingAnchor(rows[0]));
         if (result) await messagesSend(peer, result);
     }
@@ -1265,9 +1265,10 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         const copy = q1('SELECT source_key FROM voice_gift_copies WHERE peer=? AND cmid=?', peer, cmid);
         const row = copy && q1('SELECT * FROM voice_greetings WHERE source_peer=? AND source_key=? AND source_cmid>0', peer, copy.source_key);
         if (!row) return answer('Запись не найдена в медиатеке этой лички.');
-        await answer(action === 'play' ? 'Показываю подарок' : 'Удаляю подарок');
+        if (action === 'play') await answer('Открываю подарок');
         const result = action === 'play' ? await show(peer, o.user_id, greetingAnchor(row)) : await remove(peer, o.user_id, greetingAnchor(row));
         if (action === 'remove') {
+            await answer(result?.startsWith('Запись удалена из медиатеки.') ? 'Подарок удалён' : result || 'Не удалось удалить подарок');
             try { await deleteMessage(peer, cmid); }
             catch { /* The library removal result is reported separately. */ }
         }
@@ -1363,7 +1364,7 @@ function createVoiceLibrary({ qa, q1, qr, vkApi, queueSend, messagesSend, answer
         if (result.deleted === false) return answer(result.anchorFailed ? 'Запись убрана из медиатеки, сообщения не удалены'
             : 'Запись убрана из медиатеки, удаление оригинала не подтверждено');
         if (result.anchorFailed) return answer('Запись удалена, но не удалось удалить реплику с хештегом');
-        return answer('Удалено');
+        return answer('Подарок удалён');
     }
 
     async function deleteMessage(peer, id) {

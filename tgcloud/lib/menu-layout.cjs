@@ -5,6 +5,20 @@ const { isHelpText } = require('./text.cjs');
 
 const icons = Object.freeze({ gedcom: '🧬', links: '🔗', csv: '🧾', html: '🌐', epub: '📖', pdf: '🖨️', bell: '🔔' });
 const exportFormats = Object.freeze(Object.keys(icons));
+const exportNames = Object.freeze({ gedcom: 'древа', links: 'родословной росписи', csv: 'таблицы родословной росписи',
+    html: 'интерактивного древа', epub: 'электронной книги древа', pdf: 'диаграммы родства', bell: 'списка событий' });
+const exportAction = /^(?:foc:)?export:(gedcom|links|csv|html|epub|pdf|bell)$/;
+function exportToast(format, action) {
+    const key = format ?? (/bell(?::help)?$/.test(action) ? 'bell' : /flat$/.test(action) ? 'links' : 'gedcom');
+    return 'Экспорт ' + exportNames[key];
+}
+
+const detailToast = expand => expand ? 'События подробно' : 'Сводка событий';
+const calendarToast = key => {
+    const { icon, name } = REL_DEFS[key];
+    return `${icon} ${name.slice(0, -1)}й календарь`;
+};
+
 const exportProgress = format => {
     const key = { 'ged.txt': 'links', 'ged.csv': 'csv' }[format] ?? format;
     const icon = Object.hasOwn(icons, key) ? icons[key] : null;
@@ -13,9 +27,9 @@ const exportProgress = format => {
 
 function actionEmoji(action) {
     const data = typeof action === 'string' ? action : '';
-    const format = /^(?:foc:)?export:(gedcom|links|csv|html|epub|pdf|bell)$/.exec(data)?.[1];
+    const format = exportAction.exec(data)?.[1];
     if (format) return icons[format];
-    if (/^(?:close$|dateless:close$|work:cancel(?::|$)|backup:cancel:|gedexport:stop(?::|$)|job:stop:|xf:|voice:cancel$)/.test(data)) return '❌';
+    if (/^(?:close$|dateless:close$|work:cancel(?::|$)|backup:cancel:|gedexport:stop(?::|$)|(?:import|job):stop:|xf:|voice:cancel$)/.test(data)) return '❌';
     if (/^(?:del1(?::|$)|dateless:delete$|voice:delete$)/.test(data)) return '👎';
     if (/^(?:foc:)?det(?::|$)/.test(data)) return '👀';
     if (/^(?:foc:)?mon(?::|$)/.test(data)) return '🌙';
@@ -33,7 +47,10 @@ function actionEmoji(action) {
 
 function formatToast(text, emoji, limit = 200) {
     const body = text?.trim() || 'Готово';
-    const result = !emoji || body.startsWith(emoji) ? body : `${emoji} ${body}`;
+    // Opening a calendar names the calendar, not the state of its subscription.
+    const religionIcon = /^(.*)[🔔🔕]$/u.exec(emoji ?? '')?.[1];
+    const result = !emoji || body.startsWith(emoji) || religionIcon && body.startsWith(religionIcon + ' ')
+        ? body : `${emoji} ${body}`;
     return result.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
 }
 
@@ -81,4 +98,5 @@ function isSlashMenu(markup, text) {
     return buttons.some(button => /^export:(?:gedcom|links|csv|html|epub|pdf|bell)$/.test(button.callback_data ?? '')) || isHelpText(text);
 }
 
-module.exports = { exportFormats, exportIcons: icons, exportProgress, actionEmoji, formatToast, callbackToast, mainLayout, focusLayout, focusMarkupState, isSlashMenu };
+module.exports = { exportFormats, exportIcons: icons, exportProgress, exportToast, detailToast, calendarToast,
+    actionEmoji, formatToast, callbackToast, mainLayout, focusLayout, focusMarkupState, isSlashMenu };

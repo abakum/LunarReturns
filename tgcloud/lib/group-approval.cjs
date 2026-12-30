@@ -50,7 +50,7 @@ function createGroupApproval({ owner, bot, get, pending, savePrompt, decide, sen
             const changed = event.id && choice && Number.isSafeInteger(choice.groupId) && typeof choice.approved === 'boolean'
                 && positiveId(ownerId) && event.chatId === ownerId && event.userId === ownerId && positiveId(event.messageId)
                 && await decide(choice.groupId, choice.approved ? 'approved' : 'denied', event.messageId);
-            const toast = changed ? (choice.approved ? 'Бот включён в группе' : 'Группа выключена')
+            const toast = changed ? (choice.approved ? 'Бот включён в группе' : 'Бот не допущен в группу')
                 : choice ? 'Запрос недоступен или уже обработан' : 'Группа не одобрена';
             if (event.id) await answer(event, toast);
             if (changed) {

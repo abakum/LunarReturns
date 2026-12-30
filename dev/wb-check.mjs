@@ -283,7 +283,7 @@ test(`WB updates focused Bell dots and can cancel while the worker is busy: ${vi
             if (via === 'command') assert.deepEqual(p.reply_markup, panel.reply_markup);
             dots.resolve();
         }
-        if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === '❌ Выгрузка отменена';
+        if (method === 'answerCallbackQuery' && p.callback_query_id === 'cancel-bell') cancelled = p.text === '❌ Экспорт отменён';
         if (method === 'deleteMessage' && p.message_id === 88) { removed.resolve(); return ok(true); }
         return ok({ message_id: p.message_id ?? (panel && p.text === '🔔⏳.' ? 88 : 89) });
     }, { pool });
@@ -692,7 +692,7 @@ test('WB /cgedcom holds its chat but permits urgent cancellation and other chats
         return ok({ message_id: 88 });
     }, { pool });
     assert.ok(interrupted);
-    assert.deepEqual(toasts, ['❌ Запрос устарел или недоступен', '❌ Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Запрос устарел или недоступен', '❌ Экспорт отменён']);
     assert.equal((await s.cursor()).offset, 7);
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'), { readOnly: true });
     try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 3); }
@@ -1162,7 +1162,7 @@ test('WB keeps only the latest file reference across restart', { timeout: 15000 
     assert.deepEqual(sent.filter(([method]) => method === 'getFile').map(([, p]) => p.file_id), ['file-35']);
     assert.deepEqual(sent.filter(([method]) => method === 'answerCallbackQuery').map(([, params]) => params.text), [
         'запрос устарел или недоступен', 'только отправивший файл', 'запрос устарел или недоступен',
-        'запрос устарел или недоступен', 'идёт замена древа…', 'запрос устарел или недоступен',
+        'запрос устарел или недоступен', 'Начинаю замену древа', 'запрос устарел или недоступен',
     ]);
     assert.ok(sent.some(([m, p]) => m === 'editMessageText' && p.message_id === 82 && /^✅ древо: персон 2/.test(p.text)));
     assert.ok(s.logs.some(line => line.includes('"stage":"import.decode"') && line.includes(String(Buffer.byteLength(fileContent)))));
@@ -1348,7 +1348,7 @@ test('WB accepts backup cancellation from the next poll while upload waits', { t
     finally { db.close(); }
     assert.ok(done);
     assert.equal(uploads, 1);
-    assert.deepEqual(toasts.slice(-2), [['4', '❌ Запрос устарел или недоступен'], ['5', '❌ Замена отменена']]);
+    assert.deepEqual(toasts.slice(-2), [['4', '❌ Запрос устарел или недоступен'], ['5', '❌ Замена древа отменена']]);
     assert.equal((await s.cursor()).offset, 6);
 });
 
@@ -1403,7 +1403,7 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
         if (method === 'editMessageText' && params.text === '🧬 Идёт замена древа ⏳')
             button = params.reply_markup.inline_keyboard[0][0].callback_data;
         if (method === 'answerCallbackQuery' && params.callback_query_id === '5') {
-            assert.equal(params.text, '❌ Отменяю замену');
+            assert.equal(params.text, '❌ Замена древа отменена');
             assert.equal((await s.cursor()).offset, 4);
             cancelSeen.resolve();
         }
@@ -1427,7 +1427,8 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
     finally { database.close(); }
 });
 
-for (const [format, extension, icon] of [['gedcom', 'ged', '🧬'], ['links', 'ged.txt', '🔗'], ['csv', 'ged.csv', '🧾']])
+for (const [format, extension, icon, name] of [['gedcom', 'ged', '🧬', 'древа'],
+    ['links', 'ged.txt', '🔗', 'родословной росписи'], ['csv', 'ged.csv', '🧾', 'таблицы родословной росписи']])
 test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const publishing = Promise.withResolvers();
@@ -1473,7 +1474,7 @@ test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000
     assert.equal(files.length, 1);
     assert.equal(files[0], 'Древо чата.' + extension);
     assert.deepEqual(removed, [90]);
-    assert.deepEqual(toasts.slice(-2), [['2', icon + ' Готовлю выгрузку…'], ['3', '❌ Выгрузка отменена']]);
+    assert.deepEqual(toasts.slice(-2), [['2', `${icon} Экспорт ${name}`], ['3', '❌ Экспорт отменён']]);
     assert.equal((await s.cursor()).offset, 4);
 });
 
@@ -1507,7 +1508,7 @@ test('WB interrupts standalone export while retry waits', { timeout: 15000 }, as
         await new Promise(resolve => signal.aborted ? resolve() : signal.addEventListener('abort', resolve, { once: true }));
         signal.throwIfAborted();
     } });
-    assert.deepEqual(toasts, ['❌ Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Экспорт отменён']);
     assert.equal(uploads, 1);
     assert.equal((await s.cursor()).offset, 4);
 });
@@ -1625,7 +1626,7 @@ test('WB updates progress and cancels /html while its worker is computing', { ti
     }, { pool });
     assert.equal(closed, true);
     assert.equal(duringSilence, 0);
-    assert.deepEqual(toasts, ['❌ Выгрузка отменена']);
+    assert.deepEqual(toasts, ['❌ Экспорт отменён']);
     assert.equal((await s.cursor()).offset, 4);
 });
 
@@ -1931,7 +1932,7 @@ test('WB cancels one standalone format during retry without losing the other fil
     assert.ok(calls.some(([m, p]) => m === 'editMessageReplyMarkup' && p.message_id === panels[0].id));
     const toast = id => calls.find(([m, p]) => m === 'answerCallbackQuery' && p.callback_query_id === id)?.[1].text;
     assert.equal(toast('6'), '❌ Запрос устарел или недоступен');
-    assert.equal(toast('7'), '❌ Выгрузка отменена');
+    assert.equal(toast('7'), '❌ Экспорт отменён');
     assert.equal(toast('8'), '❌ Запрос устарел или недоступен');
     assert.ok(!calls.some(([m]) => m === 'sendDocument'));
 });

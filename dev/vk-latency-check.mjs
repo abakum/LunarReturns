@@ -336,7 +336,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
     const m = await panel(0);
     await s.wait('upload', upload);
     await tap(m, 'foreign', 456);
-    assert.equal((await s.wait('toast', e => e.event_id === 'foreign')).text, 'только инициатор операции');
+    assert.equal((await s.wait('toast', e => e.event_id === 'foreign')).text, '❌ Только инициатор операции');
     await s.push(message(B, 1, 'Other Person 1970-01-01'));
     await s.handler('handler_done', B, 1);
     assert.deepEqual(s.people(A), ['Old Person']);
@@ -365,7 +365,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         assert.deepEqual(edit.keyboard.buttons, []);
     }
     await tap(m, 'stale');
-    assert.equal((await s.wait('toast', e => e.event_id === 'stale')).text, 'работа уже завершена');
+    assert.equal((await s.wait('toast', e => e.event_id === 'stale')).text, '❌ Работа уже завершена');
 
     for (const [id, phase] of [[3, 'delay'], [4, 'upload'], [5, 'publish'], [6, 'missing']]) {
         const since = s.log.length;
@@ -380,7 +380,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         if (phase === 'publish') await s.wait('backup_publish', e => e.publish === 'hold');
         if (phase !== 'missing') {
             await tap(pending, 'cancel-' + phase);
-            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-' + phase)).text, 'работа отменена');
+            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-' + phase)).text, '❌ Замена древа отменена');
         }
         if (phase === 'upload') {
             await s.wait('upload_aborted', e => e.file === attempt.file, 3000);
@@ -416,14 +416,14 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         if (id === 8) {
             await s.wait('progress_dots', e => e.index >= since);
             await stop('cancel-file');
-            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-file')).text, 'работа отменена');
+            assert.equal((await s.wait('toast', e => e.event_id === 'cancel-file')).text, '❌ Замена древа отменена');
         }
         if (id === 9) {
             await s.wait('document_download', e => e.path === '/import/9');
             await stop('foreign-panel', 123, prompt.cmid + 1);
-            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-panel')).text, 'работа уже завершена');
+            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-panel')).text, '❌ Работа уже завершена');
             await stop('foreign-user', 124);
-            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-user')).text, 'только инициатор операции');
+            assert.equal((await s.wait('toast', e => e.event_id === 'foreign-user')).text, '❌ Только инициатор операции');
             await stop('cancel-download');
             await s.wait('document_aborted', e => e.path === '/import/9');
         }
@@ -438,7 +438,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
             assert.match((await s.wait('toast', e => e.event_id === 'retry-' + id)).text, /устарел/);
         }
         await stop('old-cancel-' + id);
-        assert.equal((await s.wait('toast', e => e.event_id === 'old-cancel-' + id)).text, 'работа уже завершена');
+        assert.equal((await s.wait('toast', e => e.event_id === 'old-cancel-' + id)).text, '❌ Работа уже завершена');
     }
     assert.ok(!s.log.some(e => e.text?.includes('Резерв прежнего древа (текстом)')));
 });
@@ -474,7 +474,7 @@ if (!dualOnly && !backupOnly) await bench('document upload retries and cancellat
         if (inFlight) s.holdUpload();
         else s.failUploads('no_file');
         await s.push(message(A, id, '/html'));
-        const indicator = await s.wait('send', e => e.index >= since && e.text === '⏳');
+        const indicator = await s.wait('send', e => e.index >= since && e.text === '🌐⏳.');
         const upload = await s.wait('upload', e => e.index >= since);
         if (!inFlight) await s.wait('output', e => e.index > upload.index && /ged upload attempt 1.*no_file/.test(e.line));
         const button = indicator.keyboard.buttons.flat().find(b => b.action.label === '❌');
@@ -483,7 +483,7 @@ if (!dualOnly && !backupOnly) await bench('document upload retries and cancellat
         await s.push({ type: 'message_event', group_id: 99, object: {
             peer_id: A, user_id: 123, conversation_message_id: indicator.cmid, event_id, payload: button.action.payload,
         } });
-        assert.equal((await s.wait('toast', e => e.event_id === event_id)).text, 'работа отменена');
+        assert.equal((await s.wait('toast', e => e.event_id === event_id)).text, '❌ Экспорт отменён');
         if (inFlight) await s.wait('upload_aborted', e => e.file === upload.file, 3000);
         await s.wait('timing', e => e.stage === 'handler_done' && e.peer === A && e.cmid === id, 3000);
         assert.ok(!s.log.some(e => e.index > upload.index && (e.kind === 'upload' || e.attachment === `doc-99_${upload.file}`)));
@@ -643,7 +643,7 @@ await bench('large focus HTML export and two commands through Long Poll', async 
         assert.ok(indicator?.keyboard?.buttons.flat().some(b => b.action.label === '❌'), `missing ${command} cancel button`);
         if (command === '/html' || command === '/epub')
             assert.ok(s.log.some(e => e.index >= since && e.kind === 'progress_dots' && e.peer === A));
-        if (command === '/pdf') assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.cmid === indicator.cmid && /^PDF: лимит /.test(e.text)));
+        if (command === '/pdf') assert.ok(s.log.some(e => e.index >= since && e.kind === 'text_edit' && e.cmid === indicator.cmid && e.text === '🖨️ Лимит 1000 персон превышен.'));
         if (['gedcom', 'epub', 'html'].includes(op)) {
             const edits = s.log.filter(e => e.index >= since && e.kind === 'text_edit' && e.cmid === indicator.cmid && !e.text.startsWith('⏳'));
             assert.equal(edits.length, 1);
@@ -691,7 +691,7 @@ if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'be
         await s.timing('worker_snapshot', e => e.peer === B && e.index > startA.index);
         assert.equal(progress.keyboard.buttons.flat().filter(b => b.action.label === '❌').length, 1);
         await s.push(tap(panels[1], progress.keyboard, '❌', 'cancel-bell'));
-        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-bell')).text, 'Отменяю');
+        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-bell')).text, '❌ Экспорт отменён');
         await s.timing('handler_done', e => e.event_id === 'bell');
         assert.equal((await s.timing('export_done', e => e.event_id === 'dual-a')).status, 'ok');
         assert.ok(!s.log.some(e => e.kind === 'send' && e.peer === B && e.index >= since));
@@ -699,10 +699,10 @@ if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'be
     }
     if (cancel === 'command') {
         s.deliver(poll, message(B, 3, '/html'));
-        const indicator = await s.wait('send', e => e.peer === B && e.text === '⏳');
+        const indicator = await s.wait('send', e => e.peer === B && e.text === '🌐⏳.');
         await s.timing('worker_snapshot', e => e.peer === B && e.index > startA.index);
         await s.push(tap(indicator, indicator.keyboard, '❌', 'cancel-direct'));
-        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-direct')).text, 'работа отменена');
+        assert.equal((await s.wait('toast', e => e.event_id === 'cancel-direct')).text, '❌ Экспорт отменён');
         await s.handler('handler_done', B, 3);
         assert.equal((await s.timing('export_done', e => e.event_id === 'dual-a')).status, 'ok');
         assert.ok(!s.log.some(e => e.peer === B && (e.kind === 'upload' || (e.kind === 'send' && e.index > indicator.index))));
@@ -715,7 +715,7 @@ if (!uploadOnly && !backupOnly) for (const cancel of [null, A, B, 'command', 'be
         const i = cancel === A ? 0 : 1;
         await s.push(tap(panels[i], focused[i].keyboard, '❌', 'cancel'));
         const toast = await s.wait('toast', e => e.event_id === 'cancel');
-        assert.equal(toast.text, 'Отменяю');
+        assert.equal(toast.text, '❌ Экспорт отменён');
         const survivor = cancel === A ? 'dual-b' : 'dual-a';
         assert.equal((await s.timing('export_done', e => e.event_id === survivor)).status, 'ok');
         assert.ok(s.log.some(e => e.kind === 'progress_dots' && e.peer !== cancel));

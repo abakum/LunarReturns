@@ -10,7 +10,7 @@ test('Telegram and WB REPL agree on quotes, focus, toast and deletion with platf
     t.after(() => rm(dir, { recursive: true, force: true }));
     const run = (...args) => execFileSync(process.execPath, ['dev/repl.mjs', '--fresh', '--private', ...args], {
         cwd: new URL('../', import.meta.url), encoding: 'utf8', timeout: 15000,
-        input: `/Нет 1963-09-27\nАнна 2000-01-07\n/Анна\n/6 1\n/6 10\n/4 ${args.includes('--wb') ? 4 : 1}\n/Анна\n`,
+        input: `/Нет 1963-09-27\nАнна 2000-01-07\n/Анна\n/6 1\n/6 1\n/6 10\n/4 ${args.includes('--wb') ? 4 : 1}\n/Анна\n`,
         env: { ...process.env, LR_TG_LOCAL_DEV_DB: join(dir, 'tg.db'), LR_WB_DEV_DB: join(dir, 'wb.db'), TG_TOKEN: '', WBCHAT_BOT_TOKEN: '' },
     });
     const telegram = run('--local'), wb = run('--wb');
@@ -19,8 +19,8 @@ test('Telegram and WB REPL agree on quotes, focus, toast and deletion with platf
         assert.match(output, /\[4\] sendMessage: \(в ответ №3\)/);
         assert.match(output, /\[6\] sendMessage: \(в ответ №5\)/);
         assert.match(output, /\[6\] текст →\n    1 Анна 2000-01-07/);
-        assert.match(output, /toast: подробно/);
-        assert.match(output, /toast: \S/);
+        assert.deepEqual(Array.from(output.matchAll(/toast: (.+)/g), match => match[1]),
+            ['👀 События подробно', '🌙 Сводка событий', '❌ Закрываю', '👎 Событие удалено']);
         assert.match(output, /\[6\] deleteMessage/);
         assert.match(output, /\[4\] текст →\n    🗑 Событие удалено: Анна 2000-01-07\n    клавиатура убрана/);
         assert.match(output, /\[8\] sendMessage: \(в ответ №7\)\n    Ничего не найдено/);

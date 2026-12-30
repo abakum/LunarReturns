@@ -13,7 +13,7 @@ import { normalizeSettings, settingPatch } from '../tgcloud/lib/settings.cjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const largeGed = '0 @I@ INDI\r\n'.repeat(10000);
 assert.doesNotThrow(() => checkChartLimit(1000));
-assert.throws(() => checkChartLimit(1001), /PDF: лимит 1000 персон.*1001/);
+assert.throws(() => checkChartLimit(1001), { message: '🖨️ Лимит 1000 персон превышен.' });
 assert.doesNotThrow(() => checkEpubLimit(largeGed));
 assert.throws(() => checkEpubLimit(largeGed + '0 @LAST@ INDI'), /EPUB: лимит 10000 персон.*10001/);
 const configDb = new DatabaseSync(':memory:');
@@ -607,7 +607,7 @@ if (process.argv.includes('--tg-cancel-only')) {
         if (failure.startsWith('http-')) assert.match(failed.log, /Не удалось выгрузить HTML/);
         else {
             assert.doesNotMatch(failed.log, /Не удалось выгрузить HTML/);
-            assert.match(failed.log, /работа отменена/);
+            assert.match(failed.log, /Экспорт отменён/);
             if (failure === 'cancel-during') {
                 assert.match(failed.log, /Только инициатор операции/);
                 assert.equal(failed.events.filter(e => e.method === 'deleteMessage').length, 2);
@@ -945,8 +945,8 @@ for (const platform of ['tg', 'vk']) {
     const focusEdits = events => events.filter(isFocusEdit).map(messageText);
     const switched = run(platform, 'select-radius', [...setup, '/Павел I', select]);
     const toast = switched.events.findIndex(({ method, params }) => platform === 'tg'
-        ? method === 'answerCallbackQuery' && params.text === 'деды-внуки'
-        : method === 'messages.sendMessageEventAnswer' && JSON.parse(params.event_data).text === 'деды-внуки');
+        ? method === 'answerCallbackQuery' && params.text === '2: деды-внуки'
+        : method === 'messages.sendMessageEventAnswer' && JSON.parse(params.event_data).text === '2: деды-внуки');
     assert.ok(toast >= 0, switched.log);
     const beforeTap = switched.events.slice(0, toast);
     const initialHeader = '1 Павел I Петрович Романов 1754-09-20 1801-03-11';
@@ -1055,7 +1055,7 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(limited.files.some(f => f.name.endsWith('.ged')));
     assert.ok(limited.files.every(f => !/\.(?:pdf|epub|html|zip)$/.test(f.name)));
     const messages = limited.events.map(e => e.params?.text || e.params?.message || '').join('\n');
-    assert.match(messages, /PDF: лимит 1000 персон.*1001/);
+    assert.match(messages, /🖨️ Лимит 1000 персон превышен\./);
     assert.match(messages, /EPUB: лимит 10000 персон.*10001/);
     assert.match(messages, /HTML: лимит 10000 персон.*10001/);
     for (const failure of ['epub', 'ged', 'pdf', 'generation']) {

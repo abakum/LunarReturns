@@ -1735,7 +1735,7 @@ export async function branchFlatText(chatId, key) {
 // Чистая логика дословно продублирована в lunarreturns.js (dev/sync-check.mjs)
 
 import { InputFile } from 'sdk';
-import { checkChartLimit, chartModel, chartPdf, chartRows, chartFont, chartDiagnostics, fileBaseOf, rangeLevel } from './chart.cjs';
+import { CHART_LIMIT_MESSAGE, chartModel, chartPdf, chartRows, chartFont, chartDiagnostics, fileBaseOf, rangeLevel } from './chart.cjs';
 
 // диаграммные данные чата/фрагмента (как у gedcomText: те же INDI, свадьбы
 // «Имя+Имя» вне; семьи усекаются до персон фрагмента). heroKey — pkey героя
@@ -1849,7 +1849,6 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
     } : null;
     if (diagnose) return chartDiagnostics(rows, links, chartFont());
     rows = chartRows(rows, rel, check);
-    checkChartLimit(rows.length);
     const visible = new Set(rows.map(r => r.k ?? r.name + " " + r.birth));
     for (const k of keySet) if (!visible.has(k)) keySet.delete(k);
     for (const [f, k] of famStubKey) if (!visible.has(k)) famStubKey.delete(f);
@@ -1932,8 +1931,14 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
     const captionOf = caption => format === 'gedcom' && caption === 'Древо чата' ? undefined : caption?.slice(0, 1024);
     if (publish) return publish(chatId, { message_id: message.message_id, allow_sending_without_reply: true },
         format, async (signal, progress) => {
-            const [caption, file, text] = await make(signal, progress);
-            return [file, captionOf(caption), text];
+            try {
+                const [caption, file, text] = await make(signal, progress);
+                return [file, captionOf(caption), text];
+            } catch (error) {
+                signal?.throwIfAborted();
+                if (format !== 'pdf' || error?.message !== CHART_LIMIT_MESSAGE) throw error;
+                return [null, undefined, CHART_LIMIT_MESSAGE];
+            }
         });
     const label = format.toUpperCase();
     await trace?.('panel');
@@ -1951,7 +1956,7 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
         journal?.error('export.' + format, e);
         await trace?.('failed');
         console.error(format + ':', e.message);
-        const text = e.message.startsWith(label + ': лимит ') ? e.message
+        const text = e.message === CHART_LIMIT_MESSAGE || e.message.startsWith(label + ': лимит ') ? e.message
             : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
                 : 'Не удалось выгрузить ' + label + '.';
         // A lost response can leave a document in place; a text edit cannot replace it.
@@ -2049,8 +2054,8 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
     }
     await stage?.('chart');
     const chart = await exportChart(chatId, title, heroKey, radius, s, options);
-    check();
     if (isPdf && chart.error) throw chart.error;
+    check();
     const { model, notice } = chart;
     if (model) {
         // The renderer needs only heading fields, not the original chart keys or private dates.
@@ -2214,7 +2219,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
             if (signal?.aborted || missingWorkMessage(e)) throw e;
             journal?.error('export.' + format, e);
             console.error('DNA ' + label + ':', e.message);
-            errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
+            errors.push(e.message === CHART_LIMIT_MESSAGE || e.message.startsWith(label + ': лимит ') ? e.message : label);
         }
     };
     const formats = ['epub', 'html'].filter(format => s[format]);
@@ -2257,7 +2262,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
                 fileSignal?.throwIfAborted();
                 const reason = e.message.replace(/^chart:\s*/, '');
                 if (reason !== 'персоны пусты') journal?.error('export.pdf', e);
-                if (reason !== 'персоны пусты') await notice(privacy && !reason.startsWith('PDF: лимит ')
+                if (reason !== 'персоны пусты') await notice(privacy && reason !== CHART_LIMIT_MESSAGE
                     ? '💥 Диаграмма не построена.' : '💥 Диаграмма не построена: ' + reason);
                 return null;
             }

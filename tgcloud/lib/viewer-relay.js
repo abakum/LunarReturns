@@ -37,25 +37,32 @@ function selection(source, input, format, deadline) {
     const roots = family ? [byXref.get(found?.husb), byXref.get(found?.wife)].filter(Boolean) : [byXref.get(heroXref)];
     if (!roots.length || !roots[0] || !family && keyOf(roots[0]) !== heroKey) throw new Error('Viewer target no longer exists');
     const seeds = [...new Set(roots.map(keyOf).filter(Boolean))];
-    // The shared kinship code materializes full-sibling edges and resolves labels synchronously.
-    // Bound both dense sibling groups and the number of candidate labels before calling it.
-    const parents = new Map(), groups = new Map();
-    for (const [p, c] of pairs) {
-        if (!parents.has(c)) parents.set(c, []);
-        parents.get(c).push(p);
+    const requestedRadius = normalizeFocusRadius(input.radius, maxRadius, maxRadius);
+    let radius = requestedRadius;
+    if (format !== 'pdf' || requestedRadius > 1) {
+        // Depth calculation materializes full-sibling edges. A PDF at radius 1 doesn't need it.
+        const parents = new Map(), groups = new Map();
+        for (const [p, c] of pairs) {
+            if (!parents.has(c)) parents.set(c, []);
+            parents.get(c).push(p);
+        }
+        let siblingWork = 0;
+        for (const ps of parents.values()) if (ps.length === 2) {
+            const group = ps.sort().join('|');
+            const size = (groups.get(group) ?? 0) + 1;
+            groups.set(group, size);
+            siblingWork += size - 1;
+            if (siblingWork > 250000) throw limitError(format);
+        }
+        radius = normalizeFocusRadius(requestedRadius, Math.max(1, ...seeds.map(k => focusDepth(pairs, spouses, k, maxRadius))), maxRadius);
     }
-    let siblingWork = 0;
-    for (const ps of parents.values()) if (ps.length === 2) {
-        const group = ps.sort().join('|');
-        const size = (groups.get(group) ?? 0) + 1;
-        groups.set(group, size);
-        siblingWork += size - 1;
-        if (siblingWork > 250000) throw limitError(format);
-    }
-    const radius = normalizeFocusRadius(input.radius, Math.max(1, ...seeds.map(k => focusDepth(pairs, spouses, k, maxRadius))), maxRadius);
     const guard = () => guardGedcom(deadline);
-    const candidates = new Set(seeds.flatMap(k => focusKeys(pairs, k, radius, spouses, guard)));
-    if (candidates.size > 1000 || candidates.size * Math.max(1, pairs.length + spouses.length) > 3000000) throw limitError(format);
+    // PDF checks the final diagram rows after applying kinship labels and adding dateless spouses.
+    if (format !== 'pdf') {
+        const candidates = new Set(seeds.flatMap(k => focusKeys(pairs, k, radius, spouses, guard)));
+        if (candidates.size > 1000 || candidates.size * Math.max(1, pairs.length + spouses.length) > 3000000)
+            throw limitError(format);
+    }
     const selected = family || format !== 'pdf' ? seeds.flatMap(k => focusListKeys(pairs, spouses, k, radius, key => sex.get(key) ?? null, false, guard)) : [];
     const hits = new Set(selected);
     const keys = family ? { radius, heroXref: roots.find(r => r.birtD != null)?.xref ?? roots[0].xref,

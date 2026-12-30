@@ -1,6 +1,6 @@
 const { viewerHtml } = require('./viewer.cjs');
 const { deflateSync } = require('./epub-deflate.cjs');
-const { chartSvg, fileBaseOf, rangeLevel } = require('./chart.cjs');
+const { CHART_LIMIT_MESSAGE, chartSvg, fileBaseOf, rangeLevel } = require('./chart.cjs');
 const { parseGedcom } = require('./parse.cjs');
 
 const EPUB_TYPE = 'application/epub+zip';
@@ -68,7 +68,7 @@ function epubBase(heroKey, radius = 1) {
 async function epubChart(prepare) {
     try { return await prepare(); }
     catch (error) {
-        if (error.message.startsWith('PDF: лимит ')) return { error };
+        if (error.message === CHART_LIMIT_MESSAGE) return { error };
         if (error.message === 'chart: персоны пусты') return { error, notice: 'Нет персон с датами для графика.' };
         console.error('epub chart:', error.message);
         return { error, notice: 'Не удалось построить график.' };

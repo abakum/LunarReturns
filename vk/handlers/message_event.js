@@ -6,7 +6,7 @@ const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
 const { helpText } = require('../../tgcloud/lib/text.cjs');
 const { localDbStats, localTreeRowCount, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } = require('../../tgcloud/lib/tree-stats.cjs');
 const { focusDepth, normalizeFocusRadius } = require('../../tgcloud/lib/tree.cjs');
-const { exportProgress } = require('../../tgcloud/lib/menu-layout.cjs');
+const { calendarToast, detailToast, exportProgress, exportToast } = require('../../tgcloud/lib/menu-layout.cjs');
 const { createImportTiming } = require('../../tgcloud/lib/import-timing.cjs');
 const cards = require('../../tgcloud/lib/card-buttons.cjs');
 const eventConflicts = require('../../tgcloud/lib/event-conflicts.cjs');
@@ -77,7 +77,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         const job = cancelDnaExport(peerId, cmid);
         if (p.a === 'close') {
             deps.closeDatelessPanel(panel);
-            await answer(job ? 'экспорт отменён' : 'закрыто');
+            await answer(job ? 'Экспорт отменён' : 'Закрываю');
             await job?.progressTail;
             await deleteByCmid(peerId, cmid);
             return;
@@ -87,13 +87,13 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         });
         if (p.a === 'delete') {
             if (!deps.deleteDatelessPerson(peerId, cmid, panel, card, apply)) return answer('панель устарела — повторите поиск');
-            await answer('удалено');
+            await answer('Персона удалена');
             await job?.progressTail;
             await edit('🗑 Персона удалена: ' + panel.name, JSON.stringify({ inline: true, buttons: [] }));
             return;
         }
         if (p.a === 'bell') {
-            await answer('список ' + focusLabel(panel.radius));
+            await answer(exportToast('bell'));
             await job?.progressTail;
             if (!current()) return;
             const keyboard = deps.datelessKeyboard(peerId, panel, panel.radius, panel.radius);
@@ -103,8 +103,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         }
         panel.line ??= deps.datelessCardLine(peerId, selected);
         const { head, kb, scope, radius } = deps.datelessView(peerId, panel, p.a === 'radius' ? p.r : panel.radius);
-        const label = { radius: '', tree: 'древо ', branch: 'роспись ветви ' }[p.a];
-        await answer(label + focusLabel(radius));
+        await answer(p.a === 'radius' ? `${radius}: ${focusLabel(radius)}` : exportToast(p.a === 'tree' ? 'gedcom' : 'links'));
         await job?.progressTail;
         if (!current()) return;
         try {
@@ -139,7 +138,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     }
     if (action === 'close') {
         const job = cancelDnaExport(peerId, o.conversation_message_id);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, job ? 'Отменяю' : 'Закрываю');
+        await answer(job ? 'Экспорт отменён' : 'Закрываю');
         await job?.progressTail;
         if (job?.published?.length) {
             try {
@@ -159,7 +158,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
     if (globalFormat || action === 'export') {
         if (typeof globalFormat !== 'string' || !Object.hasOwn(vkExportLabel, globalFormat))
             return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[globalFormat] + ' Готовлю');
+        await answer(exportToast(globalFormat));
         return runVkExport(peerId, globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id) });
     }
     if (['menu:calendar', 'menu:exports', 'menu:main'].includes(action)) {
@@ -187,7 +186,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
             ? focusKeyboard(peerId, o.user_id, key, radius, depth, rec, detail)
             : jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes('+'), rec, radius);
         if (focusFormat === 'bell') {
-            await answer(vkExportLabel.bell + ' Готовлю');
+            await answer(exportToast('bell'));
             const radius = normalizeFocusRadius(p.r, 5, 5);
             return runVkExport(peerId, 'bell', { hero: rec, radius, cmid, keyboard: await makeKeyboard(radius, radius),
                 bellView: result => makeKeyboard(result.radius, result.depth) });
@@ -198,13 +197,12 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         if (focusFormat || action === 'foc:export') {
             if (typeof focusFormat !== 'string' || !Object.hasOwn(vkExportLabel, focusFormat))
                 return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, vkExportLabel[focusFormat] + ' Готовлю');
+            await answer(exportToast(focusFormat));
             const keyboard = await makeKeyboard(radius, depth);
             return runVkExport(peerId, focusFormat, { hero: rec, radius, cmid, keyboard });
         }
         const job = cancelDnaExport(peerId, cmid);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId,
-            { det: 'Подробно', mon: 'Сжато' }[action] ?? focusLabel(radius));
+        await answer(['det', 'mon'].includes(action) ? detailToast(detail) : `${radius}: ${focusLabel(radius)}`);
         await job?.progressTail;
         const head = focusHead(key, radius, rec.dd, rec.dabt);
         const text = detail ? head + '\n\n' + jubileeText(rec, '', true).split('\n').slice(1).join('\n') : head;
@@ -227,7 +225,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
             }
             const remove = () => deleteEventCascade(peerId, key, rec);
             if (apply) apply(remove); else remove();
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, "удалено");
+            await answer('Событие удалено');
             console.log("кнопка 👎: удалено событие", rec.n, rec.d, "peer", peerId);
             await editOrigin(o, "🗑 Событие удалено: " + rec.n + " " + rec.d,
                 JSON.stringify({ inline: true, buttons: [] }));
@@ -236,7 +234,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         // det — развернуть (кнопка 🌙), mon — сжать обратно (как снятие реакции)
         const detail = p.c === "det";
         const depth = focusDepth(linkPairs(peerId), focusSpousePairs(peerId), key);
-        await answerEvent(o.event_id || o.id, o.user_id, peerId, detail ? "подробно" : "сжато");
+        await answer(detailToast(detail));
         await editOrigin(o, jubileeText(rec, "", detail),
              await jubileeKeyboard(peerId, o.user_id, key, depth, detail, rec.n.includes("+"), rec, card.radius));
         return;
@@ -271,7 +269,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         const name = deferred ? pending.fileName : pending.name;
         const consume = () => deferred ? store.remove(peerId, panel) : store.consume(peerId, p.id);
         if (payload === 'doc:no' || payload === 'ged:ign') {
-            await answer('не добавлено');
+            await answer('Файл не добавлен');
             if (!(apply ? apply(consume, Boolean) : consume())) return;
             const removed = deferred && await deleteImportPanel(peerId, panel);
             if (removed !== 'deleted' && removed !== 'missing') await editOrigin(o, 'Файл не добавлен: ' + name, emptyKeyboard);
@@ -298,7 +296,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         let status = 'error';
         try {
             // VK event IDs expire before large downloads or replacements complete.
-            await measure('ack', () => answer('идёт замена древа…'));
+            await measure('ack', () => answer('Начинаю замену древа'));
             const progress = 'Идёт замена древа: ' + name;
             const ready = await measure('progress', () => editOrigin(o, progress, attempt.keyboard,
                 'Не удалось обновить панель импорта. Прежнее древо цело.'), Boolean);
@@ -355,10 +353,10 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
             const toggle = () => setChatSetting(peerId, key);
             const on = apply ? apply(toggle) : toggle();
             // снекбар останавливает «вращение» на кнопке
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, on ? "🔔 включены" : "🔕 выключены");
+            await answer(on ? 'Подписка включена' : 'Подписка выключена');
             await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId, key));
         } else {
-            await answerEvent(o.event_id || o.id, o.user_id, peerId, "календарь на год");
+            await answer(calendarToast(key));
             await editOrigin(o, head + "\n" + religiousYear(key), relKeyboard(peerId, key));
         }
     }
@@ -425,7 +423,7 @@ async function handleTreeDelete(o, deps, peerId, action, id, apply) {
     if (!match()) return answer(stale);
     if (action === 'tree:delete:no') {
         if (!requests.consume(peerId, id)) return answer(stale);
-        await answer('Отменено');
+        await answer('Удаление отменено');
         await strip();
         return;
     }

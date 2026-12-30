@@ -34,7 +34,11 @@ export function withUpdateLog(kind, handle) {
             return line;
         };
         const journal = {
-            answered() { answered = true; },
+            answered() {
+                if (answered) return false;
+                answered = true;
+                return true;
+            },
             discard() { buffer = ''; discarded = true; },
             event(name) { console.log(`tgcloud ${kind} ${record(name)}`); },
             step(name, size) {
@@ -66,12 +70,13 @@ export function withUpdateLog(kind, handle) {
             return await handle(payload, ctx, journal);
         } catch (error) {
             journal.error(null, error);
-            if (kind === 'callback_query' && !answered) {
-                try { await api.answerCallbackQuery({ callback_query_id: payload.id, text: callbackToast(payload, 'Не удалось выполнить действие.') }); }
-                catch { /* The button may already have been answered. */ }
-            }
             throw error;
         } finally {
+            if (kind === 'callback_query' && journal.answered()) {
+                const text = callbackToast(payload, failed ? 'Не удалось выполнить действие.' : 'Кнопка недоступна');
+                try { await api.answerCallbackQuery({ callback_query_id: payload.id, text }); }
+                catch (error) { journal.error('callback.answer', error); }
+            }
             if (!discarded || buffer) {
                 record(`${kind}.end ${failed ? 'with-errors' : 'ok'}`);
                 await journal.flush();

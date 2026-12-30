@@ -46,7 +46,7 @@ for (const platform of (process.argv.includes('--vk-only') ? ['vk'] : ['tg', 'vk
             } else if (choice === 2) assert.match(log, /\[2\] клавиатура убрана[\s\S]*✅ древо/);
             return log;
         };
-        assert.match(checkButton(1, []), platform === 'vk' ? /toast: не добавлено/ : /Файл не добавлен/);
+        assert.match(checkButton(1, []), /Файл не добавлен/);
         const romanov = checkButton(2, ['/links', '/bell']);
         assert.match(romanov, /персон/);
         assert.doesNotMatch(romanov, /💥/);

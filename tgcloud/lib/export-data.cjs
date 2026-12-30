@@ -3,7 +3,7 @@ const { famsByGenerations, focusKeys, gedcomBacklinks } = require('./tree.cjs');
 const { gedNoteLines, NOT_FOR_GRAFT } = require('./parse.cjs');
 const { localRecord, DEAT_Y_ABT, familyEvent } = require('./event-time.cjs');
 const { flatTreeText, subsetBranch } = require('./flat.cjs');
-const { checkChartLimit, chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = require('./chart.cjs');
+const { chartDiagnostics, chartRows, chartModel, chartFont, chartPdf, fileBaseOf } = require('./chart.cjs');
 const { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } = require('./annotations.cjs');
 const pkey = r => r.n + ' ' + r.d;
 const ckey = k => k;
@@ -379,7 +379,6 @@ function createExportData({ people, families, children, pairs, settings }, publi
         } : null;
         if (diagnose) return chartDiagnostics(rows, links, chartFont());
         rows = chartRows(rows, rel);
-        checkChartLimit(rows.length);
         const visible = new Set(rows.map(r => r.k ?? r.name + " " + r.birth));
         for (const k of keySet) if (!visible.has(k)) keySet.delete(k);
         for (const [f, k] of famStubKey) if (!visible.has(k)) famStubKey.delete(f);

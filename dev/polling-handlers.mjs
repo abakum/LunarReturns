@@ -55,7 +55,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const valid = Number.isSafeInteger(work.user) && work.user > 0 && query.from?.id === work.user
                 && query.data === work.button && !work.committed && !work.signal.aborted;
             if (valid) work.controller.abort();
-            await answerCallback(query, valid ? 'Отменяю замену' : 'Запрос устарел или недоступен').catch(() => {});
+            await answerCallback(query, valid ? 'Замена древа отменена' : 'Запрос устарел или недоступен').catch(() => {});
             return true;
         }
         if (importOnly) return false;
@@ -75,7 +75,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const valid = Number.isSafeInteger(query.from?.id) && query.from.id > 0 && !exporting.controller.signal.aborted
                 && (!work || work.user === query.from.id && query.data === (work.button ?? `work:cancel:${work.user}`));
             if (valid) exporting.controller.abort();
-            await answerCallback(query, valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен').catch(() => {});
+            await answerCallback(query, valid ? 'Экспорт отменён' : 'Запрос устарел или недоступен').catch(() => {});
             if (valid) {
                 const chat_id = query.message.chat.id;
                 try {
@@ -95,7 +95,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             && query.from?.id === job.user && query.message?.chat?.id === job.chat
             && query.message.message_id === job.message && !job.controller.signal.aborted;
         if (valid) job.controller.abort();
-        await answerCallback(query, valid ? 'Замена отменена' : 'Запрос устарел или недоступен').catch(() => {});
+        await answerCallback(query, valid ? 'Замена древа отменена' : 'Запрос устарел или недоступен').catch(() => {});
         return true;
     };
     const local = { ...state, platform, cards, eventConflicts,
@@ -532,7 +532,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const tgKey = platform === 'tg' && state && cq && panelKey(cq);
         if (tgKey && tgOrigins.has(tgKey)) {
             if (cq.data === 'close') return state.cancelWork(cq);
-            return answerCallback(cq, 'Выгрузка уже выполняется');
+            return answerCallback(cq, 'Экспорт уже выполняется');
         }
         if (tgKey) {
             const recent = recentOrigins.get(tgKey);
@@ -694,7 +694,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     const valid = Number.isSafeInteger(user) && user > 0 && user === query.from?.id && !signal.aborted && !closed;
                     if (valid) { closed = true; controller.abort(); }
                     const cancelling = (async () => {
-                        await answerCallback(query, valid ? 'Выгрузка отменена' : 'Запрос устарел или недоступен').catch(() => {});
+                        await answerCallback(query, valid ? 'Экспорт отменён' : 'Запрос устарел или недоступен').catch(() => {});
                         if (valid) {
                             await close(origin, true);
                             if (target !== origin) await close(target, false);
@@ -873,7 +873,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         if (inPlace) {
                             try {
                                 mark('text.edit', { panel: target.message_id });
-                                await editSource('editMessageText', { text, reply_markup: sourceMarkup }, signal);
+                                if (format === 'pdf' && sourceMedia)
+                                    await editSource('editMessageCaption', { caption: text, reply_markup: sourceMarkup }, signal);
+                                else await editSource('editMessageText', { text, reply_markup: sourceMarkup }, signal);
                                 mark('text.confirmed', { panel: target.message_id });
                                 return;
                             } catch (error) { if (!canFallback(error)) throw error; }

@@ -5,7 +5,7 @@ import { ambiguousExportPublication, appendGedcom, emptyButtons, exportPublicati
     readGedcom, sendGedcomBuffer } from '../lib/gedcom-job.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport } from '../lib/export-watchdog.js';
 import { importBlocksEdit } from '../lib/import-task-state.js';
-import { exportProgress } from '../lib/menu-layout.cjs';
+import { exportProgress, exportToast } from '../lib/menu-layout.cjs';
 import { withUpdateLog } from '../lib/update-log.js';
 
 const markup = id => ({ inline_keyboard: [[{ text: '❌', callback_data: `gedexport:stop:${id}` }]] });
@@ -24,7 +24,7 @@ export async function queueGedcomExport(message, journal, tap) {
     let queued = false, panelId;
     try {
         if (await importBlocksEdit(chatId)) { journal.step('gedcom.busy import'); return await onBusy(); }
-        if (tap) await tap.answer('Готовлю выгрузку…');
+        if (tap) await tap.answer(exportToast('gedcom'));
         journal.step('export.gedcom.command');
         await journal.flush(!await hasOtherReaders(chatId, row));
         ({ message_id: panelId } = await api.sendMessage({ ...target, text: exportProgress('gedcom') }));
@@ -58,7 +58,7 @@ export async function stopGedcomExport(chatId, panelId, user, answer, journal, i
     if (state.publishing) return answer('Файл уже отправляется');
     if (!await finishExport(row, journal, 'cancelled')) return answer('Запрос устарел или недоступен');
     try {
-        await answer('Выгрузка отменена');
+        await answer('Экспорт отменён');
         await api.deleteMessage({ chat_id: chatId, message_id: panelId });
     } catch (error) { if (!missingWorkMessage(error)) journal.error('gedcom.cancel.panel', error); }
 }

@@ -247,7 +247,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         && args.message_thread_id === 42 && /Не удалось сохранить заявку/.test(args.text)));
     await run({ updates: [tap(906, 'doc:no:904', 101 + keepIndex)], document: ged });
     assert.equal(fileReads, known);
-    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === '906' && /не добавлено/.test(args.text)));
+    assert.ok(replies.some(([method, args]) => method === 'answerCallbackQuery' && args.callback_query_id === '906' && args.text === 'Файл не добавлен'));
 
     t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-28T06:00:00Z') });
     const db = new DatabaseSync(file);
@@ -499,12 +499,14 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     assert.equal(calendarEdit, 'editMessageText');
     assert.equal(calendarPanel.message_id, source.message_id);
     assert.match(calendarPanel.text, /^☦️ Православные дни/);
+    assert.equal(replies.find(([, args]) => args.callback_query_id === openCalendar.callback_query.id)[1].text, '☦️ Православный календарь');
     assert.match(replies.find(([, args]) => args.callback_query_id === rejectedCalendar.callback_query.id)[1].text, /только в личном чате/);
     const religion = calendarPanel.reply_markup.inline_keyboard.flat().find(button => button.callback_data === 'rel:orth:shown');
     start = replies.length;
     const unchanged = originTap(religion.callback_data, { ...source, text: calendarPanel.text, reply_markup: calendarPanel.reply_markup });
     await run({ updates: [unchanged], onReply: method => method === 'editMessageText' && sendFailure('Bad Request: message is not modified') });
     assert.deepEqual(sourceCalls(start, unchanged).map(([method]) => method), ['editMessageText']);
+    assert.equal(replies.find(([, args]) => args.callback_query_id === unchanged.callback_query.id)[1].text, '☦️🔕 Подписка включена');
 
     for (const accept of [false, true]) {
         source.message_id++;

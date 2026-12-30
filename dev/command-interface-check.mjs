@@ -37,6 +37,28 @@ async function run(t, platform, input, options = {}, group, seed) {
     return { trace, sent, call, dbPath, output };
 }
 
+test('PDF menu and focused exports report the person limit in VK, local TG and WB', { timeout: 60000 }, async t => {
+    for (const platform of Object.keys(platforms)) {
+        const vk = platform === 'vk';
+        const { trace } = await run(t, platform,
+            `/\n/2 7\n/Родитель\n${vk ? '/5 4' : '/4 8'}\n`, {}, undefined, db => {
+                db.exec(`INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,${vk ? 99 : 999},0);
+                    INSERT INTO indi(chat,xref,name,birt_d) VALUES (1,'P1','Родитель','1950-01-01'),(1,'P2000','Посторонний','1980-01-01');
+                    INSERT INTO fam(chat,xref,husb) VALUES(1,'F1','P1');
+                    WITH RECURSIVE nums(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM nums WHERE n<1001)
+                    INSERT INTO indi(chat,xref,name,birt_d) SELECT 1,'P'||n,'Ребёнок '||n,'1980-01-01' FROM nums;
+                    INSERT INTO chil(chat,fam,indi) SELECT 1,'F1',xref FROM indi WHERE chat=1 AND name LIKE 'Ребёнок %';
+                    INSERT INTO links(chat,p,c) SELECT 1,'Родитель 1950-01-01',name||' '||birt_d FROM indi WHERE chat=1 AND name LIKE 'Ребёнок %';`);
+                db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES ('checkedDate',?)").run(new Date(Date.now() + 10800000).toISOString().slice(0, 10));
+            });
+        const status = trace.map(row => row.params?.caption ?? row.params?.message ?? row.params?.text)
+            .filter(text => text?.startsWith('🖨️ Лимит'));
+        assert.deepEqual(status, Array(2).fill('🖨️ Лимит 1000 персон превышен.'), platform);
+        assert.ok(!trace.some(row => row.method === 'upload' || row.method === 'editMessageMedia'), platform);
+        assert.equal(trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)).length, 2, platform);
+    }
+});
+
 test('large flat replacement writes the same tree in VK, local TG and WB', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-large-flat-replacement-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -90,6 +112,15 @@ test('VK reports a failed delete even when the group keyboard was removed', asyn
     assert.ok(sent('Клавиатура убрана, но сообщение удалить не удалось.'));
 });
 
+test('VK acknowledges HTML cancellation once and does not publish the file', async t => {
+    const { trace } = await run(t, 'vk', '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 5\n', { LR_PARITY_EXPORT_CANCEL: '1' });
+    const answers = trace.filter(row => row.method === 'messages.sendMessageEventAnswer' && row.params.event_id === 'parity-export-cancel');
+    assert.equal(answers.length, 1);
+    assert.equal(JSON.parse(answers[0].params.event_data).text, '❌ Экспорт отменён');
+    assert.ok(trace.some(row => row.method === 'export_aborted'));
+    assert.ok(!trace.some(row => row.method === 'docs.save' || row.method === 'messages.edit' && row.params.attachment));
+});
+
 test('VK personal calendar swaps the help keyboard and restores it on Back', async t => {
     const { trace, sent, dbPath } = await run(t, 'vk', 'Анна 1970-01-07\n/\n/4 9 12345\n/4 9\n/4 2\n/4 2 12345\n/4 2\n/4 1\n/4 9\n/4 7\n/rm gedcom\n');
     const panel = sent('Отправьте событие');
@@ -110,6 +141,8 @@ test('VK personal calendar swaps the help keyboard and restores it on Back', asy
     assert.equal(changes[3].params.keyboard, initial.keyboard);
     const toasts = trace.filter(row => row.method === 'messages.sendMessageEventAnswer').map(row => JSON.parse(row.params.event_data).text);
     assert.equal(toasts.length, 8);
+    assert.ok(toasts.includes('☦️ Православный календарь'));
+    assert.ok(toasts.includes('☦️🔕 Подписка включена'));
     assert.ok(trace.some(row => row.method === 'messages.delete' && Number(row.params.conversation_message_ids) === panel.message_id));
     assert.equal(toasts.filter(text => /только в личном чате/.test(text)).length, 2);
     assert.ok(toasts.every(text => text.trim()));
@@ -239,7 +272,7 @@ for (const platform of Object.keys(platforms)) {
         const quote = ({ params }) => params.reply_parameters?.message_id ?? Number(params.reply_to ?? JSON.parse(params.forward ?? '{}').conversation_message_ids?.[0]);
         assert.ok(quote(trace[send('📄 Файл ')]) > 0);
         assert.ok([prompt.message_id, prompt.global_id].includes(quote(trace[send('🧬 Резерв прежнего древа ⏳')])));
-        const toast = call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) => /идёт замена/.test(params.event_data ?? params.text));
+        const toast = call(['messages.sendMessageEventAnswer', 'answerCallbackQuery'], ({ params }) => /Начинаю замену древа/.test(params.event_data ?? params.text));
         const edit = (id, pattern) => call(['messages.edit', 'editMessageText'], ({ params }) =>
             Number(params.conversation_message_id ?? params.message_id) === id && pattern.test(params.message ?? params.text));
         const progress = edit(prompt.message_id, platform === 'vk' ? /^Идёт замена/ : /^🧬 Идёт замена древа ⏳$/);
@@ -390,7 +423,7 @@ for (const platform of Object.keys(platforms)) {
     test(`${platform}: empty chat export acknowledges once before updating the panel`, async t => {
         const { trace, call } = await run(t, platform, '/\n/2 3\n');
         const toasts = ['messages.sendMessageEventAnswer', 'answerCallbackQuery'];
-        const toast = call(toasts, ({ params }) => /выгрузк|готовлю/i.test(params.event_data ?? params.text));
+        const toast = call(toasts, ({ params }) => /Экспорт/.test(params.event_data ?? params.text));
         const result = call(['messages.edit', 'editMessageText'], ({ params }) =>
             /связей пока нет|древо пусто/i.test(params.message ?? params.text));
         assert.ok(toast >= 0 && result > toast);
@@ -404,7 +437,7 @@ for (const platform of Object.keys(platforms)) {
         const newer = sent('📄 Файл ');
         const toasts = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method))
             .map(({ params }) => params.event_data ? JSON.parse(params.event_data).text : params.text);
-        assert.deepEqual(toasts.map(text => text.toLowerCase()), ['не добавлено', 'запрос устарел или недоступен']);
+        assert.deepEqual(toasts.map(text => text.toLowerCase()), ['файл не добавлен', 'запрос устарел или недоступен']);
         if (platform !== 'vk') {
             assert.deepEqual(trace.filter(row => row.method === 'deleteMessage').map(row => row.params.message_id), [sent('🧬 Файл ').message_id, newer.message_id]);
         } else {
@@ -469,6 +502,9 @@ for (const platform of Object.keys(platforms)) {
         const { trace, dbPath } = await run(t, platform,
             '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n'
                  + (platform === 'wb' ? '/6 5\n/6 10\n' : platform === 'vk' ? '/6 2\n/6 6\n' : '/6 1\n/6 10\n'));
+        const toasts = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method))
+            .map(({ params }) => params.event_data ? JSON.parse(params.event_data).text : params.text);
+        assert.deepEqual(toasts, ['2: деды-внуки', '🔔 Экспорт списка событий']);
         if (platform === 'vk') {
             const update = trace.find(row => row.method === 'messages.edit' && row.params.message === '2 Анна 1950-01-07');
             assert.deepEqual(JSON.parse(update.params.keyboard).buttons.map(row => row.map(button => button.action.label)),
@@ -558,6 +594,19 @@ for (const platform of Object.keys(platforms)) {
         assert.deepEqual(toasts.map(text => text.split(' ', 1)[0]), ['🧬', '🔗', '🧾']);
     });
 
+    test(`${platform}: export commands show format icons with a first dot before publication`, async t => {
+        const { trace, call } = await run(t, platform,
+            '-Анна 1970-01-07\\n--Борис 2000-01-07\n/html\n/pdf\n/epub\n/links\n/csv\n');
+        let previous = -1;
+        for (const [icon, suffix] of [['🌐', platform === 'vk' ? '.zip' : '.html'], ['🖨️', '.pdf'], ['📖', '.epub'], ['🔗', '.ged.txt'], ['🧾', '.ged.csv']]) {
+            const progress = call(['messages.send', 'sendMessage'], ({ params }) => (params.message ?? params.text) === icon + '⏳.');
+            const file = trace.findIndex(row => row.base64 && (row.file?.endsWith(suffix) || row.body?.includes(suffix + '"')));
+            assert.ok(previous < progress && progress < file, `${suffix}: show progress before publication`);
+            previous = file;
+        }
+        assert.ok(!trace.some(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method)));
+    });
+
     if (platform === 'tg') test('tg: slash menu publishes all seven exports and keeps the final attachment with Bell', async t => {
         const { trace, sent } = await run(t, platform,
             '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n/4 5\n/4 6\n/4 7\n/4 8\n');
@@ -569,8 +618,10 @@ for (const platform of Object.keys(platforms)) {
         assert.match(Buffer.from(files[3].base64, 'base64').toString(), /Анна/);
         assert.equal(Buffer.from(files[4].base64, 'base64').subarray(0, 2).toString(), 'PK');
         assert.equal(Buffer.from(files[5].base64, 'base64').subarray(0, 4).toString(), '%PDF');
-        assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text),
-            ['🧬', '🔗', '🧾', '🌐', '📖', '🖨️', '🔔'].map(icon => icon + ' Готовлю выгрузку…'));
+        assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text), [
+            '🧬 Экспорт древа', '🔗 Экспорт родословной росписи', '🧾 Экспорт таблицы родословной росписи',
+            '🌐 Экспорт интерактивного древа', '📖 Экспорт электронной книги древа', '🖨️ Экспорт диаграммы родства', '🔔 Экспорт списка событий',
+        ]);
         const result = trace.findLast(row => row.method === 'editMessageCaption' && /Анна/.test(row.params.caption) && /Борис/.test(row.params.caption));
         assert.ok(result);
         assert.equal(result.params.message_id, panel.message_id);

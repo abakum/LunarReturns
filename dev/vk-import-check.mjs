@@ -128,7 +128,7 @@ test('VK defers document I/O, validates stored references after restart and retr
     for (const options of [{}, { sources: [next], lookupFailure: true }, { sources: [{ ...next, from_id: author + 1 }] },
         { sources: [filePost(20, 'next.ged.txt', { owner_id: -9, id: 777, url: 'https://vk.test/other' })] }]) {
         const reply = run([tap(22, yes(20))], options);
-        presses(reply, /идёт замена/);
+        presses(reply, /Начинаю замену древа/);
         assert.ok(!reply.some(row => row.method === 'download' || row.method === 'upload'));
         assert.match(reply.findLast(row => row.method === 'messages.edit').params.message, /Не удалось скачать/);
         assert.deepEqual(snapshot(), before);
@@ -144,7 +144,7 @@ test('VK defers document I/O, validates stored references after restart and retr
     assert.deepEqual(snapshot(), before);
     assert.equal(pending()[0].panel, 22);
     const assertAttempt = (rows, parse = true, path = '/current') => {
-        presses(rows, /идёт замена/);
+        presses(rows, /Начинаю замену древа/);
         assert.ok(rows.findIndex(row => row.method === 'messages.sendMessageEventAnswer') < rows.findIndex(row => row.method === 'messages.getByConversationMessageId'));
         const progress = rows.find(row => row.method === 'messages.edit' && row.params.message.startsWith('Идёт замена'));
         assert.deepEqual(JSON.parse(progress.params.keyboard).buttons.flat().map(button => button.action.label), ['❌']);
@@ -180,14 +180,14 @@ test('VK defers document I/O, validates stored references after restart and retr
     noReads(drop(original, { panel: 30 }));
     const denied = run([tap(30, no(10))]);
     noReads(denied);
-    presses(denied, /не добавлено/);
+    presses(denied, /^Файл не добавлен$/);
     assert.deepEqual(denied.filter(row => row.method === 'messages.delete').map(row => row.params.conversation_message_ids), ['30']);
     assert.ok(!denied.some(row => row.method === 'messages.edit'));
     assert.deepEqual(pending(), []);
     noReads(drop(original, { panel: 31 }));
     const denyNotDeleted = run([tap(31, no(10))], { deleteFailure: 31 });
     noReads(denyNotDeleted);
-    presses(denyNotDeleted, /не добавлено/);
+    presses(denyNotDeleted, /^Файл не добавлен$/);
     assert.match(denyNotDeleted.find(row => row.method === 'messages.edit').params.message, /Файл не добавлен/);
     assert.deepEqual(pending(), []);
 
@@ -203,7 +203,7 @@ test('VK defers document I/O, validates stored references after restart and retr
     db.prepare('INSERT INTO lr_import(chat,id,from_id,name,content,ts,message_id) VALUES (?,?,?,?,?,?,?)')
         .run(chat, legacy, author, 'legacy.ged', ged.replace('New Parent', 'Legacy Parent'), Date.now(), 50);
     const confirmed = run([tap(50, { c: 'ged:bak', id: legacy })]);
-    presses(confirmed, /идёт замена/);
+    presses(confirmed, /Начинаю замену древа/);
     assert.ok(!confirmed.some(row => row.method === 'download' || row.method === 'messages.getByConversationMessageId'));
     assert.equal(read('SELECT * FROM lr_import').length, 0);
     assert.deepEqual(read('SELECT name FROM indi ORDER BY name').map(row => row.name), ['Legacy Parent', 'New Child']);

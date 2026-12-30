@@ -43,7 +43,7 @@ const {
 // Канон — tgcloud/lib/chart.cjs (план .kilo/plans/20261107-shared-modules-plan.md): его же импортирует
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
-    b64ToBytes, parseTtf, chartModel, fileBaseOf, chartPdf, rangeLevel } = reqLib("chart");
+    CHART_LIMIT_MESSAGE, b64ToBytes, parseTtf, chartModel, fileBaseOf, chartPdf, rangeLevel } = reqLib("chart");
 
 
 // ============================== ПАРСИНГ (общий модуль) ==============================
@@ -1267,7 +1267,7 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
             const name = format.toUpperCase();
             console.error(format + ':', e.message);
             text = links ? '💥 Не удалось выложить роспись.' : bell ? 'Не удалось подготовить список. Попробуйте ещё раз.'
-                : e.message.startsWith(name + ': лимит ') ? e.message
+                : e.message === CHART_LIMIT_MESSAGE || e.message.startsWith(name + ': лимит ') ? e.message
                     : format === 'pdf' && e.message.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
                         : 'Не удалось выгрузить ' + name + '.';
         }
@@ -1399,7 +1399,7 @@ function workerCancelKeyboard(id) {
 function startImportAttempt(peerId, panel, userId) {
     const id = `${process.pid}-${Date.now()}-${++indicatorSerial}`;
     const control = new AbortController();
-    workerIndicators.set(id, { peerId, control, userId, panel });
+    workerIndicators.set(id, { peerId, control, userId, panel, cancelToast: 'Замена древа отменена' });
     return { signal: control.signal, keyboard: workerCancelKeyboard(id),
         close: () => { workerIndicators.delete(id); } };
 }
@@ -1468,7 +1468,8 @@ async function withWorkerIndicator(peerId, run, indicator) {
     const keyboard = workerCancelKeyboard(id);
     const backup = indicator?.backup;
     const signal = indicator?.signal ? AbortSignal.any([control.signal, indicator.signal]) : control.signal;
-    const job = { peerId, control, userId: indicator?.userId, tail: Promise.resolve() };
+    const job = { peerId, control, userId: indicator?.userId, tail: Promise.resolve(),
+        cancelToast: backup ? 'Замена древа отменена' : indicator?.editExport ? 'Экспорт отменён' : 'Работа отменена' };
     workerIndicators.set(id, job);
     const label = backup ? '🧬 Резерв прежнего древа ⏳' : indicator?.text ?? '⏳';
     const nextDot = reqLib('import-timing').workDots(() => 4000 - label.length);
@@ -1540,9 +1541,9 @@ async function cancelWorkerIndicator(o, id) {
     const active = job?.peerId === o.peer_id && (job.panel == null || job.panel === o.conversation_message_id)
         && !job.control.signal.aborted;
     if (active && job.userId != null && job.userId !== o.user_id)
-        return answerEvent(o.event_id || o.id, o.user_id, o.peer_id, 'только инициатор операции');
+        return answerEvent(o.event_id || o.id, o.user_id, o.peer_id, 'Только инициатор операции');
     if (active) job.control.abort(new DOMException('VK command cancelled', 'AbortError'));
-    await answerEvent(o.event_id || o.id, o.user_id, o.peer_id, active ? 'работа отменена' : 'работа уже завершена');
+    await answerEvent(o.event_id || o.id, o.user_id, o.peer_id, active ? job.cancelToast : 'Работа уже завершена');
     if (active && job.panel == null) {
         await job.tail;
         await deleteByCmid(o.peer_id, o.conversation_message_id);
@@ -1711,7 +1712,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
             if (!isCurrent()) return;
             if (timing) vkTiming('export_stage', { ...timing, format: label, phase: tier, status: 'error', ms: elapsedMs(started) });
             console.error('DNA ' + label + ':', e.message);
-            errors.push(e.message.startsWith(label + ': лимит ') ? e.message : label);
+            errors.push(e.message === CHART_LIMIT_MESSAGE || e.message.startsWith(label + ': лимит ') ? e.message : label);
             return;
         }
         if (isCurrent()) {
@@ -1748,7 +1749,7 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
                     const reason = e.message.replace(/^chart:\s*/, '');
                     if (reason !== 'персоны пусты') status = 'partial';
                     if (isCurrent() && reason !== 'персоны пусты') await notice('💥 Диаграмма не построена'
-                        + (!s.hide || reason.startsWith('PDF: лимит ') ? ': ' + reason : '.'));
+                         + (!s.hide || reason === CHART_LIMIT_MESSAGE ? ': ' + reason : '.'));
                     return null;
                 }
             });

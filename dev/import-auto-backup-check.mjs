@@ -52,7 +52,7 @@ for (const platform of ['tg', 'vk']) for (const ext of ['ged', 'ged.txt']) {
         const { log, people } = result;
         if (scenario === 'reject' || scenario === 'failure') {
             assert.deepEqual(people.sort(), ['Old Child', 'Old Parent']);
-            assert.match(log, scenario === 'reject' ? /(?:Файл не добавлен|toast: не добавлено)/ : /прежнее древо цело/i);
+            assert.match(log, scenario === 'reject' ? /Файл не добавлен/ : /прежнее древо цело/i);
         } else {
             assert.deepEqual(people.sort(), ['New Child', 'New Parent']);
         }

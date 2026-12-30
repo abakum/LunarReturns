@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import cards from '../tgcloud/lib/card-buttons.cjs';
-import { callbackToast, exportProgress, focusLayout, focusMarkupState, mainLayout } from '../tgcloud/lib/menu-layout.cjs';
+import { calendarToast, callbackToast, exportProgress, exportToast, focusLayout, focusMarkupState, mainLayout } from '../tgcloud/lib/menu-layout.cjs';
 import { REL_DEFS } from '../tgcloud/lib/religion.cjs';
 
 const base = { chat: -123, kind: 'person', hash: cards.fingerprint({ n: 'Анна', d: '2000-02-01' }), radius: 3, action: 'foc', target: 5 };
@@ -17,8 +17,15 @@ test('export labels have a first dot and toasts prefer the tapped button label',
     const tap = (data, rows) => ({ data, message: { reply_markup: markup(rows) } });
     assert.equal(callbackToast(tap('rel:orth', mainLayout('private', { orth: true })), 'Календарь'), `${REL_DEFS.orth.icon}🔔 Календарь`);
     assert.equal(callbackToast(tap('close', [[['Нет', 'close']]]), 'Отменено'), 'Отменено');
+    assert.equal(callbackToast(tap('foc2', [[['🔔', 'focbell'], ['2', 'foc2']]]), '2: деды-внуки'), '2: деды-внуки');
+    assert.equal(callbackToast({ data: 'tree:delete:no:legacy' }, 'Отменено'), 'Отменено');
     assert.equal(callbackToast({ data: 'close' }, ' '), '❌ Готово');
-    assert.equal(callbackToast({ data: 'export:pdf' }, '🖨️ Готовлю'), '🖨️ Готовлю');
+    assert.equal(callbackToast({ data: 'export:pdf' }, exportToast('pdf')), '🖨️ Экспорт диаграммы родства');
+    assert.equal(callbackToast({ data: 'focbell' }, exportToast(null, 'focbell')), '🔔 Экспорт списка событий');
+    assert.equal(callbackToast(tap('rel:orth', mainLayout('private')), calendarToast('orth')), '☦️ Православный календарь');
+    const subscription = tap('rel:orth:shown', mainLayout('private', {}, 'orth'));
+    assert.equal(callbackToast(subscription, 'Подписка включена'), '☦️🔕 Подписка включена');
+    assert.equal(callbackToast({ data: 'export:html' }, '💥 Ошибка'), '🌐 💥 Ошибка');
     assert.equal(callbackToast({ data: 'close' }, 'a'.repeat(197) + '🌐').length, 199);
 });
 
