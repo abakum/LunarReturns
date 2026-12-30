@@ -77,7 +77,7 @@ async function epubChart(prepare) {
 
 const chartBarXrefs = model => model?.annotationRegions.filter(({ r, h, bar }) => r.xref && h > 0 && bar).map(({ r }) => r.xref) ?? [];
 
-function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot, privacy, inputs } = {}) {
+function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot, privacy, inputs, split } = {}) {
     let svg, notice = chart?.notice;
     if (chart?.model) {
         try { svg = chartSvg(chart.model); }
@@ -87,7 +87,7 @@ function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot
         }
     }
     const barXrefs = svg ? chartBarXrefs(chart.model) : [];
-    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs, privacy, inputs });
+    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs, privacy, inputs, split });
 }
 
 function viewerEpub(gedcom, title, heroXref, annotations, { heroKey, radius = 1, chart, snapshot, html, check } = {}) {

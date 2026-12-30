@@ -16,8 +16,7 @@
 // Экспорт shorthand-объектом — cjs-module-lexer (ESM-шим/reqLib).
 
 const { approxOut } = require('./text.cjs');
-const { focusDepth, focusListKeys, focusListText } = require('./tree.cjs');
-const { kinLabel } = require('./kinship.cjs');
+const { focusDepth, focusListKeys, focusListText, prepareFocusList } = require('./tree.cjs');
 const { localRecord, DEAT_Y_ABT, DIV_Y_ABT } = require('./event-time.cjs');
 
 // ключ персоны «Имя Д» — дословно как в копиях (lunarreturns.js, bot.js:
@@ -477,11 +476,12 @@ function createFlatAnnotationScope([persons, fams], linkPairs, focusSpousePairs,
     for (const [p, c] of linkPairs) put(pairs, seenPairs, xOf.get(p), xOf.get(c));
     for (const [a, b] of focusSpousePairs) put(spouses, seenSpouses, xOf.get(a), xOf.get(b), true);
     const sexOf = key => byXref.get(key)?.sex ?? null;
+    const prepared = prepareFocusList(pairs, spouses, sexOf, check);
     return {
         pairs, spouses, sexOf,
-        keysOf: (key, radius = 1, levels = false) => new Set(focusListKeys(pairs, spouses, key, radius, sexOf, levels, check)),
+        keysOf: (key, radius = 1, levels = false) => new Set(focusListKeys(pairs, spouses, key, radius, sexOf, levels, check, prepared)),
         depthOf: key => focusDepth(pairs, spouses, key),
-        labelOf: (from, to, chain) => kinLabel(pairs, spouses, sexOf, from, to, 1, chain, check),
+        labelOf: (from, to, chain) => prepared.label(from, to, 1, chain),
     };
 }
 

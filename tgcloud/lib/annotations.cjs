@@ -47,20 +47,29 @@ function annotationRow(text, note, events, birthDate, fieldStart = 0) {
 
 function createAnnotationRows(snapshot, pairs, spouses, chain, privacy, check) {
     const [persons, fams] = snapshot;
-    const byKey = new Map(persons.map(p => [p.key, p]));
+    const byKey = new Map(persons.map((p, i) => [p.key, { person: p, index: i }]));
+    const byFamily = new Map();
+    for (const [i, f] of fams.entries()) for (const key of new Set([f.hKey, f.wKey, ...f.children])) {
+        if (key == null) continue;
+        if (!byFamily.has(key)) byFamily.set(key, []);
+        byFamily.get(key).push(i);
+    }
     const { keysOf, labelOf } = createFlatAnnotationScope(snapshot, pairs, spouses, check);
     return key => {
         check?.();
         if (!byKey.has(key)) return [];
-        const birthDate = byKey.get(key).d;
+        const birthDate = byKey.get(key).person.d;
         const keys = keysOf(key);
-        const picked = persons.filter(p => keys.has(p.key));
+        const picked = [...keys].map(k => byKey.get(k)).filter(Boolean).sort((a, b) => a.index - b.index).map(r => r.person);
         const partners = new Set();
-        for (const f of fams) {
+        for (const i of byFamily.get(key) ?? []) {
+            const f = fams[i];
             if (f.hKey === key) partners.add(f.wKey);
             if (f.wKey === key) partners.add(f.hKey);
         }
-        const families = fams.map(f => {
+        const selected = [...new Set([...keys].flatMap(k => byFamily.get(k) ?? []))].sort((a, b) => a - b);
+        const families = selected.map(i => {
+            const f = fams[i];
             const hKey = keys.has(f.hKey) ? f.hKey : null;
             const wKey = keys.has(f.wKey) ? f.wKey : null;
             const children = f.children.filter(k => keys.has(k));

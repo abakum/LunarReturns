@@ -600,7 +600,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             try {
                 await progress();
                 const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'), outputKey: key(state, '0'),
-                    check, progress, owner: () => exportSqlOwner(row) });
+                    check, progress, owner: () => exportSqlOwner(row),
+                    batchAnnotations: viewer.format === 'html', resumeGedcomRecords: viewer.format === 'html' });
                 if (result.viewer) {
                     if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
                 } else {
@@ -687,8 +688,9 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             focusSelection: (chat, key, radius) => focusSelection(chat, key, radius, bounds),
             focusBell: (chat, key, radius, opts) => focusBell(chat, key, radius, { ...opts, ...bounds }),
             focus: state.focus,
-            file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
-        await refresh();
+             file: (bytes, filename, { type }) => ({ bytes, filename, type }) } }, journal);
+        if (handedOff) return;
+         await refresh();
         if (!state.stopping && deferred && built) await enqueue('build');
         else if (!state.stopping && deferred && !built) throw new GedcomDeadline();
         else if (!state.stopping) await schedulePublish();

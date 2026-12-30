@@ -4,7 +4,7 @@
 // С A3 — ещё списки: focusListText (формат+сортировка фокуса) и eventListText
 // (формат/фильтр/круговой MM-DD порядок колокольчика); строки выборки БД
 // остаются в адаптерах ботов (план .kilo/plans/20261108-canon-pure-a3-plan.md).
-const { kinLabel } = require('./kinship.cjs');
+const { kinLabel, createKinLabels } = require('./kinship.cjs');
 const { eventDate } = require('./text.cjs');
 const { newStyleDate } = require('./religion.cjs');
 
@@ -37,7 +37,7 @@ function focusDepth(pairs, spousePairs, key, maxRadius = 5) {
 // Супруги доклеиваются отдельно (focusWithSpouses). pairs — [[parent, child]].
 // Each blood segment ascends first, then descends, never ascending again.
 // Optional spousePairs starts a new segment after an explicit marriage.
-function focusKeys(pairs, key, radius, spousePairs = [], check) {
+function makeFocusWalk(pairs, spousePairs, check) {
     const kidsOf = new Map(), parentsOf = new Map();
     const spousesOf = new Map();
     for (const [a, b] of spousePairs) {
@@ -51,6 +51,14 @@ function focusKeys(pairs, key, radius, spousePairs = [], check) {
         if (!parentsOf.has(c)) parentsOf.set(c, []);
         parentsOf.get(c).push(p);
     }
+    return (key, radius) => walkFocus(kidsOf, parentsOf, spousesOf, key, radius, check);
+}
+
+function focusKeys(pairs, key, radius, spousePairs = [], check) {
+    return makeFocusWalk(pairs, spousePairs, check)(key, radius);
+}
+
+function walkFocus(kidsOf, parentsOf, spousesOf, key, radius, check) {
     // обход состояний (узел, вверх, вниз); на узле — недоминируемые вектора
     const best = new Map([[key, [[0, 0, 0]]]]);
     const dominated = (arr, u, d, s) => arr.some(v => v[0] <= u && v[1] <= d && v[2] <= s);
@@ -84,6 +92,15 @@ function focusKeys(pairs, key, radius, spousePairs = [], check) {
         step(spousesOf, 0, 0, s + u + d - (u && d ? 1 : 0) + 1);
     }
     return [...best.keys()];
+}
+
+function prepareFocusList(pairs, spousePairs, sexOf, check, label = createKinLabels(pairs, spousePairs, sexOf, check)) {
+    const spouses = new Map(), keys = makeFocusWalk(pairs, [], check);
+    for (const [i, pair] of spousePairs.entries()) for (const k of new Set(pair)) {
+        if (!spouses.has(k)) spouses.set(k, []);
+        spouses.get(k).push(i);
+    }
+    return { spouses, keys, label };
 }
 
 // уровневая достижимость «жизненного» радиуса: фазовый BFS —
@@ -181,21 +198,22 @@ function focusWithSpouses(keys, spousePairs) {
 // (супруг героя «муж/жена» — всегда; «жена брата» — с 2️⃣…);
 // 5-й радиус — обычный, как остальные (слова ≤ 5; «показать всех» снято).
 // Дословная копия — tgcloud/lib/bot.js.
-function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels, check) {
+function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels, check, prepared) {
     const core = new Set(levels
         ? focusGraphKeys(pairs, [], key, radius)
-        : focusKeys(pairs, key, radius, undefined, check));
+        : prepared ? prepared.keys(key, radius) : focusKeys(pairs, key, radius, undefined, check));
+    const spouseRows = prepared ? [...new Set([...core].flatMap(k => prepared.spouses.get(k) ?? []))].sort((a, b) => a - b).map(i => spousePairs[i]) : spousePairs;
     const keys = [...new Set([
         ...core,
-        ...spousePairs.flatMap(([a, b]) => [
+        ...spouseRows.flatMap(([a, b]) => [
             ...(core.has(a) ? [b] : []), ...(core.has(b) ? [a] : []),
         ]),
     ])];
     // Все кандидаты, кроме героя: цепочка непуста и влезает в радиус.
     // бюджет браковых шагов kinLabel = radius (цепочки длиннее радиуса
     // всё равно отфильтруются); пустой ярлык — исключён (не «1 слово»)
-    return keys.filter(s => s === key
-        || (l => l && l.trim().split(/\s+/).length <= radius)(kinLabel(pairs, spousePairs, sexOf, key, s, radius, true, check)));
+    const label = prepared?.label ?? createKinLabels(pairs, spousePairs, sexOf, check);
+    return keys.filter(s => s === key || (l => l && l.trim().split(/\s+/).length <= radius)(label(key, s, radius, true)));
 }
 
 // список событий по множеству фокуса с ярлыками родства (kinLabel):
@@ -526,4 +544,4 @@ function gedcomBacklinks(fams, adoptedOf) {
     return { personLinks, stubLinks };
 }
 
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, focusListText, focusEventPrefix, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, prepareFocusList, focusListText, focusEventPrefix, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };

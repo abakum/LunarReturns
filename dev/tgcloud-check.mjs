@@ -119,7 +119,7 @@ if (process.argv[2] === '--run-bundle') {
         const root = { xref: 'I1', name: 'Фёдор', birtD: '1964-04-12', note: 'PrivateBirthday', sex: 'M' };
         const wife = { xref: 'I2', name: 'Ольга', birtD: '1962-03-11', sex: 'F' };
         const kids = Array.from({ length: 50 }, (_, i) => ({ xref: `I${i + 3}`, name: `Потомок ${i + 1}`, birtD: '1986-09-15' }));
-        const grandchild = { xref: 'I53', name: 'Внук', birtD: '2009-05-17' };
+        const grandchild = { xref: 'I53', name: 'Внук', birtD: '2009-05-17', note: 'Text </script> \\ " \u2028 \u2029 \u{1F642}' };
         const unrelated = { xref: 'I54', name: 'Unrelated', birtD: '1980-08-08' };
         const keyOf = p => `${p.name} ${p.birtD}`;
         const person = keyOf(root), wedding = `${root.name}+${wife.name} 1982-06-13`;
@@ -139,7 +139,7 @@ if (process.argv[2] === '--run-bundle') {
         const uploads = () => apiCalls('editMessageMedia');
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
         const pageCap = 16;
-        let serial = 1000, uploadError, pageDelay = 0, clockOffset = 0, beforePart, lateRows;
+        let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, clockOffset = 0, beforePart, lateRows;
         const submit = async (text, reply) => {
             const id = ++serial;
             await deliver(message, 'message', { chat, from, message_id: id, message_thread_id: thread, text, reply_to_message: reply }, false);
@@ -190,7 +190,15 @@ if (process.argv[2] === '--run-bundle') {
             }
             const result = await run(sql, args);
             if (hook) lateRows = result.rowsAffected;
-            if (delivery && /^INSERT INTO runtime_journal\b/.test(sql)) delivery.log += args[':text'];
+            if (delivery && /^INSERT INTO runtime_journal\b/.test(sql)) {
+                delivery.log += args[':text'];
+                if (crowdAnnotations && delivery.state.viewer?.stage === 'annotations' && args[':text']?.trim().endsWith('export.viewer.annotations')) {
+                    crowdAnnotations = false;
+                    // Let several entries finish, then force the soft cutoff without expiring the task.
+                    let clockCalls = 0;
+                    Date.now = () => (++clockCalls > 50 ? realNow() + 4850 : realNow());
+                }
+            }
             return result;
         };
         const invoke = async input => {
@@ -206,6 +214,21 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(report.unexpectedReads, [], 'The viewer phase only reads the tree through its snapshot cursor');
             report.ms = performance.now() - started;
             report.next = await stateOf(input);
+            if (state.viewer?.stage === 'model' && ['annotations', 'render'].includes(report.next.viewer?.stage)) {
+                const parts = await partsOf(input);
+                const model = JSON.parse(parts.filter(part => part.kind === 'viewer-model').sort((a, b) => a.seq - b.seq).map(p => p.content).join(''));
+                assert.ok(!Object.hasOwn(model, 'gedcom'), 'The model stores no copy of the GEDCOM');
+                assert.match(report.log, /export\.viewer\.model\.size units=utf16 chart=present.* modelUnits=\d+ limitUnits=4194304/);
+                if (state.viewer.format === 'pdf') {
+                    assert.ok(!parts.some(part => part.kind === 'viewer-gedcom'));
+                    assert.match(report.log, /gedcomUnits=0 /);
+                } else {
+                    assert.ok(parts.some(part => part.kind === 'viewer-gedcom'));
+                    assert.equal(report.next.viewer.lines, state.viewer.lines);
+                    assert.match(report.log, /gedcomUnits=[1-9]\d* /);
+                    if (report.next.viewer.stage === 'annotations') assert.ok(!Object.hasOwn(model, 'annotations'));
+                }
+            }
             return report;
         };
         const next = async () => {
@@ -254,7 +277,7 @@ if (process.argv[2] === '--run-bundle') {
             }
             return state.lifecycle;
         };
-        const stageOf = line => /\b(export\.viewer\.(?:read\.(?:indi|fam|chil|edges)|model|render|pack))\b/.exec(line)?.[1]
+        const stageOf = line => /\b(export\.viewer\.(?:read\.(?:indi|fam|chil|edges)|gedcom|model|annotations|render|pack))$/m.exec(line.trim())?.[1]
             ?? (/\bexport\.files\b.*\bupload bytes=/.test(line) ? 'upload' : undefined);
         const stagesOf = report => [...new Set(report.log.split('\n').map(stageOf).filter(Boolean))];
         const legacy = async (format, xref, radius) => {
@@ -361,6 +384,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.deepEqual([uploads().length, apiCalls('sendMessage').length], before, 'The update must only enqueue the export');
                 assert.equal(pendingTasks.length, 1, `${format} ${route}: ${lastToast()}`);
                 pageDelay = format === 'html' && route === 'address' ? 7500 : 0;
+                crowdAnnotations = format === 'html' && route === 'address';
                 const steps = await drain();
                 pageDelay = 0;
                 const stages = steps.flatMap(stagesOf);
@@ -368,7 +392,29 @@ if (process.argv[2] === '--run-bundle') {
                 const render = stages.indexOf('export.viewer.render');
                 const upload = stages.indexOf('upload');
                 assert.ok(model > 0 && model < render && render < upload, stages.join(', '));
+                if (format === 'pdf') assert.ok(!stages.includes('export.viewer.gedcom'));
+                else {
+                    assert.ok(stages.indexOf('export.viewer.gedcom') > stages.lastIndexOf('export.viewer.read.edges')
+                        && stages.lastIndexOf('export.viewer.gedcom') < model);
+                    const cursor = steps.find(step => step.state.viewer?.stage === 'model').state.viewer.lines;
+                    assert.ok(cursor > 0);
+                }
                 assert.ok(steps.every(step => stagesOf(step).length <= 1), 'Each stage gets a separate task budget');
+                if (format === 'html') {
+                    const annotations = steps.filter(step => step.state.viewer?.stage === 'annotations');
+                    assert.ok(stages.indexOf('export.viewer.annotations') > model && stages.lastIndexOf('export.viewer.annotations') < render);
+                    assert.ok(annotations.length > 0 && annotations.every(step => /export\.viewer\.annotations\.saved from=\d+ cursor=\d+ total=\d+ blocks=\d+/.test(step.log)));
+                    if (route === 'address') {
+                        assert.ok(annotations.length > 1, 'The soft cutoff forces an annotation handoff');
+                        assert.ok(annotations[0].next.viewer.annotationCursor > 0);
+                        assert.equal(annotations[1].state.viewer.annotationCursor, annotations[0].next.viewer.annotationCursor);
+                    }
+                    const rendering = steps.find(step => step.state.viewer?.stage === 'render');
+                    assert.match(rendering.log, /export\.viewer\.render\.stream blocks=[1-9]\d*/);
+                    assert.doesNotMatch(rendering.log, /export\.viewer\.gedcom\.restore/);
+                    assert.ok(steps.some(step => /export\.viewer\.gedcom\.position fromRecord=/.test(step.log)));
+                    assert.ok(steps.every(step => !step.log.includes('export.viewer.gedcom.replay')));
+                } else assert.ok(!steps.some(step => step.state.viewer?.stage === 'annotations' || step.log.includes('export.viewer.render.stream')));
                 if (format === 'epub') {
                     const pack = stages.indexOf('export.viewer.pack');
                     assert.ok(render < pack && pack < upload);
@@ -422,6 +468,7 @@ if (process.argv[2] === '--run-bundle') {
                 } else {
                     const heroXref = xref === 'F1' ? root.xref : xref;
                     assert.deepEqual(decodeViewer(document.bytes, format, radius, heroXref), decodeViewer(old.document.bytes, format, radius, heroXref));
+                    if (format === 'html') assert.ok(NodeBuffer.from(document.bytes).equals(NodeBuffer.from(old.document.bytes)), 'Streamed HTML matches byte for byte');
                 }
                 await assertClean();
             }
@@ -473,14 +520,54 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(uploads().length, before + 1);
             await assertClean();
 
+            const lengthy = await submit(`/html2 ${person}`);
+            await reach(step => step.next.viewer?.stage === 'gedcom');
+            const firstGedcom = pendingTasks[0];
+            const notes = 'a^'.repeat(4100);
+            // Force a split inside an INDI record without growing the rest of the export fixture.
+            let changed = false;
+            for (const part of (await partsOf(firstGedcom)).filter(part => part.kind === 'viewer-input-people')) {
+                const rows = JSON.parse(part.content);
+                const entry = rows.find(person => person.xref === root.xref);
+                if (!entry) continue;
+                entry.deatD = '2023-12-12';
+                entry.note = notes;
+                assert.equal((await db.update(gedExportPart).set({ content: JSON.stringify(rows) })
+                    .where(eq(gedExportPart.key, part.key), eq(gedExportPart.kind, part.kind), eq(gedExportPart.seq, part.seq)).run()).rowsAffected, 1);
+                changed = true;
+            }
+            assert.ok(changed);
+            const written = await next();
+            assert.equal(written.next.viewer?.stage, 'gedcom');
+            assert.ok(written.next.viewer.gedcomPosition?.line > 0);
+            const resumed = await next();
+            assert.deepEqual(resumed.state.viewer.gedcomPosition, written.next.viewer.gedcomPosition);
+            assert.match(resumed.log, new RegExp(`export\\.viewer\\.gedcom\\.position fromRecord=${written.next.viewer.gedcomPosition.record} fromLine=${written.next.viewer.gedcomPosition.line}`));
+            assert.equal(resumed.next.viewer?.stage, 'gedcom');
+            const saved = await rowOf(pendingTasks[0]), oldState = JSON.parse(saved.progress);
+            delete oldState.viewer.gedcomPosition;
+            await db.update(gedExportJob).set({ progress: JSON.stringify(oldState) }).where(eq(gedExportJob.key, saved.key)).run();
+            const legacyResume = await next();
+            assert.match(legacyResume.log, /export\.viewer\.gedcom\.replay cursor=4096 skipped=4096/);
+            assert.equal(legacyResume.next.viewer?.stage, 'model');
+            await tap(filePanel(lengthy), '❌');
+            await drain();
+            assert.equal(await settle(firstGedcom), 'cancelled');
+            await assertClean();
+
             const staleStart = await submit(`/html2 ${person}`);
-            await reach(step => step.pages.length > 0);
+            await reach(step => step.next.viewer?.stage === 'render');
             const late = pendingTasks.shift();
             const entering = Promise.withResolvers(), unblock = Promise.withResolvers();
-            beforePart = () => { entering.resolve(); return unblock.promise; };
+            beforePart = async () => {
+                beforePart = () => { entering.resolve(); return unblock.promise; };
+            };
             const write = invoke(late);
-            await Promise.race([entering.promise, write.then(() => assert.fail('Expected a staged part write'))]);
-            try { await tap(filePanel(staleStart), '❌'); }
+            await Promise.race([entering.promise, write.then(() => assert.fail('Expected a second HTML block write'))]);
+            try {
+                assert.ok((await partsOf(late)).some(part => part.kind === 'bytes'), 'HTML blocks already exist when cancellation arrives');
+                await tap(filePanel(staleStart), '❌');
+            }
             finally { unblock.resolve(); await write; }
             await drain();
             assert.equal(lateRows, 0, 'A write already in flight cannot outlive cancellation');

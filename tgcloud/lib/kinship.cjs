@@ -34,7 +34,39 @@ const fynny = 0;
 // мемо-кэшем (to, depth) — без него комбинаторика супругов взрывается
 // chain=true принудительно строит цепочку для измерения радиуса.
 function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny, check) {
-    // from, pairs, spousePairs, sexOf постоянны на весь вычисл — кэш их не учитывает
+    return labeler(pairs, spousePairs, sexOf, from, chain, check)(to, depth);
+}
+
+function kinGraph(pairs, check) {
+    check?.();
+    const kidsOf = new Map(), parentsOf = new Map(), ancestors = new Map();
+    for (const [p, c] of pairs) {
+        if (!kidsOf.has(p)) kidsOf.set(p, []);
+        kidsOf.get(p).push(c);
+        if (!parentsOf.has(c)) parentsOf.set(c, []);
+        parentsOf.get(c).push(p);
+    }
+    const up = start => {
+        if (ancestors.has(start)) return ancestors.get(start);
+        const result = new Map([[start, 0]]);
+        let frontier = [start];
+        for (let depth = 1; frontier.length; depth++) {
+            check?.();
+            const next = [];
+            for (const k of frontier) for (const p of parentsOf.get(k) || []) if (!result.has(p)) {
+                result.set(p, depth);
+                next.push(p);
+            }
+            frontier = next;
+        }
+        if (ancestors.size >= 256) ancestors.delete(ancestors.keys().next().value);
+        ancestors.set(start, result);
+        return result;
+    };
+    return { kidsOf, parentsOf, up };
+}
+
+function labeler(pairs, spousePairs, sexOf, from, chain, check, graph = kinGraph(pairs, check), indexedSpouses) {
     const memo = new Map();
     const label = (to, depth) => {
         if (from === to || depth < 0) return "";
@@ -46,8 +78,8 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny,
     };
     const calc = (to, depth) => {
         check?.();
-        const blood = kinBlood(pairs, sexOf, from, to, check);
-        if (blood) return chain ? kinChain(pairs, sexOf, from, to, check) : blood;
+        const blood = kinBlood(pairs, sexOf, from, to, check, graph);
+        if (blood) return chain ? kinChain(pairs, sexOf, from, to, check, graph) : blood;
         let best = "";                                  // кратчайший из кандидатов
         const nwords = l => l.split(" ").length;
         const put = cand => { if (cand && (!best || nwords(cand) < nwords(best))) best = cand; };
@@ -55,7 +87,7 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny,
         // (жена внука, муж дочки…); у супруга цитируемого партнёр = from →
         // просто «муж»/«жена»; партнёр вне родни — без ярлыка; среди супругов
         // to выбираем кратчайший ярлык (несколько браков)
-        for (const [x, y] of spousePairs || []) {
+        for (const [x, y] of (indexedSpouses ? indexedSpouses.get(to) : spousePairs) || []) {
             const partner = x === to ? y : y === to ? x : null;
             if (partner === null) continue; // to — не супруг ни одной из пар
             if ((x === from && y === to) || (y === from && x === to)) {
@@ -63,7 +95,7 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny,
                 return s === "M" ? "муж" : s === "F" ? "жена" : "супруг";
             }
             const l = chain ? label(partner, depth - 1)
-                : kinBlood(pairs, sexOf, from, partner, check);
+                : kinBlood(pairs, sexOf, from, partner, check, graph);
             if (l) {
                 const s = sexOf ? sexOf(to) : null;
                 const who = s === "M" ? "муж" : s === "F" ? "жена" : "супруг";
@@ -76,13 +108,7 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny,
         // к цитируемому — в родительном падеже; в fynny звено to—X — тоже
         // цепочка реальных шагов (kinChain), никаких «внук/дядя/двоюродный»
         if (depth > 0) {
-            const kidsOf = new Map(), parentsOf = new Map();
-            for (const [p, c] of pairs) {
-                if (!kidsOf.has(p)) kidsOf.set(p, []);
-                kidsOf.get(p).push(c);
-                if (!parentsOf.has(c)) parentsOf.set(c, []);
-                parentsOf.get(c).push(p);
-            }
+            const { kidsOf, parentsOf } = graph;
             // кандидаты: сиблинги to (дают «племянник мужа»), дети («отец
             // жены»), дядья/тётья to и родители — выигрывает кратчайший
             const sibs = new Set(), uncles = new Set();
@@ -94,43 +120,38 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny,
             for (const X of [...sibs, ...(kidsOf.get(to) || []), ...uncles, ...(parentsOf.get(to) || [])]) {
                 if (X === from) continue;
                 // to — родня X; в fynny звено — цепочка реальных шагов
-                const rl = chain ? kinChain(pairs, sexOf, X, to, check) : kinBlood(pairs, sexOf, X, to, check);
+                const rl = chain ? kinChain(pairs, sexOf, X, to, check, graph) : kinBlood(pairs, sexOf, X, to, check, graph);
                 const pl = rl ? label(X, depth - 1) : "";
                 if (pl) put(rl + " " + genLabel(pl));
             }
         }
         return best;
     };
-    return label(to, depth);
+    return label;
+}
+
+function createKinLabels(pairs, spousePairs, sexOf, check) {
+    const graph = kinGraph(pairs, check), indexedSpouses = new Map();
+    for (const pair of spousePairs || []) for (const person of new Set(pair)) {
+        if (!indexedSpouses.has(person)) indexedSpouses.set(person, []);
+        indexedSpouses.get(person).push(pair);
+    }
+    const cached = new Map();
+    return (from, to, depth = 2, chain = fynny) => {
+        const key = `${chain ? 1 : 0}:${from}`;
+        if (!cached.has(key)) {
+            if (cached.size >= 4) cached.delete(cached.keys().next().value);
+            cached.set(key, labeler(pairs, spousePairs, sexOf, from, chain, check, graph, indexedSpouses));
+        }
+        return cached.get(key)(to, depth);
+    };
 }
 
 // кровное родство (без супруговых переходов): ближайший общий предок (a↑b↓),
 // a⊕b — прямая линия, a=b=… — боковые степени; вне таблицы — «»
-function kinBlood(pairs, sexOf, from, to, check) {
+function kinBlood(pairs, sexOf, from, to, check, graph = kinGraph(pairs, check)) {
     check?.();
-    const kidsOf = new Map(), parentsOf = new Map();
-    for (const [p, c] of pairs) {
-        if (!kidsOf.has(p)) kidsOf.set(p, []);
-        kidsOf.get(p).push(c);
-        if (!parentsOf.has(c)) parentsOf.set(c, []);
-        parentsOf.get(c).push(p);
-    }
-    // обход вширь: Map key → глубина (0 = сам start)
-    const walk = adj => {
-        return start => {
-            const m = new Map([[start, 0]]);
-            let frontier = [start];
-            for (let d = 1; ; d++) {
-                const next = [];
-                for (const k of frontier) for (const x of (adj.get(k) || []))
-                    if (!m.has(x)) { m.set(x, d); next.push(x); }
-                if (!next.length) break;
-                frontier = next;
-            }
-            return m;
-        };
-    };
-    const up = walk(parentsOf);
+    const { kidsOf, up } = graph;
     // «пра»-приставка глубины n: n = 1 — просто «пра», n ≥ 2 — «праN»
     // («прадед», «пра2дед» вместо «прапрадед», «пра3дед» вместо «прапрапрадед»);
     // n ≤ 0 — без приставки
@@ -233,31 +254,10 @@ function kinBlood(pairs, sexOf, from, to, check) {
 // (kinBlood уже дал ярлык) — но возвращает «», если родство не нашлось.
 // Слово каждого шага — по полу реальной персоны; первое слово (про to) — в
 // именительном падеже, хвост пути от to обратно к from — в родительном.
-function kinChain(pairs, sexOf, from, to, check) {
+function kinChain(pairs, sexOf, from, to, check, graph = kinGraph(pairs, check)) {
     check?.();
-    const kidsOf = new Map(), parentsOf = new Map();
-    for (const [p, c] of pairs) {
-        if (!kidsOf.has(p)) kidsOf.set(p, []);
-        kidsOf.get(p).push(c);
-        if (!parentsOf.has(c)) parentsOf.set(c, []);
-        parentsOf.get(c).push(p);
-    }
-    // обход вширь: Map key → глубина (0 = сам start) — как в kinBlood
-    const walk = adj => {
-        return start => {
-            const m = new Map([[start, 0]]);
-            let frontier = [start];
-            for (let d = 1; ; d++) {
-                const next = [];
-                for (const k of frontier) for (const x of (adj.get(k) || []))
-                    if (!m.has(x)) { m.set(x, d); next.push(x); }
-                if (!next.length) break;
-                frontier = next;
-            }
-            return m;
-        };
-    };
-    const self = walk(parentsOf)(from), other = walk(parentsOf)(to);
+    const { kidsOf, parentsOf, up } = graph;
+    const self = up(from), other = up(to);
     let best = null;
     for (const [k, a] of self) {
         const b = other.get(k);
@@ -353,4 +353,4 @@ function genLabel(label) {
     return label.split(" ").map(fold).join(" ");
 }
 
-module.exports = { fynny, kinLabel, kinBlood, kinChain, fullSiblings, genLabel };
+module.exports = { fynny, kinLabel, createKinLabels, kinBlood, kinChain, fullSiblings, genLabel };

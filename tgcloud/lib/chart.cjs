@@ -17,7 +17,7 @@
 // в PDF как есть (FontFile2), из него парсятся только cmap/hmtx/head/OS2.
 
 const {FONT_B64} = require('./font-cyr.cjs');
-const {fynny, kinLabel} = require('./kinship.cjs');
+const {fynny, createKinLabels} = require('./kinship.cjs');
 const {focusKeys} = require('./tree.cjs');
 const {approxOut} = require('./text.cjs');
 const {LIFESPAN_YEARS, DEAT_Y_ABT} = require('./event-time.cjs');
@@ -33,16 +33,15 @@ function chartRows(rows, rel, check) {
         if (blood.has(b)) candidates.add(a);
     }
     rel.labels = new Map();
+    const labelOf = createKinLabels(rel.pairs, rel.spouses, k => rel.sex[k] ?? null, check);
     return rows.filter(r => {
         const key = r.k ?? r.name + " " + r.birth;
         if (key === rel.hero) return true;
         if (!candidates.has(key)) return false;
         check?.();
-        const label = kinLabel(rel.pairs, rel.spouses, k => rel.sex[k] ?? null,
-            rel.hero, key, rel.range, rel.fynny, check);
+        const label = labelOf(rel.hero, key, rel.range, rel.fynny);
         rel.labels.set(key, label);
-        const chain = (rel.fynny ?? fynny) ? label : kinLabel(rel.pairs, rel.spouses, k => rel.sex[k] ?? null,
-            rel.hero, key, rel.range, true, check);
+        const chain = (rel.fynny ?? fynny) ? label : labelOf(rel.hero, key, rel.range, true);
         return !!chain && chain.trim().split(/\s+/).length <= rel.range;
     });
 }
@@ -262,12 +261,14 @@ function chartModel(title, rows, links, rel = null, marriages = null,
     // ярлыки родства (как в 🔔-списке); у героя и вне родни (без героя/
     // диапазона) — подпись «Год»; бездатным год неизвестен, у фиктивных ДР
     // (abt >= 15: EST — от супруга или сдвинутый дубль) год тоже не печатается
+    let labelOf;
     const kin = rel && rel.hero
         ? new Map(people.map(p => {
             check?.();
             return [p.key, rel.labels?.has(p.key) ? rel.labels.get(p.key)
                 : p.key === rel.hero && rel.range ? ""
-                : kinLabel(rel.pairs || [], rel.spouses || [], k2 => (rel.sex || {})[k2] ?? null, rel.hero, p.key, rel.range || undefined, rel.fynny, check)];
+                : (labelOf ??= createKinLabels(rel.pairs || [], rel.spouses || [], k2 => (rel.sex || {})[k2] ?? null, check))
+                    (rel.hero, p.key, rel.range || undefined, rel.fynny)];
         }))
         : null;
     if (kin && rel.range) kin.set(rel.hero, rangeLevel(rel.range));

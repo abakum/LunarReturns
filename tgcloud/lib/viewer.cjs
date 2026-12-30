@@ -5,6 +5,15 @@ const { approxOut, chatPersonKey } = require('./text.cjs');
 
 function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = false, model = null, progress, privacy, check) {
     const ids = new Set([...gedcom.matchAll(/^0 @([^\r\n@]+)@ INDI\r?$/gm)].map(m => m[1]));
+    const { people, entry } = viewerAnnotationSource(ids, snapshot, pairs, spouses, chain, model, privacy, check);
+    return Object.fromEntries(people.map(({ key }, i) => {
+        const row = entry(key);
+        if ((i + 1) % 16 === 0 || i + 1 === people.length) progress?.(i + 1, people.length);
+        return row;
+    }));
+}
+
+function viewerAnnotationSource(ids, snapshot, pairs, spouses, chain, model, privacy, check) {
     const destinations = new Set(ids);
     for (const { r, bar } of model?.annotationRegions ?? []) {
         if (!r.xref) continue;
@@ -13,11 +22,7 @@ function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = f
     }
     const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy, check);
     const people = snapshot[0].filter(p => ids.has(p.key));
-    return Object.fromEntries(people.map(({ key }, i) => {
-        const rows = rowsOf(key).map(({ xref, ...row }) => destinations.has(xref) ? { ...row, xref } : row);
-        if ((i + 1) % 16 === 0 || i + 1 === people.length) progress?.(i + 1, people.length);
-        return [key, rows];
-    }));
+    return { people, entry: key => [key, rowsOf(key).map(({ xref, ...row }) => destinations.has(xref) ? { ...row, xref } : row)] };
 }
 
 function viewerRenderInputs(gedcom, snapshot, privacy, barXrefs = []) {
@@ -37,16 +42,17 @@ function viewerRenderInputs(gedcom, snapshot, privacy, barXrefs = []) {
     return { births, undatedDeaths, hiddenMarriages, keys, treeXrefs };
 }
 
-function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [], privacy, inputs } = {}) {
+const escapeViewerJson = text => text.replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+
+function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [], privacy, inputs, split = false } = {}) {
     const escape = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     const { births, undatedDeaths, hiddenMarriages, keys: candidates, treeXrefs } = inputs
         ?? viewerRenderInputs(gedcom, snapshot, privacy, barXrefs);
     const ids = new Set([...treeXrefs, ...(svg ? barXrefs : [])]);
     const keys = candidates && Object.fromEntries(Object.entries(candidates).filter(([xref]) => ids.has(xref)));
-    const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys, hiddenMarriages,
-        undatedDeaths: undatedDeaths.length ? undatedDeaths : undefined }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+    const fields = { births, keys, hiddenMarriages, undatedDeaths: undatedDeaths.length ? undatedDeaths : undefined };
     const scrollbar = (id, orientation, controls, label) => `<div id="${id}" class="viewer-scroll" role="scrollbar" aria-label="${label}" aria-orientation="${orientation}" aria-controls="${controls}" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" tabindex="0" hidden="hidden"><div class="scroll-thumb"></div></div>`;
-    return `<!doctype html><html lang="ru"><head><meta charset="utf-8">
+    const before = `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'">
 <title>${escape(title)}</title><style>
@@ -77,7 +83,10 @@ function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, not
   ${svg ? `<div id="life-mode"><div id="life-view">${svg}</div><div id="life-scroll-slot" hidden="hidden">${scrollbar('life-scroll', 'vertical', 'life-view', 'Прокрутка графика')}</div></div>` : ''}
  <section id="annotation" aria-label="Роспись персоны" hidden="hidden"><pre id="annotation-text"></pre></section>
  <script id="component-licenses" type="application/json">${JSON.stringify(licenses).replace(/</g, '\\u003c')}</script>
- <script id="tree-data" type="application/json">${data}</script><script>${script}</script></body></html>`;
+ <script id="tree-data" type="application/json">`;
+    const after = `</script><script>${script}</script></body></html>`;
+    if (split) return { before, after, heroXref, fields };
+    return before + escapeViewerJson(JSON.stringify({ gedcom, heroXref, annotations, ...fields })) + after;
 }
 
-module.exports = { viewerHtml, viewerAnnotations, viewerRenderInputs };
+module.exports = { viewerHtml, viewerAnnotations, viewerAnnotationSource, viewerRenderInputs, escapeViewerJson };

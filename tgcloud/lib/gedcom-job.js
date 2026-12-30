@@ -81,19 +81,21 @@ export function appendGedcom({ rows, chatId, hide, ...options }) {
     return appendExportRecords({ ...options, records: snapshotGedcomRecords(chatId, rows, hide) });
 }
 
-export async function appendExportRecords({ key, cursor = 0, records, deadline, beforeWrite, owner, journal, stage = 'gedcom' }) {
+export async function appendExportRecords({ key, cursor = 0, records, deadline, beforeWrite, owner, journal, stage = 'gedcom',
+    writePart = writeExportPart, maxLines = Infinity, position }) {
     guardGedcom(deadline);
     await journal.checkpoint(`${stage}.build`);
     const encoder = new TextEncoder();
     const cutoff = deadline - 500;
-    let seen = 0, end = cursor, block = [], bytes = 0, done = true;
+    let seen = position ? cursor : 0, end = cursor, block = [], bytes = 0, done = true;
+    let record = position?.record ?? 0, lineOffset = position?.line ?? 0;
     const flush = async () => {
         if (!block.length) return;
         await beforeWrite();
         guardGedcom(deadline);
         const content = block.join('\n');
         if (owner) {
-            const result = await writeExportPart({ key, kind: 'output', seq: end, content, owner: typeof owner === 'function' ? owner() : owner });
+            const result = await writePart({ key, kind: 'output', seq: end, content, owner: typeof owner === 'function' ? owner() : owner });
             if (result.rowsAffected !== 1) throw new Error('Export superseded');
         } else {
             await db.insert(gedExportPart).values({ key, kind: 'output', seq: end, content, expires: Date.now() + 3600000 })
@@ -106,13 +108,16 @@ export async function appendExportRecords({ key, cursor = 0, records, deadline, 
     let first = true;
     outer: for await (const text of records) {
         if (first) { first = false; await journal.checkpoint(`${stage}.serialize`); }
-        for (const line of text.split('\n')) {
+        const lines = text.split('\n');
+        if (lineOffset >= lines.length) throw new Error('Invalid GEDCOM record cursor');
+        for (; lineOffset < lines.length; lineOffset++) {
             if (seen < cursor) {
                 if (Date.now() >= cutoff) { done = false; break outer; }
                 seen++;
                 continue;
             }
-            if (Date.now() >= cutoff) { done = false; break outer; }
+            if (Date.now() >= cutoff || end - cursor + block.length >= maxLines) { done = false; break outer; }
+            const line = lines[lineOffset];
             const size = encoder.encode(line).length + 1;
             if (size > 65536) throw new Error('GEDCOM line exceeds block capacity');
             if (bytes + size > 65536) {
@@ -122,12 +127,15 @@ export async function appendExportRecords({ key, cursor = 0, records, deadline, 
             block.push(line);
             bytes += size;
         }
+        record++;
+        lineOffset = 0;
     }
     await flush();
-    journal.step(`${stage}.replay cursor=${cursor} skipped=${seen}`);
+    if (position) journal.step(`${stage}.position fromRecord=${position.record} fromLine=${position.line} record=${record} line=${lineOffset}`);
+    else journal.step(`${stage}.replay cursor=${cursor} skipped=${seen}`);
     if (seen !== cursor || !done && end === cursor) throw new GedcomDeadline();
     journal.step(`${stage}.${done ? 'built' : 'yield'} from=${cursor} cursor=${end}`);
-    return { done, cursor: end };
+    return { done, cursor: end, ...(position && { position: { record, line: lineOffset } }) };
 }
 
 export async function readExportRecords(key, cursor, deadline, validate) {
