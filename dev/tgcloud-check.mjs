@@ -138,7 +138,7 @@ if (process.argv[2] === '--run-bundle') {
         const apiCalls = method => calls.filter(entry => entry.method === method);
         const uploads = () => apiCalls('editMessageMedia');
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
-        const pageCap = 16;
+        let pageCap = 16;
         let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, yieldRender = false, clockOffset = 0, beforePart, lateRows;
         const submit = async (text, reply) => {
             const id = ++serial;
@@ -670,6 +670,32 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(uploads().length, before + 4);
             assert.deepEqual(uploads().at(-1).params.media.media, uploads().at(-2).params.media.media);
             assert.equal(await settle(retry), 'done');
+            await assertClean();
+
+            // A dense, disconnected branch must not consume the EPUB focus budget.
+            const outsiders = Array.from({ length: 5000 }, (_, i) => ({ chatId: chat.id,
+                xref: `X${i}`, name: `Unrelated ${i}`, birtD: '1970-01-01' }));
+            const disconnected = outsiders.slice(2).flatMap((child, i) => (i < 710 ? outsiders.slice(0, 2) : [outsiders[0]])
+                .map(parent => ({ chatId: chat.id, parent: keyOf(parent), child: keyOf(child), who: 'p' })));
+            assert.ok(710 * 709 / 2 > 250000, 'This used to trip the EPUB sibling guard before reaching the focus');
+            for (const [table, rows] of [[indi, outsiders], [edges, disconnected]])
+                for (let i = 0; i < rows.length; i += 128) await db.insert(table).values(rows.slice(i, i + 128)).run();
+            const origin = await card(person);
+            await tap(origin, '2');
+            const markup = origin.reply_markup;
+            pageCap = 512;
+            const count = uploads().length;
+            await tap(origin, '📖');
+            const reports = await drain();
+            assert.ok(reports.some(report => report.log.includes('export.viewer.model.selection.done')),
+                reports.find(report => report.log.includes('export.viewer.limit'))?.log);
+            assert.equal(await settle(reports.at(-1).input), 'done');
+            assert.equal(uploads().length, count + 1);
+            const { params } = uploads().at(-1);
+            assert.equal(params.message_id, origin.message_id);
+            assert.deepEqual(params.reply_markup, markup);
+            assert.deepEqual(decodeViewer(params.media.media.bytes, 'epub', 2, root.xref),
+                decodeViewer((await legacy('epub', root.xref, 2)).document.bytes, 'epub', 2, root.xref));
             await assertClean();
         });
         console.log('viewer-relay-ms ' + JSON.stringify(snapshots));

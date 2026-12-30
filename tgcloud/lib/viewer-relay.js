@@ -3,7 +3,7 @@ import { focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, p
 import { appendExportRecords, guardGedcom, readTreePages, treeExportSources } from './gedcom-job.js';
 import { viewerWithChart } from './epub.cjs';
 import { CHART_MAX, checkChartLimit } from './chart.cjs';
-import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, focusKeys, normalizeFocusRadius } from './tree.cjs';
+import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, normalizeFocusRadius } from './tree.cjs';
 import { escapeViewerJson } from './viewer.cjs';
 import { readViewerPage, viewerPageRows, viewerPartSize, viewerParts, viewerReadBytes, writeViewerBlocks } from './viewer-io.js';
 
@@ -51,32 +51,9 @@ function selection(source, input, format, deadline) {
     const guard = () => {
         if (Date.now() >= deadline) throw limitError(format, 'selection_time');
     };
-    if (format !== 'epub') {
-        if (requestedRadius > 1) {
-            const depth = Math.max(1, ...seeds.map(k => focusDepth(pairs, spouses, k, requestedRadius, guard)));
-            radius = normalizeFocusRadius(requestedRadius, depth, maxRadius);
-        }
-    } else {
-        // Keep the existing EPUB acceptance limits while changing only HTML and PDF.
-        const parents = new Map(), groups = new Map();
-        for (const [p, c] of pairs) {
-            if (!parents.has(c)) parents.set(c, []);
-            parents.get(c).push(p);
-        }
-        let work = 0;
-        for (const ps of parents.values()) if (ps.length === 2) {
-            const group = ps.sort().join('|'), size = (groups.get(group) ?? 0) + 1;
-            groups.set(group, size);
-            work += size - 1;
-            if (work > 250000) throw limitError(format, 'selection_siblings', `work=${work} limit=250000`);
-        }
-        radius = normalizeFocusRadius(requestedRadius, Math.max(1, ...seeds.map(k => focusDepth(pairs, spouses, k, maxRadius, guard))), maxRadius);
-    }
-    // PDF checks the final diagram rows after applying kinship labels and adding dateless spouses.
-    if (format === 'epub') {
-        const candidates = new Set(seeds.flatMap(k => focusKeys(pairs, k, radius, spouses, guard)));
-        if (candidates.size > 1000 || candidates.size * Math.max(1, pairs.length + spouses.length) > 3000000)
-            throw limitError(format);
+    if (requestedRadius > 1) {
+        const depth = Math.max(1, ...seeds.map(k => focusDepth(pairs, spouses, k, requestedRadius, guard)));
+        radius = normalizeFocusRadius(requestedRadius, depth, maxRadius);
     }
     const selected = family || format !== 'pdf' ? seeds.flatMap(k => focusListKeys(pairs, spouses, k, radius, key => sex.get(key) ?? null, false, guard)) : [];
     const hits = new Set(selected);
