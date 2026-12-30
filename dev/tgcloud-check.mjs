@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer as NodeBuffer } from 'node:buffer';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,6 +10,7 @@ import { fileURLToPath, URL } from 'node:url';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { strFromU8, unzipSync } from 'fflate';
 import { checkMigration, checkSnapshot, checkTarget, checkWebhook } from './deploy-tgcloud.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -48,12 +50,14 @@ if (process.argv[2] === '--run-bundle') {
     const filePanels = process.argv[3] === '--export-panels';
     const exportOrigin = process.argv[3] === '--export-origin';
     const jubileeCards = process.argv[3] === '--jubilee-cards';
+    const viewerRelay = process.argv[3] === '--viewer-relay';
     delete process.env.TG_TOKEN;
-    const { withBotApi, db, BotApiError } = await import('./sdk-mock/index.js');
+    const { withBotApi, withTaskQueue, db, BotApiError } = await import('./sdk-mock/index.js');
     // Resolve the same SDK mock that the compiled modules will import.
     const { registerHooks } = await import('node:module');
     registerHooks({ resolve(specifier, context, nextResolve) {
-        if (context.parentURL?.startsWith(bundle.href) && (specifier === 'sdk' || specifier === 'sdk/db')) {
+        if ((context.parentURL?.startsWith(bundle.href) || (viewerRelay && context.parentURL?.startsWith(new URL('../tgcloud/', import.meta.url).href)))
+            && (specifier === 'sdk' || specifier === 'sdk/db')) {
             return nextResolve(new URL(`./sdk-mock/${specifier === 'sdk' ? 'index' : 'db'}.js`, import.meta.url).href, context);
         }
         return nextResolve(specifier, context);
@@ -102,7 +106,437 @@ if (process.argv[2] === '--run-bundle') {
     const post = payload => deliver(message, 'message', { message_id: updateId + 1, date: Math.floor(Date.now() / 1000), chat, from, ...payload });
     const command = text => post({ text, ...(text.startsWith('/') ? { entities: [{ type: 'bot_command', offset: 0, length: text.length }] } : {}) });
     const activeGates = async () => (await db.all('SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now', { ':now': Date.now() }))[0].n;
-    if (jubileeCards) {
+    if (viewerRelay) {
+        const schema = await import(new URL('schema.js', bundle));
+        const { chil, edges, fam, gedExportJob, gedExportPart, indi, settings } = schema;
+        const { eq } = await import('./sdk-mock/db.js');
+        const tick = await load('tasks/treeWatchdog.js');
+        const { focusHead, sendPdf, sendViewer } = await import('../tgcloud/lib/bot.js');
+        const { eventAt, familyFocusSelection, focusSelection } = await import('../tgcloud/lib/cloud-focus.js');
+        const { readGedcom } = await import('../tgcloud/lib/gedcom-job.js');
+
+        const bot = { id: 999, is_bot: true }, thread = 42;
+        const root = { xref: 'I1', name: 'Фёдор', birtD: '1964-04-12', note: 'PrivateBirthday', sex: 'M' };
+        const wife = { xref: 'I2', name: 'Ольга', birtD: '1962-03-11', sex: 'F' };
+        const kids = Array.from({ length: 50 }, (_, i) => ({ xref: `I${i + 3}`, name: `Потомок ${i + 1}`, birtD: '1986-09-15' }));
+        const grandchild = { xref: 'I53', name: 'Внук', birtD: '2009-05-17' };
+        const unrelated = { xref: 'I54', name: 'Unrelated', birtD: '1980-08-08' };
+        const keyOf = p => `${p.name} ${p.birtD}`;
+        const person = keyOf(root), wedding = `${root.name}+${wife.name} 1982-06-13`;
+        const people = [root, wife, ...kids, grandchild, unrelated];
+        const families = [{ xref: 'F1', husb: root.xref, wife: wife.xref, marrD: '1982-06-13', note: 'PrivateWedding' },
+            { xref: 'F2', husb: kids[0].xref }, { xref: 'F3', husb: unrelated.xref }];
+        const children = [...kids.map(p => ({ fam: 'F1', indi: p.xref })), { fam: 'F2', indi: grandchild.xref, adopted: true }];
+        const pairs = [...kids.map(p => [root, p]), ...kids.map(p => [wife, p]), [kids[0], grandchild]];
+        for (const [table, rows] of [[indi, people], [fam, families], [chil, children],
+            [edges, pairs.map(([p, c]) => ({ parent: keyOf(p), child: keyOf(c), who: p.sex === 'F' ? 'm' : 'p' }))]])
+            await db.insert(table).values(rows.map(row => ({ chatId: chat.id, ...row }))).run();
+        await db.insert(indi).values({ ...unrelated, name: 'OtherChat', chatId: 2 }).run();
+        await db.insert(settings).values({ chatId: chat.id, config: '{"hide":true,"fynny":false}' }).run();
+
+        const calls = [], panels = new Map(), snapshots = [];
+        const apiCalls = method => calls.filter(entry => entry.method === method);
+        const uploads = () => apiCalls('editMessageMedia');
+        const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
+        const pageCap = 16;
+        let serial = 1000, uploadError, pageDelay = 0, clockOffset = 0, beforePart, lateRows;
+        const submit = async (text, reply) => {
+            const id = ++serial;
+            await deliver(message, 'message', { chat, from, message_id: id, message_thread_id: thread, text, reply_to_message: reply }, false);
+            return id;
+        };
+        const tap = async (panel, label, user = from) => {
+            const button = panel.reply_markup.inline_keyboard.flat().find(b => b.text === label);
+            assert.ok(button, `Missing ${label} on panel ${panel.message_id}`);
+            const before = apiCalls('answerCallbackQuery').length;
+            await deliver(callback, 'callback_query', { id: String(++serial), from: user, data: button.callback_data,
+                message: { ...panel, text: panel.text?.replace(/<\/?tg-spoiler>/g, '') } }, false);
+            assert.equal(apiCalls('answerCallbackQuery').length, before + 1);
+            assert.ok(lastToast()?.trim());
+        };
+        const rowOf = input => db.select().from(gedExportJob).where(eq(gedExportJob.key, `read:${input.chatId}:${input.id}`)).get();
+        const stateOf = async input => JSON.parse((await rowOf(input)).progress);
+        const partsOf = async input => (await db.select().from(gedExportPart).all()).filter(part =>
+            part.key.startsWith(`export:${input.chatId}:${input.id}:${input.attempt}:`));
+        const all = db.all.bind(db), run = db.run.bind(db), select = db.select.bind(db);
+        const realNow = Date.now;
+        let delivery;
+        db.select = (...fields) => ({ from(table) {
+            if (delivery?.state.phase === 'viewer' && [indi, fam, chil, edges].includes(table))
+                delivery.unexpectedReads.push(table.__name);
+            return select(...fields).from(table);
+        } });
+        db.all = async (sql, args) => {
+            // These are full snapshot keyset reads, not the filtered address lookups.
+            const table = / FROM (indi|fam|chil|edges) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(sql)?.[1];
+            if (delivery?.state.phase === 'viewer' && !table && /\b(?:FROM|JOIN) (?:indi|fam|chil|edges)\b/.test(sql))
+                delivery.unexpectedReads.push(sql);
+            if (!table || !delivery) return all(sql, args);
+            const limit = args[':size'];
+            if (limit > pageCap) throw new Error('SQLITE_TOOBIG: mock page budget');
+            const rows = await all(sql, args);
+            delivery.pages.push({ table, after: args[':after'], limit, rows: rows.map(r => r.id) });
+            if (pageDelay) {
+                const delay = pageDelay;
+                Date.now = () => realNow() + clockOffset + delay;
+            }
+            return rows;
+        };
+        db.run = async (sql, args) => {
+            const hook = /^INSERT INTO ged_export_part\b/.test(sql) && beforePart;
+            if (hook) {
+                beforePart = undefined;
+                await hook();
+            }
+            const result = await run(sql, args);
+            if (hook) lateRows = result.rowsAffected;
+            if (delivery && /^INSERT INTO runtime_journal\b/.test(sql)) delivery.log += args[':text'];
+            return result;
+        };
+        const invoke = async input => {
+            const state = await stateOf(input);
+            const report = delivery = { input, state, log: '', pages: [], unexpectedReads: [] };
+            const started = performance.now();
+            if (clockOffset) Date.now = () => realNow() + clockOffset;
+            try { await runTask(input); }
+            finally {
+                Date.now = realNow;
+                delivery = undefined;
+            }
+            assert.deepEqual(report.unexpectedReads, [], 'The viewer phase only reads the tree through its snapshot cursor');
+            report.ms = performance.now() - started;
+            report.next = await stateOf(input);
+            return report;
+        };
+        const next = async () => {
+            assert.ok(pendingTasks.length, 'Expected a queued continuation');
+            const input = pendingTasks.shift();
+            const report = await invoke(input);
+            const before = [calls.length, pendingTasks.length];
+            const replay = await invoke(input);
+            assert.deepEqual(replay.pages, []);
+            assert.deepEqual(replay.next, report.next, 'Duplicate delivery cannot change durable progress');
+            assert.deepEqual([calls.length, pendingTasks.length], before, 'Duplicate delivery cannot restart work or publish');
+            return report;
+        };
+        const drain = async () => {
+            const steps = [];
+            while (pendingTasks.length) {
+                assert.ok(steps.length < 150, 'Viewer relay did not terminate');
+                steps.push(await next());
+            }
+            return steps;
+        };
+        const reach = async predicate => {
+            const steps = [];
+            while (!steps.some(predicate)) {
+                assert.ok(steps.length < 150, 'Viewer relay did not reach its expected stage');
+                steps.push(await next());
+            }
+            return steps.at(-1);
+        };
+        const filePanel = exportRequest => [...panels.values()].findLast(panel => panel.reply_to_message?.message_id === exportRequest &&
+            panel.reply_markup?.inline_keyboard.flat().some(button => button.text === '❌'));
+        const advanceWatchdog = async expires => {
+            Date.now = () => expires + 1;
+            try { await tick({}, { task: { name: 'treeWatchdog' } }); }
+            finally { Date.now = realNow; }
+        };
+        const assertClean = async () => {
+            assert.equal(await activeGates(), 0);
+            assert.equal(await db.$count(gedExportPart), 0);
+        };
+        const settle = async input => {
+            let state = await stateOf(input);
+            for (let i = 0; state.lifecycle === 'cleanup_pending' && i < 5; i++) {
+                await tick({}, { task: { name: 'treeWatchdog' } });
+                state = await stateOf(input);
+            }
+            return state.lifecycle;
+        };
+        const stageOf = line => /\b(export\.viewer\.(?:read\.(?:indi|fam|chil|edges)|model|render|pack))\b/.exec(line)?.[1]
+            ?? (/\bexport\.files\b.*\bupload bytes=/.test(line) ? 'upload' : undefined);
+        const stagesOf = report => [...new Set(report.log.split('\n').map(stageOf).filter(Boolean))];
+        const legacy = async (format, xref, radius) => {
+            const isFamily = xref.startsWith('F');
+            const rec = await eventAt(chat.id, xref, isFamily ? 'family' : 'person');
+            const heroKey = `${rec.n} ${rec.d}`;
+            const selection = isFamily ? await familyFocusSelection(chat.id, xref, radius) : await focusSelection(chat.id, heroKey, radius);
+            const head = focusHead(heroKey, selection.radius, rec.dd, rec.dabt);
+            const fileExport = {
+                readFlat: () => readGedcom(chat.id, Date.now() + 9000, { step() {}, checkpoint() {} }, 'legacy', true),
+                publishAttachment: async (_chat, _reply, _format, make) => make(),
+            };
+            const msg = { message_id: 1 };
+            const [document, caption] = format === 'pdf'
+                ? await sendPdf(chat.id, head, heroKey, selection.radius, msg, xref, null, null, fileExport, isFamily ? selection : undefined)
+                : await sendViewer(format, chat.id, isFamily ? selection : selection.keys, head, heroKey, xref, msg, null, null, fileExport);
+            return { document, caption };
+        };
+        const decodePdf = bytes => {
+            const text = NodeBuffer.from(bytes).toString('latin1');
+            assert.match(text, /^%PDF-1\.4\n/);
+            const objects = new Map([...text.matchAll(/(?:^|\n)(\d+) 0 obj\n([\s\S]*?)\nendobj/g)].map(m => [Number(m[1]), m[2]]));
+            const utf16 = hex => NodeBuffer.from(hex, 'hex').swap16().toString('utf16le');
+            const object = ref => objects.get(Number(ref));
+            const stream = ref => object(ref).match(/\nstream\n([\s\S]*)\nendstream$/)[1];
+            const pages = [...objects.values()].filter(body => /\/Type \/Page\b/.test(body)).map(page => ({
+                bounds: page.match(/\/MediaBox \[([^\]]+)\]/)[1],
+                draws: stream(page.match(/\/Contents (\d+) 0 R/)[1]),
+                annotations: [...(page.match(/\/Annots \[([^\]]*)\]/)?.[1] ?? '').matchAll(/(\d+) 0 R/g)].map(([, ref]) => {
+                    const body = object(ref);
+                    return { rect: body.match(/\/Rect \[([^\]]+)\]/)[1], title: utf16(body.match(/\/T <FEFF([\da-f]+)>/i)[1]),
+                        text: utf16(object(body.match(/\/Contents (\d+) 0 R/)[1]).match(/^<FEFF([\da-f]+)>$/i)[1]) };
+                }),
+            }));
+            assert.equal(pages.length, Number(text.match(/\/Type \/Pages [^\n]+\/Count (\d+)/)[1]));
+            return { title: utf16(text.match(/\/Title <FEFF([\da-f]+)>/i)[1]), pages,
+                chart: stream(text.match(/\/XObject << \/C (\d+) 0 R/)[1]), axis: stream(text.match(/\/A (\d+) 0 R/)[1]) };
+        };
+        const decodeViewer = (bytes, format, radius, heroXref) => {
+            let html = strFromU8(bytes), entries;
+            if (format === 'epub') {
+                entries = Object.fromEntries(Object.entries(unzipSync(bytes)).map(([name, data]) => [name, strFromU8(data)]));
+                assert.equal(entries.mimetype, 'application/epub+zip');
+                assert.match(entries['EPUB/package.opf'], new RegExp(`Радиус родства ${radius}:`));
+                entries['EPUB/package.opf'] = entries['EPUB/package.opf'].replace(/(urn:lunarreturns:)[^<]+/, '$1')
+                    .replace(/(<meta property="dcterms:modified">)[^<]+/, '$1');
+                html = entries[Object.keys(entries).find(name => name.endsWith('.xhtml') && name !== 'EPUB/nav.xhtml')];
+            }
+            const data = JSON.parse(html.match(/<script id="tree-data" type="application\/json">(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]);
+            assert.equal(data.heroXref, heroXref);
+            assert.match(data.gedcom, /^0 HEAD\n[\s\S]+\n0 TRLR$/);
+            assert.match(data.gedcom, /^0 @I1@ INDI$/m);
+            assert.match(data.gedcom, /^0 @F1@ FAM$/m);
+            assert.equal(/^0 @I53@ INDI$/m.test(data.gedcom), radius === 2, 'The grandchild is two steps away');
+            assert.doesNotMatch(html, /PrivateBirthday|PrivateWedding|Unrelated|OtherChat|1964-04-12|1982-06-13/);
+            const svg = html.match(/<div id="life-view">(<svg[\s\S]+?<\/svg>)/)?.[1];
+            assert.ok(svg?.includes('</svg>'), 'The viewer contains the rendered life chart');
+            return { data, svg, title: html.match(/<title>(.*?)<\/title>/)[1], ...(entries && { entries }) };
+        };
+        await withBotApi(async (method, params) => {
+            calls.push({ method, params });
+            if (method === 'getMe') return bot;
+            if (method === 'answerCallbackQuery') return true;
+            if (method === 'getChatMember') return { status: 'administrator' };
+            if (method === 'sendMessage') {
+                const panel = { ...params, message_id: ++serial, chat, from: bot,
+                    reply_to_message: params.reply_parameters && { message_id: params.reply_parameters.message_id, chat } };
+                panels.set(panel.message_id, panel);
+                return panel;
+            }
+            if (method === 'deleteMessage') { panels.delete(params.message_id); return true; }
+            const panel = panels.get(params.message_id);
+            if (!panel) throw new BotApiError('message to edit not found', 400);
+            if (method === 'editMessageMedia') {
+                const error = uploadError;
+                uploadError = undefined;
+                if (error?.code === 429) throw error;
+                delete panel.text;
+                panel.document = params.media.media;
+                panel.caption = params.media.caption;
+                if (error) throw error;
+            }
+            Object.assign(panel, params);
+            return panel;
+        }, async () => {
+            const card = async address => {
+                await submit('/' + address);
+                return [...panels.values()].at(-1);
+            };
+            const quote = text => ({ message_id: ++serial, chat, from, text });
+            for (const [format, xref, radius, route] of [
+                ['html', 'I1', 2, 'address'], ['html', 'I1', 1, 'default'], ['epub', 'I1', 2, 'reply'], ['pdf', 'I1', 2, 'button'],
+                ['html', 'F1', 1, 'button'], ['epub', 'F1', 2, 'address'], ['pdf', 'F1', 2, 'reply'],
+            ]) {
+                const address = xref === 'F1' ? wedding : person;
+                const origin = route === 'button' ? await card(address) : null;
+                if (origin && radius === 2) await tap(origin, '2');
+                const markup = origin && origin.reply_markup;
+                const quoteId = origin && origin.reply_to_message.message_id;
+                const before = [uploads().length, apiCalls('sendMessage').length];
+                const target = origin ? (await tap(origin, format === 'html' ? '🌐' : '🖨️'), origin.message_id)
+                    : route === 'reply' ? await submit(`/${format}${radius}`, quote(address))
+                    : await submit(`/${format}${route === 'default' ? '' : radius} ${address}`);
+                assert.deepEqual([uploads().length, apiCalls('sendMessage').length], before, 'The update must only enqueue the export');
+                assert.equal(pendingTasks.length, 1, `${format} ${route}: ${lastToast()}`);
+                pageDelay = format === 'html' && route === 'address' ? 7500 : 0;
+                const steps = await drain();
+                pageDelay = 0;
+                const stages = steps.flatMap(stagesOf);
+                const model = stages.indexOf('export.viewer.model');
+                const render = stages.indexOf('export.viewer.render');
+                const upload = stages.indexOf('upload');
+                assert.ok(model > 0 && model < render && render < upload, stages.join(', '));
+                assert.ok(steps.every(step => stagesOf(step).length <= 1), 'Each stage gets a separate task budget');
+                if (format === 'epub') {
+                    const pack = stages.indexOf('export.viewer.pack');
+                    assert.ok(render < pack && pack < upload);
+                }
+                assert.ok(steps.every(step => step.pages.length <= 1), 'One successful snapshot page per task');
+                for (const [table, size] of [['indi', people.length], ['fam', families.length], ['chil', children.length], ['edges', pairs.length]]) {
+                    const pages = steps.flatMap(step => step.pages).filter(page => page.table === table);
+                    assert.ok(stages.indexOf(`export.viewer.read.${table}`) >= 0 && stages.lastIndexOf(`export.viewer.read.${table}`) < model);
+                    assert.equal(pages[0]?.after, 0);
+                    assert.deepEqual(pages.flatMap(page => page.rows), Array.from({ length: size }, (_, i) => i + 1), `${table} read once in cursor order`);
+                    for (let i = 1; i < pages.length; i++) assert.equal(pages[i].after, pages[i - 1].rows.at(-1));
+                    assert.ok(pages.every(page => page.limit <= pageCap));
+                }
+                const viewers = steps.filter(step => step.state.phase === 'viewer').map(step => step.state.viewer);
+                assert.ok(viewers.length > 0 && viewers.every(viewer => viewer && JSON.stringify(viewer).length < 2048),
+                    'The durable viewer stores cursors and part references rather than the snapshot');
+                assert.ok(steps.filter(step => stagesOf(step).includes('upload')).every(step => step.state.phase === 'publish'));
+                assert.equal(await settle(steps.at(-1).input), 'done');
+                if (route === 'address' || format === 'pdf' && route === 'button') snapshots.push({ format, xref, stages: Object.fromEntries(stages.map(stage => [stage,
+                    Math.round(Math.max(...steps.filter(step => stagesOf(step).includes(stage)).map(step => step.ms)))])) });
+
+                assert.equal(uploads().length, before[0] + 1);
+                assert.equal(apiCalls('sendMessage').length, before[1] + (origin ? 0 : 1));
+                assert.equal(apiCalls('sendDocument').length, 0);
+                const { params } = uploads().at(-1);
+                const { media: document, caption, type } = params.media;
+                assert.equal(type, 'document');
+                const uploaded = panels.get(params.message_id);
+                assert.equal(uploaded.message_thread_id, thread);
+                if (origin) {
+                    assert.equal(params.message_id, target);
+                    assert.deepEqual(params.reply_markup, markup);
+                    assert.equal(uploaded.reply_to_message.message_id, quoteId);
+                } else {
+                    assert.deepEqual(uploaded.reply_parameters, { message_id: target, allow_sending_without_reply: true });
+                    assert.deepEqual(params.reply_markup, { inline_keyboard: [] });
+                }
+                const old = await legacy(format, xref, radius);
+                assert.equal(caption, old.caption);
+                assert.match(caption, new RegExp(`^${radius} `));
+                assert.equal(document.filename, old.document.filename);
+                assert.equal(document.type, old.document.type);
+                assert.ok(document.filename.endsWith('.' + format));
+                if (format === 'pdf') {
+                    const actual = decodePdf(document.bytes);
+                    assert.deepEqual(actual, decodePdf(old.document.bytes));
+                    assert.ok(actual.pages.length > 1, 'The comparison exercises multipage output');
+                    const annotations = actual.pages.flatMap(page => page.annotations);
+                    assert.ok(annotations.some(row => row.title.startsWith(root.name) && row.text.includes(kids[0].name)));
+                    assert.doesNotMatch(JSON.stringify(annotations), /PrivateBirthday|PrivateWedding|Unrelated|OtherChat|1964-04-12|1982-06-13/);
+                } else {
+                    const heroXref = xref === 'F1' ? root.xref : xref;
+                    assert.deepEqual(decodeViewer(document.bytes, format, radius, heroXref), decodeViewer(old.document.bytes, format, radius, heroXref));
+                }
+                await assertClean();
+            }
+
+            const before = uploads().length;
+            const cancel = await submit(`/epub2 ${person}`);
+            const read = await reach(step => step.next.viewer?.stage === 'model');
+            const cancelPanel = filePanel(cancel);
+            assert.ok(cancelPanel && (await partsOf(read.input)).length > 0);
+            await tap(cancelPanel, '❌', { ...from, id: 9 });
+            assert.equal(lastToast(), 'Только инициатор операции');
+            await tap(cancelPanel, '❌');
+            assert.match(lastToast(), /отменена/);
+            assert.ok((await drain()).every(step => !step.pages.length && !stagesOf(step).length));
+            assert.equal(await settle(read.input), 'cancelled');
+            assert.equal(uploads().length, before);
+            await assertClean();
+
+            await submit(`/pdf2 ${person}`);
+            await reach(step => step.pages.length > 0);
+            let lost;
+            const abandoned = pendingTasks.shift();
+            await withTaskQueue((name, input) => {
+                assert.equal(name, 'exportFiles');
+                lost = input;
+                throw new Error('Continuation lost before enqueue');
+            }, () => invoke(abandoned));
+            assert.equal(lost.step, abandoned.step + 1);
+            const missing = await rowOf(lost);
+            assert.equal(JSON.parse(missing.progress).lifecycle, 'queued');
+            assert.ok((await partsOf(lost)).length > 0);
+            assert.deepEqual(pendingTasks, []);
+            assert.deepEqual((await invoke(abandoned)).pages, []);
+
+            await submit(`/html2 ${person}`);
+            const live = (await reach(step => step.pages.length > 0)).input;
+            const parts = await partsOf(live);
+            const liveRow = await rowOf(live);
+            // Keep the newer reader alive across the abandoned continuation's expiry.
+            await db.update(gedExportJob).set({ expires: missing.expires + 60000 }).where(eq(gedExportJob.key, liveRow.key)).run();
+            await advanceWatchdog(missing.expires);
+            assert.equal((await stateOf(lost)).lifecycle, 'failed');
+            assert.deepEqual(await partsOf(lost), []);
+            assert.ok(parts.length > 0);
+            assert.deepEqual(await partsOf(live), parts);
+            assert.ok(apiCalls('sendMessage').some(call => /Выгрузка прервана/.test(call.params.text)));
+            assert.deepEqual((await invoke(lost)).pages, [], 'Expired snapshots cannot resume');
+            await drain();
+            assert.equal(uploads().length, before + 1);
+            await assertClean();
+
+            const staleStart = await submit(`/html2 ${person}`);
+            await reach(step => step.pages.length > 0);
+            const late = pendingTasks.shift();
+            const entering = Promise.withResolvers(), unblock = Promise.withResolvers();
+            beforePart = () => { entering.resolve(); return unblock.promise; };
+            const write = invoke(late);
+            await Promise.race([entering.promise, write.then(() => assert.fail('Expected a staged part write'))]);
+            try { await tap(filePanel(staleStart), '❌'); }
+            finally { unblock.resolve(); await write; }
+            await drain();
+            assert.equal(lateRows, 0, 'A write already in flight cannot outlive cancellation');
+            assert.equal(await settle(late), 'cancelled');
+            assert.equal(uploads().length, before + 1, 'The cancelled in-flight write did not upload');
+            await assertClean();
+
+            await submit(`/pdf2 ${person}`);
+            await reach(step => step.next.phase === 'viewer');
+            const firstRead = pendingTasks.shift();
+            pageDelay = 8000;
+            let partial;
+            try {
+                partial = await withTaskQueue((name, input) => {
+                    assert.equal(name, 'exportFiles');
+                    pendingTasks.push(input);
+                    throw new Error('Continuation accepted, but queue response was lost');
+                }, () => invoke(firstRead));
+            } finally { pageDelay = 0; }
+            assert.ok(partial.pages[0].rows.length > 1, 'The mock returned more rows than the task can save');
+            assert.equal(partial.next.viewer.cursor, partial.pages[0].rows[0], 'The task checkpoints its completed page prefix near the deadline');
+            assert.equal(pendingTasks.length, 1);
+            assert.equal((await next()).pages[0].after, partial.next.viewer.cursor, 'An accepted continuation resumes even if its queue reply was lost');
+            assert.deepEqual((await invoke(firstRead)).pages, []);
+            await reach(step => step.next.phase === 'publish');
+            const uploadInput = pendingTasks[0];
+            uploadError = new Error('Lost upload response after Telegram applied the edit');
+            await drain();
+            assert.equal(uploads().length, before + 2, 'An ambiguous acknowledgement is not retried');
+            assert.equal(await settle(uploadInput), 'failed');
+            const uploaded = panels.get(uploads().at(-1).params.message_id);
+            assert.ok(uploaded.document?.filename.endsWith('.pdf'));
+            assert.ok(apiCalls('sendMessage').some(call => /Не удалось подтвердить публикацию/.test(call.params.text)
+                && call.params.reply_parameters?.message_id === uploaded.message_id && call.params.message_thread_id === thread));
+            await assertClean();
+
+            await submit(`/epub2 ${person}`);
+            await reach(step => step.next.phase === 'publish');
+            uploadError = new BotApiError('Too many requests', 429, { retry_after: 11 });
+            await next();
+            assert.equal(delayed.at(-1), 11);
+            assert.equal(pendingTasks.length, 1);
+            assert.equal(uploads().length, before + 3);
+            const retry = pendingTasks[0];
+            await invoke(retry);
+            assert.equal(uploads().length, before + 3, 'A confirmed 429 retry waits until notBefore');
+            clockOffset = 11000;
+            assert.deepEqual((await next()).pages, []);
+            clockOffset = 0;
+            assert.equal(uploads().length, before + 4);
+            assert.deepEqual(uploads().at(-1).params.media.media, uploads().at(-2).params.media.media);
+            assert.equal(await settle(retry), 'done');
+            await assertClean();
+        });
+        console.log('viewer-relay-ms ' + JSON.stringify(snapshots));
+    } else if (jubileeCards) {
         const { indi, edges, fam, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
         const { eq } = await import('./sdk-mock/db.js');
         const root = 'Анна & 1950-01-07', bot = { id: 999, is_bot: true };
@@ -1876,6 +2310,15 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('built tgcloud relays focused HTML, EPUB and PDF export across durable tasks', t => {
+        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-viewer-relay-'));
+        t.after(() => rmSync(dir, { recursive: true, force: true }));
+        const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--viewer-relay'], {
+            cwd: repo, encoding: 'utf8', timeout: 60000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+        });
+        t.diagnostic(out.split('\n').find(line => line.startsWith('viewer-relay-ms ')));
+    });
+
     test('built tgcloud returns jubilee cards for resolved events and preserves their controls', t => {
         const temp = mkdtempSync(join(tmpdir(), 'lr-tgcloud-jubilee-'));
         t.after(() => rmSync(temp, { recursive: true, force: true }));

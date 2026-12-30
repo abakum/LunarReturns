@@ -3,7 +3,7 @@ const { createAnnotationRows } = require('./annotations.cjs');
 const { parseGedcom } = require('./parse.cjs');
 const { approxOut, chatPersonKey } = require('./text.cjs');
 
-function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = false, model = null, progress, privacy) {
+function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = false, model = null, progress, privacy, check) {
     const ids = new Set([...gedcom.matchAll(/^0 @([^\r\n@]+)@ INDI\r?$/gm)].map(m => m[1]));
     const destinations = new Set(ids);
     for (const { r, bar } of model?.annotationRegions ?? []) {
@@ -11,7 +11,7 @@ function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = f
         ids.add(r.xref);
         if (bar) destinations.add(r.xref);
     }
-    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy);
+    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy, check);
     const people = snapshot[0].filter(p => ids.has(p.key));
     return Object.fromEntries(people.map(({ key }, i) => {
         const rows = rowsOf(key).map(({ xref, ...row }) => destinations.has(xref) ? { ...row, xref } : row);
@@ -20,20 +20,29 @@ function viewerAnnotations(gedcom, snapshot, pairs = [], spouses = [], chain = f
     }));
 }
 
-function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [], privacy } = {}) {
-    const escape = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function viewerRenderInputs(gedcom, snapshot, privacy, barXrefs = []) {
     const { indis = [], fams = [] } = parseGedcom(gedcom) ?? {};
     const births = Object.fromEntries(indis
         .filter(p => p.birt?.date).map(p => [p.__xref, privacy?.hiddenBirth(p.__xref) ?? approxOut(p.birt.date, p.birt.abt)]));
     const undatedDeaths = indis.filter(p => p.deat?.yes && !p.deat.date).map(p => p.__xref);
     const hiddenMarriages = privacy ? Object.fromEntries(fams.filter(f => f.marr?.date && privacy.hiddenMarriage(f.__xref))
         .map(f => [f.__xref, f.marr.date.slice(0, 4)])) : undefined;
-    const ids = new Set([...indis.map(p => p.__xref), ...(svg ? barXrefs : [])]);
+    const treeXrefs = indis.map(p => p.__xref);
+    const ids = new Set([...treeXrefs, ...barXrefs]);
     const keys = snapshot ? Object.fromEntries(snapshot[0].filter(p => ids.has(p.key)).flatMap(p => {
         if (privacy?.person(p.key)) return [];
         const key = chatPersonKey(p.name, p.d, p.abt);
         return key ? [[p.key, key]] : [];
     })) : null;
+    return { births, undatedDeaths, hiddenMarriages, keys, treeXrefs };
+}
+
+function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, notice, snapshot, barXrefs = [], privacy, inputs } = {}) {
+    const escape = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+    const { births, undatedDeaths, hiddenMarriages, keys: candidates, treeXrefs } = inputs
+        ?? viewerRenderInputs(gedcom, snapshot, privacy, barXrefs);
+    const ids = new Set([...treeXrefs, ...(svg ? barXrefs : [])]);
+    const keys = candidates && Object.fromEntries(Object.entries(candidates).filter(([xref]) => ids.has(xref)));
     const data = JSON.stringify({ gedcom, heroXref, annotations, births, keys, hiddenMarriages,
         undatedDeaths: undatedDeaths.length ? undatedDeaths : undefined }).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     const scrollbar = (id, orientation, controls, label) => `<div id="${id}" class="viewer-scroll" role="scrollbar" aria-label="${label}" aria-orientation="${orientation}" aria-controls="${controls}" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" tabindex="0" hidden="hidden"><div class="scroll-thumb"></div></div>`;
@@ -71,4 +80,4 @@ function viewerHtml(gedcom, title, heroXref = null, annotations = {}, { svg, not
  <script id="tree-data" type="application/json">${data}</script><script>${script}</script></body></html>`;
 }
 
-module.exports = { viewerHtml, viewerAnnotations };
+module.exports = { viewerHtml, viewerAnnotations, viewerRenderInputs };

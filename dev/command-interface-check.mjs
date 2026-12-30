@@ -557,7 +557,7 @@ for (const platform of Object.keys(platforms)) {
             && (row.params.event_data ?? row.params.text)?.trim()).length, 3);
     });
 
-    if (platform === 'tg') test('tg: slash menu publishes all seven exports and replaces the final attachment with Bell', async t => {
+    if (platform === 'tg') test('tg: slash menu publishes all seven exports and keeps the final attachment with Bell', async t => {
         const { trace, sent } = await run(t, platform,
             '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n/4 5\n/4 6\n/4 7\n/4 8\n');
         const panel = sent('Отправьте событие');
@@ -569,11 +569,10 @@ for (const platform of Object.keys(platforms)) {
         assert.equal(Buffer.from(files[4].base64, 'base64').subarray(0, 2).toString(), 'PK');
         assert.equal(Buffer.from(files[5].base64, 'base64').subarray(0, 4).toString(), '%PDF');
         assert.deepEqual(trace.filter(row => row.method === 'answerCallbackQuery').map(row => row.params.text), Array(7).fill('Готовлю выгрузку…'));
-        const send = trace.findIndex(row => row.method === 'sendMessage' && row.params.reply_markup?.inline_keyboard && /Анна/.test(row.params.text)
-            && /Борис/.test(row.params.text) && !row.params.text.startsWith('Отправьте событие'));
-        const deletion = trace.findIndex(row => row.method === 'deleteMessage' && row.params.message_id === panel.message_id);
-        assert.ok(send > 0 && deletion > send);
-        assert.equal(trace[send].params.reply_parameters, undefined);
-        assert.deepEqual(trace[send].params.reply_markup, files[0].params.reply_markup);
+        const result = trace.findLast(row => row.method === 'editMessageCaption' && /Анна/.test(row.params.caption) && /Борис/.test(row.params.caption));
+        assert.ok(result);
+        assert.equal(result.params.message_id, panel.message_id);
+        assert.deepEqual(result.params.reply_markup, files[0].params.reply_markup);
+        assert.ok(!trace.slice(trace.indexOf(files.at(-1)) + 1).some(row => ['sendMessage', 'deleteMessage', 'editMessageMedia'].includes(row.method)));
     });
 }

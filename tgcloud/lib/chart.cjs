@@ -24,9 +24,9 @@ const {LIFESPAN_YEARS, DEAT_Y_ABT} = require('./event-time.cjs');
 
 // Called after adapter additions (including anchored dateless spouses).
 // The label cache belongs to this render and is reused by chartModel.
-function chartRows(rows, rel) {
+function chartRows(rows, rel, check) {
     if (!rel || !rel.hero || !rel.range) return rows;
-    const candidates = new Set(focusKeys(rel.pairs, rel.hero, rel.range));
+    const candidates = new Set(focusKeys(rel.pairs, rel.hero, rel.range, undefined, check));
     const blood = new Set(candidates);
     for (const [a, b] of rel.spouses) {
         if (blood.has(a)) candidates.add(b);
@@ -37,11 +37,12 @@ function chartRows(rows, rel) {
         const key = r.k ?? r.name + " " + r.birth;
         if (key === rel.hero) return true;
         if (!candidates.has(key)) return false;
+        check?.();
         const label = kinLabel(rel.pairs, rel.spouses, k => rel.sex[k] ?? null,
-            rel.hero, key, rel.range, rel.fynny);
+            rel.hero, key, rel.range, rel.fynny, check);
         rel.labels.set(key, label);
         const chain = (rel.fynny ?? fynny) ? label : kinLabel(rel.pairs, rel.spouses, k => rel.sex[k] ?? null,
-            rel.hero, key, rel.range, true);
+            rel.hero, key, rel.range, true, check);
         return !!chain && chain.trim().split(/\s+/).length <= rel.range;
     });
 }
@@ -222,7 +223,7 @@ function chartDiagnostics(rows, links, font = null) {
 }
 
 function chartModel(title, rows, links, rel = null, marriages = null,
-    glyphs = fontGlyphs(parseTtf(chartFont()))) {
+    glyphs = fontGlyphs(parseTtf(chartFont())), check) {
     if (!rows.length) throw new Error("chart: персоны пусты");
     const year = d => Number(String(d).slice(0, 4));
     // бездатные (birth null): год — якорь от ДР супруга (левая колонка пустая,
@@ -262,10 +263,12 @@ function chartModel(title, rows, links, rel = null, marriages = null,
     // диапазона) — подпись «Год»; бездатным год неизвестен, у фиктивных ДР
     // (abt >= 15: EST — от супруга или сдвинутый дубль) год тоже не печатается
     const kin = rel && rel.hero
-        ? new Map(people.map(p =>
-            [p.key, rel.labels?.has(p.key) ? rel.labels.get(p.key)
+        ? new Map(people.map(p => {
+            check?.();
+            return [p.key, rel.labels?.has(p.key) ? rel.labels.get(p.key)
                 : p.key === rel.hero && rel.range ? ""
-                : kinLabel(rel.pairs || [], rel.spouses || [], k2 => (rel.sex || {})[k2] ?? null, rel.hero, p.key, rel.range || undefined, rel.fynny)]))
+                : kinLabel(rel.pairs || [], rel.spouses || [], k2 => (rel.sex || {})[k2] ?? null, rel.hero, p.key, rel.range || undefined, rel.fynny, check)];
+        }))
         : null;
     if (kin && rel.range) kin.set(rel.hero, rangeLevel(rel.range));
     people.forEach((p, i) => {
@@ -383,7 +386,10 @@ function chartModel(title, rows, links, rel = null, marriages = null,
     // сетка-декады и подписи оси X (от первой декады — ниже некруглого xMin — xMin может
     // уйти в прошлое на некруглое число лет ради места под имена)
     const ticks = [];
-    for (let x = Math.ceil(xMin / 10) * 10; x < xMax; x += 10) ticks.push(x);
+    for (let x = Math.ceil(xMin / 10) * 10; x < xMax; x += 10) {
+        check?.();
+        ticks.push(x);
+    }
     // Prefer the final year when its label would overlap the preceding decade.
     if (xS(xMax) - xS(ticks.at(-1)) < 14) ticks.pop();
     ticks.push(xMax);
@@ -581,7 +587,7 @@ function fileBaseOf(head) {
 
 // диаграмма → PDF (строка latin1, байт на символ): страницы A4 landscape
 // режут единое полотно чарта на горизонтальные полосы (Form XObject + клип)
-function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, annotationText = null, metadata = {}, model = null) {
+function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, annotationText = null, metadata = {}, model = null, check) {
     const f = parseTtf(fontBytes);
     const glyphs = fontGlyphs(f);
     const m = model ?? chartModel(title, rows, links, rel, marriages, glyphs);
@@ -591,6 +597,7 @@ function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, a
     // двойной флип в Tm оставляет его прямым)
     const chartOps = [], axisOps = [];
     for (const d of m.draws) {
+        check?.();
         const axis = d.k === "text" && d.y >= m.H - 42
             || d.k === "line" && d.y1 >= m.H - 42;
         const ops = axis ? axisOps : chartOps;
@@ -682,7 +689,14 @@ function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, a
     };
     let lastObj = axisObj;
     const extra = [];
-    const add = body => { const id = ++lastObj; extra.push([id, body]); return id; };
+    let extraBytes = 0;
+    const add = body => {
+        extraBytes += body.length;
+        check?.(extraBytes);
+        const id = ++lastObj;
+        extra.push([id, body]);
+        return id;
+    };
     const texts = new Map();
     const annotations = Array.from({ length: pages }, () => []);
     if (annotationText) {
@@ -690,6 +704,7 @@ function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, a
         const normal = add("<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >> /Length 0 >>\nstream\n\nendstream");
         const textOf = new Map();
         for (const p of m.annotationRegions) {
+            check?.();
             if (!textOf.has(p.r)) textOf.set(p.r, annotationText(p.r));
             const text = textOf.get(p.r);
             if (!text) continue;
@@ -721,6 +736,7 @@ function chartPdf(title, rows, links, fontBytes, rel = null, marriages = null, a
         }
     }
     for (let i = 0; i < pages; i++) {
+        check?.();
         const band = bands[i + 1] - bands[i];        // высота полосы, единицы чарта
         const axisY = i === pages - 1 ? Math.max(bottomMargin, PAGE_H - s * (band + footer)) : bottomMargin;
         obj(3 + 2 * i, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + PAGE_W + " " + PAGE_H + "]"

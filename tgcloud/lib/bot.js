@@ -13,9 +13,9 @@ import { findShownRecord, GEDCOM_BACKUP_NAME, REPLY_TARGET_ERROR } from './text.
 import { graftError } from './flat.cjs';
 import { localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } from './event-time.cjs';
 import { weddingEvent } from './event-query.cjs';
-import { viewerAnnotations } from './viewer.cjs';
+import { viewerAnnotations, viewerRenderInputs } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
-import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart } from './epub.cjs';
+import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart, chartBarXrefs } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
 import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, packToCsv, trimImport } from './parse.cjs';
 import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, gedcomBacklinks, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
@@ -1340,7 +1340,7 @@ export async function gedcomText(...args) {
     return records.join('\n');
 }
 
-async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace, rows) {
+async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.snapshot, trace, rows, check) {
     const MON = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
     const gdate = d => { const [y, mo, dd] = d.split("-").map(Number); return dd + " " + MON[mo - 1] + " " + y; };
     // хвост-метка заглушки «Имя ~xref» живёт в БД для уникальности ключей
@@ -1406,6 +1406,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
     const families = source?.families ?? (await famRowsOf(chatId)).sort((a, b) => a.id - b.id);
     await trace?.(`build persons=${people.length} families=${families.length} children=${children.length}`);
     for (const f of families) {
+        check?.();
         const par = [], chd = [], stubs = [], kstubs = [];
         const stubOfX = x => {
             if (xrefs) return stubInfo.get(x) || null;
@@ -1454,7 +1455,7 @@ async function* gedcomRecords(chatId, keys, privacy = null, snapshot = keys?.sna
     // FAM независимо от порядка вставки (см. famsByGenerations)
     const famsOrd = famsByGenerations(fams,
         f => [...f.par.map(p => p.x), ...f.stubs.map(s => s.xref)],
-        f => [...f.chd.map(c => c.x), ...f.kstubs.map(s => s.xref)]);
+        f => [...f.chd.map(c => c.x), ...f.kstubs.map(s => s.xref)], check);
     for (let i = 0; i < fams.length; i++) fams[i] = famsOrd[i];
     // заглушки-INDI и FAM печатаются собственными xref'ами БД (уникальны
     // по построению): round-trip .ged → .ged сохраняет xref'ы, а значит
@@ -1566,7 +1567,7 @@ export async function flatRows(chatId, trace) {
     return flatRowsFrom({ people: rows, children: childRows, families: familyRows });
 }
 
-export function flatRowsFrom(source) {
+export function flatRowsFrom(source, check) {
     const { people: rows, children: childRows, families: familyRows } = source;
     const persons = rows.map(r => ({
         key: r.xref, id: r.id, name: r.name, sex: r.sex || null,
@@ -1601,7 +1602,7 @@ export function flatRowsFrom(source) {
     // (см. famsByGenerations) — familyOf (первая семья ребёнка), «mine»
     // (порядок браков) и famsDone не зависят от порядка вставки семей
     const famsOrd = famsByGenerations(fams,
-        f => [f.hKey, f.wKey].filter(k => k != null), f => f.children);
+        f => [f.hKey, f.wKey].filter(k => k != null), f => f.children, check);
     for (let i = 0; i < fams.length; i++) fams[i] = famsOrd[i];
     const snapshot = [persons, fams];
     exportRows.set(snapshot, source);
@@ -1761,7 +1762,7 @@ export async function chartFor(chatId, keys, title, heroKey = null, range = null
 }
 
 async function prepareChart(chatId, keys, title, heroKey, range, diagnose = false, fynnySetting,
-    { snapshot = keys?.snapshot, privacy, heroXref, graph } = {}) {
+    { snapshot = keys?.snapshot, privacy, heroXref, graph, check } = {}) {
     snapshot ??= await flatRows(chatId);
     const pairs = graph?.pairs ?? await linkPairs(chatId);
     const familyViews = graph?.families ?? await famList(chatId, snapshot);
@@ -1769,7 +1770,7 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
     if (Array.isArray(keys?.xrefs)) {
         const fynny = fynnySetting ?? (await getSettings(chatId)).fynny;
         return prepareXrefChart(snapshot, pairs, spousePairs, keys.xrefs,
-            title, keys.heroXref, range, fynny, privacy);
+            title, keys.heroXref, range, fynny, privacy, check);
     }
     const xOf = new Map(snapshot[0].filter(p => p.d != null).map(p => [p.name + " " + p.d, p.key]));
     const hasKeys = Array.isArray(keys) && keys.length > 0;
@@ -1844,7 +1845,7 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
             ...rows.filter(r => r.k).map(r => [r.k, r.sex])]),
     } : null;
     if (diagnose) return chartDiagnostics(rows, links, chartFont());
-    rows = chartRows(rows, rel);
+    rows = chartRows(rows, rel, check);
     checkChartLimit(rows.length);
     const visible = new Set(rows.map(r => r.k ?? r.name + " " + r.birth));
     for (const k of keySet) if (!visible.has(k)) keySet.delete(k);
@@ -1861,6 +1862,7 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
     const marriages = [];           // свадьбы с датой: { fam: [ключ, ключ], year };
                                     // один супруг в чарте — fam: [ключ] (зарубка)
     for (const f of familyViews) {
+        check?.();
         const ps = f.parents.filter(p => keySet.has(p));
         const sk = famStubKey.get(f.xref) || null;
         const pair = ps.length === 2 ? ps.map(ckey)
@@ -1885,12 +1887,16 @@ async function prepareChart(chatId, keys, title, heroKey, range, diagnose = fals
         rows = rows.map(r => privacy.row(r));
         for (const p of phantoms) for (const child of p.children) child.r = privacy.row(child.r);
     }
-    const model = chartModel(title, rows, links, { ...rel, phantoms }, marriages);
-    return { model, persons: rows.length, async renderPdf() {
+    const model = chartModel(title, rows, links, { ...rel, phantoms }, marriages, undefined, check);
+    const pdfInputs = async () => {
         const annotationText = createPdfAnnotationText(snapshot, pairs, spousePairs,
-            rel?.fynny ?? fynnySetting ?? (await getSettings(chatId)).fynny, privacy);
+            rel?.fynny ?? fynnySetting ?? (await getSettings(chatId)).fynny, privacy, check);
         const xref = heroXref ?? xOf.get(heroKey);
         const metadata = pdfPersonMetadata(snapshot, privacy ? privacy.key(heroKey, xref) : heroKey, xref, range);
+        return { annotationText, metadata };
+    };
+    return { model, persons: rows.length, pdfInputs, async renderPdf() {
+        const { annotationText, metadata } = await pdfInputs();
         return chartPdf(title, rows, links, chartFont(), rel, marriages, annotationText, metadata, model);
     } };
 }
@@ -1998,10 +2004,115 @@ const exportChart = (chatId, head, heroKey, radius, s, options) => epubChart(asy
     // PDF and SVG use the same chart candidates; viewer GEDCOM uses the list keys.
     const [pairs, families] = await Promise.all([options.pairs ?? linkPairs(chatId), famList(chatId, options.snapshot)]);
     const spouses = families.filter(f => f.parents.length === 2).map(f => f.parents);
-    const keys = options.selector ?? (heroKey ? focusKeys(pairs, heroKey, radius, spouses) : undefined);
+    options.check?.();
+    const keys = options.selector ?? (heroKey ? focusKeys(pairs, heroKey, radius, spouses, options.check) : undefined);
     options.graph = { pairs, families, spouses };
     return prepareChart(chatId, keys, head.replace(/^\d\s+/, ''), heroKey, radius, false, s.fynny, options);
 });
+
+// Focused cloud stages leave time for the caller to persist or relay the artifact.
+// Memory and geometry bounds also cover dense families and large notes, not just bars.
+const focusedViewerMaxSize = 8 * 1024 * 1024;
+function focusedViewerCheck(format, deadline) {
+    const end = Math.min(deadline ?? Infinity, Date.now() + 5000);
+    return (size = 0) => {
+        if (size > focusedViewerMaxSize || Date.now() >= end) throw new RangeError(
+            `${format.toUpperCase()}: лимит объёма обработки. Выберите меньший фрагмент.`);
+    };
+}
+
+export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey, heroXref,
+    radius = parseInt(head, 10) || 1 }, settings, source, deadline) {
+    const check = focusedViewerCheck(format, deadline);
+    check();
+    if (!Array.isArray(source?.people) || !Array.isArray(source.children) || !Array.isArray(source.families) || !Array.isArray(source.edges))
+        throw new Error('Export snapshot is missing.');
+    const s = { ...settings, fynny: settings.fynny ?? fynny };
+    const snapshot = flatRowsFrom(source, check);
+    const privacy = s.hide ? exportPrivacy(snapshot) : null;
+    const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
+    const selector = Array.isArray(keys?.xrefs) ? keys : null;
+    const options = { snapshot, privacy, selector, heroXref, pairs: source.edges.map(l => [l.parent, l.child]), check };
+    const isPdf = format === 'pdf';
+    let gedcom;
+    if (!isPdf) {
+        let size = 0;
+        const records = [];
+        for await (const record of gedcomRecords(chatId, keys, privacy, snapshot, undefined, source, check)) {
+            size += record.length + 1;
+            check(size);
+            records.push(record);
+        }
+        gedcom = records.join('\n');
+        checkEpubLimit(gedcom, format.toUpperCase());
+    }
+    const chart = await exportChart(chatId, title, heroKey, radius, s, options);
+    check();
+    if (isPdf && chart.error) throw chart.error;
+    const { model, notice } = chart;
+    if (model) {
+        // The renderer needs only heading fields, not the original chart keys or private dates.
+        for (const region of model.annotationRegions) {
+            const { xref, name, birth, displayBirth, hiddenBirth, abt, h, m, hideDate } = region.r;
+            region.r = { xref, name, birth: hideDate ? displayBirth : birth, displayBirth, hiddenBirth, abt, h, m, hideDate };
+        }
+        if (model.draws.length + model.annotationRegions.length > 60000) check(Infinity);
+    }
+    if (isPdf) {
+        const { annotationText, metadata } = await chart.pdfInputs();
+        const texts = new Map();
+        let size = 0;
+        for (const { r } of model.annotationRegions) {
+            if (!r.xref || texts.has(r.xref)) continue;
+            const text = annotationText(r);
+            size += text.length;
+            check(size);
+            texts.set(r.xref, text);
+        }
+        return { title, name: fileBaseOf(title) + '.pdf', type: 'application/pdf', model, metadata,
+            annotations: Object.fromEntries(texts) };
+    }
+    const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
+    const base = selector ? fileBaseOf(focusHead(publicKey, radius)) : epubBase(publicKey, radius);
+    const anchor = selector?.heroXref ?? heroXref;
+    const { pairs, spouses } = options.graph;
+    const annotations = viewerAnnotations(gedcom, snapshot, pairs, spouses, s.fynny, model, undefined, privacy, check);
+    check(gedcom.length + JSON.stringify(annotations).length);
+    const inputs = viewerRenderInputs(gedcom, snapshot, privacy, chartBarXrefs(model));
+    check();
+    return { title, name: base + '.' + format, type: format === 'html' ? 'text/html' : EPUB_TYPE,
+        base, gedcom, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs };
+}
+
+export function renderFocusedViewer(format, artifact, deadline) {
+    const check = focusedViewerCheck(format, deadline);
+    check();
+    if (format !== 'pdf') {
+        const { gedcom, base, heroXref, annotations, chart, inputs } = artifact;
+        const html = viewerWithChart(gedcom, base, heroXref, annotations, { chart, inputs });
+        check(html.length);
+        return html;
+    }
+    const { model, annotations, metadata } = artifact;
+    const pdf = chartPdf(model.title, null, null, chartFont(), null, null,
+        r => r.xref ? annotations[r.xref] ?? '' : '', metadata, model, check);
+    check(pdf.length);
+    const bytes = new Uint8Array(pdf.length);
+    for (let i = 0; i < pdf.length; i++) {
+        if (i % 16384 === 0) check();
+        bytes[i] = pdf.charCodeAt(i);
+    }
+    check();
+    return bytes;
+}
+
+export function packFocusedEpub({ gedcom, base, heroXref, publicKey, radius }, html, deadline) {
+    const check = focusedViewerCheck('epub', deadline);
+    check(html.length);
+    const epub = viewerEpub(gedcom, base, heroXref, undefined, { heroKey: publicKey, radius, html, check });
+    check(epub.length);
+    return epub;
+}
 
 async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { snapshot, privacy, selector, graph }, file = (...args) => new InputFile(...args)) {
     const title = selector ? fileBaseOf(focusHead(heroKey, radius)) : epubBase(heroKey, radius);

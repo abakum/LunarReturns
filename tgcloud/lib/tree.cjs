@@ -37,7 +37,7 @@ function focusDepth(pairs, spousePairs, key, maxRadius = 5) {
 // Супруги доклеиваются отдельно (focusWithSpouses). pairs — [[parent, child]].
 // Each blood segment ascends first, then descends, never ascending again.
 // Optional spousePairs starts a new segment after an explicit marriage.
-function focusKeys(pairs, key, radius, spousePairs = []) {
+function focusKeys(pairs, key, radius, spousePairs = [], check) {
     const kidsOf = new Map(), parentsOf = new Map();
     const spousesOf = new Map();
     for (const [a, b] of spousePairs) {
@@ -56,6 +56,7 @@ function focusKeys(pairs, key, radius, spousePairs = []) {
     const dominated = (arr, u, d, s) => arr.some(v => v[0] <= u && v[1] <= d && v[2] <= s);
     const queue = [[key, 0, 0, 0]];
     while (queue.length) {
+        check?.();
         const [k, u, d, s] = queue.pop();
         const step = (adj, nu, nd, ns = s) => {
             if (nu > radius || nd > radius) return;
@@ -180,10 +181,10 @@ function focusWithSpouses(keys, spousePairs) {
 // (супруг героя «муж/жена» — всегда; «жена брата» — с 2️⃣…);
 // 5-й радиус — обычный, как остальные (слова ≤ 5; «показать всех» снято).
 // Дословная копия — tgcloud/lib/bot.js.
-function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels) {
+function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels, check) {
     const core = new Set(levels
         ? focusGraphKeys(pairs, [], key, radius)
-        : focusKeys(pairs, key, radius));
+        : focusKeys(pairs, key, radius, undefined, check));
     const keys = [...new Set([
         ...core,
         ...spousePairs.flatMap(([a, b]) => [
@@ -194,7 +195,7 @@ function focusListKeys(pairs, spousePairs, key, radius, sexOf, levels) {
     // бюджет браковых шагов kinLabel = radius (цепочки длиннее радиуса
     // всё равно отфильтруются); пустой ярлык — исключён (не «1 слово»)
     return keys.filter(s => s === key
-        || (l => l && l.trim().split(/\s+/).length <= radius)(kinLabel(pairs, spousePairs, sexOf, key, s, radius, true)));
+        || (l => l && l.trim().split(/\s+/).length <= radius)(kinLabel(pairs, spousePairs, sexOf, key, s, radius, true, check)));
 }
 
 // список событий по множеству фокуса с ярлыками родства (kinLabel):
@@ -459,13 +460,14 @@ function eventListPrefix(mmdd, budget = 4000, render = eventListLine) {
 // (upload/GK.ged), и тогда визит-порядок корней в flatTreeText работает лишь
 // как страховка. Связь: семья g, где половина f — ребёнок, идёт перед f;
 // сторонние семьи и циклы — в прежнем порядке (стабильно).
-function famsByGenerations(fams, halvesOf, kidsOf) {
+function famsByGenerations(fams, halvesOf, kidsOf, check) {
     const familiesOfChild = new Map();
     for (const f of fams) for (const child of kidsOf(f)) {
         if (!familiesOfChild.has(child)) familiesOfChild.set(child, new Set());
         familiesOfChild.get(child).add(f);
     }
     const parents = new Map(fams.map(f => {
+        check?.();
         const dependencies = new Set();
         for (const half of halvesOf(f)) for (const parent of familiesOfChild.get(half) ?? []) {
             if (parent !== f) dependencies.add(parent);
@@ -474,6 +476,7 @@ function famsByGenerations(fams, halvesOf, kidsOf) {
     }));
     const done = new Set(), out = [];
     while (out.length < fams.length) {
+        check?.();
         let step = false;
         for (const f of fams)
             if (!done.has(f) && parents.get(f).every(g => done.has(g))) {

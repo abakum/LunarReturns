@@ -19,15 +19,17 @@ export function writeExportPart({ key, kind, seq, content, owner }) {
     { ...owner.args, ':partKey': key, ':partKind': kind, ':partSeq': seq, ':partContent': content, ':partExpires': Date.now() + 3600000 });
 }
 
-const sources = {
+export const treeExportSources = {
     people: ['indi', 'id xref name birtD birtH birtM srcH srcM birtAbt deatAbt deatD deatH deatM dsrcH dsrcM sex plac deatPlac note'],
     children: ['chil', 'id fam indi adopted'],
     families: ['fam', 'id xref husb wife marrD marrPlac divD divPlac marrAbt divAbt note'],
+    edges: ['edges', 'id parent child'],
 };
 
 export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', includeEdges = false, beforePage) {
     const rows = {};
-    for (const [kind, [table, fields]] of Object.entries(includeEdges ? { ...sources, edges: ['edges', 'id parent child'] } : sources)) {
+    for (const [kind, [table, fields]] of Object.entries(treeExportSources)) {
+        if (kind === 'edges' && !includeEdges) continue;
         const list = rows[kind] = [];
         for await (const page of readTreePages(chatId, deadline, table, fields, { journal, stage, beforePage })) list.push(...page);
     }

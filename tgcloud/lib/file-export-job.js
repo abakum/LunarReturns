@@ -16,6 +16,7 @@ import { streamBell } from './event-stream.js';
 import { addressedEvents, eventAt, eventForFocusCard, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
 import { importBlocksEdit } from './import-task-state.js';
 import { telegramCaption } from './text.cjs';
+import { advanceViewer } from './viewer-relay.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
 const task = 'exportFiles';
@@ -36,7 +37,10 @@ function payloadOf(kind, source, format, origin) {
         ({ chat, from, sender_chat, message_id, message_thread_id, date, text, entities, caption, caption_entities, reply_markup });
     const payload = take(message);
     if (kind === 'message') {
-        if (message.reply_to_message) payload.reply_to_message = take(message.reply_to_message);
+        if (message.reply_to_message) {
+            payload.reply_to_message = take(message.reply_to_message);
+            if (['html', 'epub', 'pdf'].includes(format) && message.reply_to_message.document) payload.reply_to_message.document = true;
+        }
         return payload;
     }
     if (origin) {
@@ -171,7 +175,8 @@ export async function cancelFileExport(cq, answer, journal, closing = false, { o
         const next = { ...state, files, ...(all ? { stopping: true } : {}) };
         const saved = await changeExport(row, next);
         if (!saved) continue;
-        const terminal = state.lifecycle === 'queued' && (all || state.phase === 'publish' && !Object.values(files).some(item => item.phase === 'ready'));
+        const terminal = state.lifecycle === 'queued' && (all || state.phase === 'viewer'
+            || state.phase === 'publish' && !Object.values(files).some(item => item.phase === 'ready'));
         if (terminal) await finishExport(saved, journal, 'cancelled');
         await answer(all ? 'Выгрузка остановлена' : 'Выгрузка отменена');
         if (all) remove.push(['all', panel]);
@@ -224,7 +229,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const check = async () => {
         guardGedcom(deadline);
         await refresh();
-        if (state.stopping) throw new Error('Export cancelled');
+        if (state.stopping || state.phase === 'viewer' && state.files['0']?.phase === 'cancelled') throw new Error('Export cancelled');
         guardGedcom(deadline);
     };
     const editSource = async (text, entities, probe = false) => {
@@ -372,7 +377,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             const current = await readExportGate(chatId, id);
             const last = exportState(current);
             if (!ownsExport(last, id, step, attempt, 'running') || current.expires <= Date.now()) return;
-            const status = last.stopping ? 'cancelled' : failed || origin && (last.textPublication === 'failed'
+            const status = last.stopping || last.phase === 'viewer' && last.files['0']?.phase === 'cancelled' ? 'cancelled' : failed || origin && (last.textPublication === 'failed'
                 || Object.values(last.files).some(file => file.phase === 'failed')) ? 'failed' : 'done';
             if (await finishExport(current, journal, status, { deadline, text: failed && !last.stopping ? 'Не удалось завершить выгрузку.' : undefined })) return;
         }
@@ -525,6 +530,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (state.stopping || state.files[i].phase !== 'panel') return;
                 await journal.checkpoint(`export.files id=${id} file=${i} render ${format}`);
                 const [document, caption, text] = await make();
+                if (handedOff) return;
                 guardGedcom(deadline);
                 if (!document) {
                     if (await patchFile(i, { phase: 'done' }, 'panel')) {
@@ -565,6 +571,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (await patchFile(i, { name, type, caption, size: data.length, phase: 'ready' }, 'panel')) mark(i, `built bytes=${data.length}`);
             } catch (error) {
                 journal.error('export.files.render', error);
+                if (handedOff) return;
                 if (await patchFile(i, { phase: 'failed' }, file ? 'panel' : 'creating')) {
                     const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
                     if (origin && missingWorkMessage(error)) return;
@@ -578,6 +585,41 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 }
             }
         };
+        const startViewer = async (format, input) => {
+            await publishAttachment(chatId, { message_id: message.message_id, allow_sending_without_reply: true }, format, async () => {
+                const settings = await getSettings(chatId);
+                if (await save(s => !s.stopping && { ...s, viewer: { format, input, settings, stage: 'read' } }))
+                    await enqueue('viewer');
+                return [];
+            });
+        };
+        if (state.phase === 'viewer') {
+            const viewer = state.viewer;
+            if (!viewer || state.files['0']?.phase !== 'panel') return;
+            const progress = async () => { await check(); await point('0', state.files['0']); await check(); };
+            try {
+                await progress();
+                const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'), outputKey: key(state, '0'),
+                    check, progress, owner: () => exportSqlOwner(row) });
+                if (result.viewer) {
+                    if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
+                } else {
+                    const { name, type, size, caption } = result.document;
+                    if (await patchFile('0', { name, type, size, caption: telegramCaption(caption), phase: 'ready' }, 'panel'))
+                        await schedulePublish();
+                }
+            } catch (error) {
+                journal.error('export.viewer', error);
+                if (!handedOff && await patchFile('0', { phase: 'failed' }, 'panel')) {
+                    const limit = /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
+                    const text = limit ?? (error instanceof GedcomDeadline ? 'Не удалось подготовить файл за 9 секунд. Выберите меньший радиус.'
+                        : viewer.format === 'pdf' && error.message?.includes('персоны пусты') ? 'Нет персон с датами для диаграммы.'
+                            : 'Не удалось подготовить файл.');
+                    await showError(state.files['0'].panel, text);
+                }
+            }
+            return;
+        }
         const buildFlat = async (_chat, branch) => {
             const needsEdges = branch !== null && !branch?.pairs;
             const rows = !branch?.snapshot || needsEdges
@@ -637,7 +679,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (!rows.children.length && !rows.families.some(f => f.husb != null || f.wife != null)) return [null, null, 'связей пока нет'];
                 return [{ records: snapshotGedcomRecords(chatId, rows, state.hide), filename: fileBaseOf('Древо чата') + '.ged', type: 'text/plain' }];
             });
-        } else await handlers[state.kind](state.payload, { fileExport: { startWork, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
+        } else await handlers[state.kind](state.payload, { fileExport: { startWork, startViewer, publishAttachment, publishText, buildFlat, buildFlatDocument, readFlat, bellRows, bellText, bellCheck,
             ...(origin && { report: reportOrigin }),
             addressedEvents: (chat, target) => addressedEvents(chat, target, bounds),
             focusEventAt: eventAt,

@@ -45,11 +45,12 @@ function annotationRow(text, note, events, birthDate, fieldStart = 0) {
     return links.length ? { text: text.trimEnd(), links } : { text: text.trimEnd() };
 }
 
-function createAnnotationRows(snapshot, pairs, spouses, chain, privacy) {
+function createAnnotationRows(snapshot, pairs, spouses, chain, privacy, check) {
     const [persons, fams] = snapshot;
     const byKey = new Map(persons.map(p => [p.key, p]));
-    const { keysOf, labelOf } = createFlatAnnotationScope(snapshot, pairs, spouses);
+    const { keysOf, labelOf } = createFlatAnnotationScope(snapshot, pairs, spouses, check);
     return key => {
+        check?.();
         if (!byKey.has(key)) return [];
         const birthDate = byKey.get(key).d;
         const keys = keysOf(key);
@@ -77,6 +78,7 @@ function createAnnotationRows(snapshot, pairs, spouses, chain, privacy) {
         }).filter(Boolean);
         const projected = privacy ? privacy.rows([picked, families]) : [picked, families];
         return flatTreeText(...projected, true, true, key).map(({ prefix, text, person, family, nameLength }) => {
+            check?.();
             if (!person) return annotationRow(prefix + text, family?.eventNote, [
                 { tag: 'MARR', place: family?.marr?.plac, date: family?.marr?.d, abt: family?.marr?.abt },
                 { tag: 'DIV', place: family?.div?.plac, date: family?.div?.d, abt: family?.div?.abt },
@@ -94,8 +96,8 @@ function createAnnotationRows(snapshot, pairs, spouses, chain, privacy) {
     };
 }
 
-function createPdfAnnotationText(snapshot, pairs, spouses, chain, privacy) {
-    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy);
+function createPdfAnnotationText(snapshot, pairs, spouses, chain, privacy, check) {
+    const rowsOf = createAnnotationRows(snapshot, pairs, spouses, chain, privacy, check);
     return ({ xref }) => rowsOf(xref).map(({ prefix = '', text, kinship, links = [] }) => {
         // Work backwards so the offsets still refer to the original text.
         for (const { end, href } of [...links].reverse()) {
@@ -117,10 +119,10 @@ function pdfPersonMetadata([persons, fams], heroKey, xref, radius) {
         subject: radius != null ? `Радиус родства ${radius}: ${rangeLevel(radius)}.` : '' };
 }
 
-function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radius, fynny, privacy) {
+function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radius, fynny, privacy, check) {
     const [persons, families] = snapshot;
     const picked = new Set(keys), byXref = new Map(persons.map(p => [p.key, p]));
-    const scope = createFlatAnnotationScope(snapshot, pairs, spouses);
+    const scope = createFlatAnnotationScope(snapshot, pairs, spouses, check);
     const anchors = new Map();
     for (const f of families) for (const [a, b] of [[f.hKey, f.wKey], [f.wKey, f.hKey]]) {
         if (!picked.has(a) || !picked.has(b) || anchors.has(a)) continue;
@@ -141,11 +143,12 @@ function prepareXrefChart(snapshot, pairs, spouses, keys, title, heroXref, radiu
     }
     const rel = { hero: heroXref, range: radius, fynny, pairs: scope.pairs, spouses: scope.spouses,
         sex: Object.fromEntries(persons.map(p => [p.key, p.sex])) };
-    const model = chartModel(title, rows, links, rel, marriages);
-    return { model, persons: rows.length, renderPdf() {
-        const annotations = createPdfAnnotationText(snapshot, pairs, spouses, fynny, privacy);
-        const metadata = pdfPersonMetadata(snapshot, byXref.get(heroXref)?.name, heroXref, radius);
-        return chartPdf(title, rows, links, chartFont(), rel, marriages, annotations, metadata, model);
+    const model = chartModel(title, rows, links, rel, marriages, undefined, check);
+    const pdfInputs = () => ({ annotationText: createPdfAnnotationText(snapshot, pairs, spouses, fynny, privacy, check),
+        metadata: pdfPersonMetadata(snapshot, byXref.get(heroXref)?.name, heroXref, radius) });
+    return { model, persons: rows.length, pdfInputs, renderPdf() {
+        const { annotationText, metadata } = pdfInputs();
+        return chartPdf(title, rows, links, chartFont(), rel, marriages, annotationText, metadata, model);
     } };
 }
 

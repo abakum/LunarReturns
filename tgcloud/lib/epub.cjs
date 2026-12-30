@@ -16,15 +16,20 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
 });
 
 // EPUB requires a ZIP container with mimetype first and stored without extra fields.
-function zipFiles(files, modified) {
+function zipFiles(files, modified, check) {
     const date = modified ? ((modified.getFullYear() - 1980) << 9) | ((modified.getMonth() + 1) << 5) | modified.getDate() : 33;
     const time = modified ? (modified.getHours() << 11) | (modified.getMinutes() << 5) | (modified.getSeconds() >> 1) : 0;
     const entries = files.map(([path, text]) => {
+        check?.();
         const name = encoder.encode(path), data = encoder.encode(text);
+        check?.(data.length);
         let crc = 0xffffffff;
         for (const byte of data) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
         const method = path === 'mimetype' ? 0 : 8;
-        return { name, data: method ? deflateSync(data) : data, size: data.length, method, crc: crc ^ 0xffffffff };
+        check?.();
+        const compressed = method ? deflateSync(data) : data;
+        check?.();
+        return { name, data: compressed, size: data.length, method, crc: crc ^ 0xffffffff };
     });
     const start = entries.reduce((n, { name, data }) => n + 30 + name.length + data.length, 0);
     const end = start + entries.reduce((n, { name }) => n + 46 + name.length, 0);
@@ -70,7 +75,9 @@ async function epubChart(prepare) {
     }
 }
 
-function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot, privacy } = {}) {
+const chartBarXrefs = model => model?.annotationRegions.filter(({ r, h, bar }) => r.xref && h > 0 && bar).map(({ r }) => r.xref) ?? [];
+
+function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot, privacy, inputs } = {}) {
     let svg, notice = chart?.notice;
     if (chart?.model) {
         try { svg = chartSvg(chart.model); }
@@ -79,11 +86,11 @@ function viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot
             notice = 'Не удалось построить график.';
         }
     }
-    const barXrefs = svg ? chart.model.annotationRegions.filter(({ r, h, bar }) => r.xref && h > 0 && bar).map(({ r }) => r.xref) : [];
-    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs, privacy });
+    const barXrefs = svg ? chartBarXrefs(chart.model) : [];
+    return viewerHtml(gedcom, title, heroXref, annotations, { svg, notice, snapshot, barXrefs, privacy, inputs });
 }
 
-function viewerEpub(gedcom, title, heroXref, annotations, { heroKey, radius = 1, chart, snapshot, html } = {}) {
+function viewerEpub(gedcom, title, heroXref, annotations, { heroKey, radius = 1, chart, snapshot, html, check } = {}) {
     html ??= viewerWithChart(gedcom, title, heroXref, annotations, { chart, snapshot });
     const escapedTitle = html.match(/<title>(.*?)<\/title>/s)[1];
     let metadata = `<dc:title>${escapedTitle}</dc:title>`;
@@ -133,7 +140,7 @@ ${metadata}
         ['EPUB/nav.xhtml', `<!DOCTYPE html>${htmlRoot} xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Оглавление</title></head>
 <body><nav epub:type="toc"><h1>Оглавление</h1><ol><li><a href="${href}">${escapedTitle}</a></li></ol></nav></body></html>`],
         ['EPUB/' + filename, xhtml],
-    ]);
+    ], undefined, check);
 }
 
-module.exports = { viewerWithChart, viewerEpub, zipFiles, EPUB_TYPE, epubBase, checkEpubLimit, epubChart };
+module.exports = { viewerWithChart, viewerEpub, zipFiles, EPUB_TYPE, epubBase, checkEpubLimit, epubChart, chartBarXrefs };

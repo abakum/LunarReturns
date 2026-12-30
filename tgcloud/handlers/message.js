@@ -502,6 +502,7 @@ export async function handleMessage(message, ctx, journal) {
         await journal.flush();
     } : undefined;
     const bm = BELL_COMMAND.exec(text);
+    const viewerReply = Boolean(fileExport?.startViewer && /^(?:html|epub|pdf)$/i.test(exportCommand?.[1] ?? ''));
     const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text)?.[1].toLowerCase()
         ?? (text.toLowerCase() === 'связи' ? 'links' : null);
     const scopedCommand = start || text === "/" || exportCommand || bm || flatCommand;
@@ -515,7 +516,7 @@ export async function handleMessage(message, ctx, journal) {
         try {
             resolved = await resolveReply(chatId, message.reply_to_message, local?.cards, false, conflicts, journal,
                 bm && !focus?.focusBell ? await fileExport?.bellRows() : undefined,
-                bm ? focus?.focusEventAt : undefined, bm ? focus?.addressedEvents : undefined, slashJubilee);
+                bm ? focus?.focusEventAt : undefined, bm ? focus?.addressedEvents : undefined, slashJubilee || viewerReply);
         } catch (error) {
             if (!slashJubilee) throw error;
             journal?.error('jubilee.reply.resolve', error);
@@ -658,6 +659,10 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         if (resolved) {
             await gedcomStage?.('focus.persons');
             const skey = resolved.n + ' ' + resolved.d;
+            if (fileExport?.startViewer && ['html', 'epub', 'pdf'].includes(format) && resolved.d != null) {
+                return await fileExport.startViewer(format, { heroKey: skey, heroXref: resolved.fx ?? resolved.xref, radius,
+                    family: Boolean(resolved.fx), dd: resolved.dd, dabt: resolved.dabt });
+            }
             const family = resolved.fx && focus?.familyFocusSelection;
             const preselected = family || fileExport?.focusSelection;
             const rows = preselected ? [] : await personRows(chatId);

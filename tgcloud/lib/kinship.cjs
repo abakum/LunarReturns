@@ -33,7 +33,7 @@ const fynny = 0;
 // длиннее radius всё равно отфильтруются. Перебор кандидатов разматывается
 // мемо-кэшем (to, depth) — без него комбинаторика супругов взрывается
 // chain=true принудительно строит цепочку для измерения радиуса.
-function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny) {
+function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny, check) {
     // from, pairs, spousePairs, sexOf постоянны на весь вычисл — кэш их не учитывает
     const memo = new Map();
     const label = (to, depth) => {
@@ -45,8 +45,9 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny)
         return r;
     };
     const calc = (to, depth) => {
-        const blood = kinBlood(pairs, sexOf, from, to);
-        if (blood) return chain ? kinChain(pairs, sexOf, from, to) : blood;
+        check?.();
+        const blood = kinBlood(pairs, sexOf, from, to, check);
+        if (blood) return chain ? kinChain(pairs, sexOf, from, to, check) : blood;
         let best = "";                                  // кратчайший из кандидатов
         const nwords = l => l.split(" ").length;
         const put = cand => { if (cand && (!best || nwords(cand) < nwords(best))) best = cand; };
@@ -62,7 +63,7 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny)
                 return s === "M" ? "муж" : s === "F" ? "жена" : "супруг";
             }
             const l = chain ? label(partner, depth - 1)
-                : kinBlood(pairs, sexOf, from, partner);
+                : kinBlood(pairs, sexOf, from, partner, check);
             if (l) {
                 const s = sexOf ? sexOf(to) : null;
                 const who = s === "M" ? "муж" : s === "F" ? "жена" : "супруг";
@@ -93,7 +94,7 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny)
             for (const X of [...sibs, ...(kidsOf.get(to) || []), ...uncles, ...(parentsOf.get(to) || [])]) {
                 if (X === from) continue;
                 // to — родня X; в fynny звено — цепочка реальных шагов
-                const rl = chain ? kinChain(pairs, sexOf, X, to) : kinBlood(pairs, sexOf, X, to);
+                const rl = chain ? kinChain(pairs, sexOf, X, to, check) : kinBlood(pairs, sexOf, X, to, check);
                 const pl = rl ? label(X, depth - 1) : "";
                 if (pl) put(rl + " " + genLabel(pl));
             }
@@ -105,7 +106,8 @@ function kinLabel(pairs, spousePairs, sexOf, from, to, depth = 2, chain = fynny)
 
 // кровное родство (без супруговых переходов): ближайший общий предок (a↑b↓),
 // a⊕b — прямая линия, a=b=… — боковые степени; вне таблицы — «»
-function kinBlood(pairs, sexOf, from, to) {
+function kinBlood(pairs, sexOf, from, to, check) {
+    check?.();
     const kidsOf = new Map(), parentsOf = new Map();
     for (const [p, c] of pairs) {
         if (!kidsOf.has(p)) kidsOf.set(p, []);
@@ -231,7 +233,8 @@ function kinBlood(pairs, sexOf, from, to) {
 // (kinBlood уже дал ярлык) — но возвращает «», если родство не нашлось.
 // Слово каждого шага — по полу реальной персоны; первое слово (про to) — в
 // именительном падеже, хвост пути от to обратно к from — в родительном.
-function kinChain(pairs, sexOf, from, to) {
+function kinChain(pairs, sexOf, from, to, check) {
+    check?.();
     const kidsOf = new Map(), parentsOf = new Map();
     for (const [p, c] of pairs) {
         if (!kidsOf.has(p)) kidsOf.set(p, []);
@@ -273,6 +276,7 @@ function kinChain(pairs, sexOf, from, to) {
         : words[0] + " " + genLabel(words.slice(1).join(" "));
     // путь вверх: [A_1 … A_a] — реальные предки from, A_a = k (первый найденный)
     const upPath = (node, depth, seen) => {
+        check?.();
         if (depth === a) return node === k ? [] : null;
         for (const p of (parentsOf.get(node) || [])) {
             if (seen.has(p)) continue;
@@ -283,6 +287,7 @@ function kinChain(pairs, sexOf, from, to) {
     };
     // путь вниз: [C_1 … C_b] — реальные потомки, C_b = to (первый найденный)
     const downPath = (node, depth, seen) => {
+        check?.();
         if (depth === b) return node === to ? [] : null;
         for (const c of (kidsOf.get(node) || [])) {
             if (seen.has(c)) continue;

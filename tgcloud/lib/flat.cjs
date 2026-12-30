@@ -455,7 +455,7 @@ function flatSearch(flat, query, fullList = false) {
 
 // Full-chat snapshot; chart keys (especially anchored stubs) are not identities.
 // Textual edge endpoints are usable only when they resolve unambiguously.
-function createFlatAnnotationScope([persons, fams], linkPairs, focusSpousePairs) {
+function createFlatAnnotationScope([persons, fams], linkPairs, focusSpousePairs, check) {
     const byXref = new Map(persons.map(p => [p.key, p]));
     const xOf = new Map();
     for (const p of persons) {
@@ -479,9 +479,9 @@ function createFlatAnnotationScope([persons, fams], linkPairs, focusSpousePairs)
     const sexOf = key => byXref.get(key)?.sex ?? null;
     return {
         pairs, spouses, sexOf,
-        keysOf: (key, radius = 1, levels = false) => new Set(focusListKeys(pairs, spouses, key, radius, sexOf, levels)),
+        keysOf: (key, radius = 1, levels = false) => new Set(focusListKeys(pairs, spouses, key, radius, sexOf, levels, check)),
         depthOf: key => focusDepth(pairs, spouses, key),
-        labelOf: (from, to, chain) => kinLabel(pairs, spouses, sexOf, from, to, 1, chain),
+        labelOf: (from, to, chain) => kinLabel(pairs, spouses, sexOf, from, to, 1, chain, check),
     };
 }
 
