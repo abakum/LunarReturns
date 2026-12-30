@@ -33,7 +33,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
     const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
         message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
-    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false, rejectPanel } = {}) => {
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false, rejectPanel, sleep } = {}) => {
         const stop = new AbortController();
         let batch = updates;
         const mock = async (url, options) => {
@@ -70,7 +70,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         };
         t.mock.method(globalThis, 'fetch', mock);
         try {
-            await poll({ token, signal: stop.signal, fetchApi: mock, daily, loadHandlers: id => loadLocalHandlers(id, database),
+            await poll({ token, signal: stop.signal, fetchApi: mock, daily, sleep, loadHandlers: id => loadLocalHandlers(id, database),
                 log: { log: line => logs.push(line), warn: line => warnings.push(line) } });
         } finally { globalThis.fetch.mock.restore(); }
     };
@@ -414,12 +414,13 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         && Number(args.message_id) === source.message_id && sendFailure("Bad Request: message can't be edited") });
     calls = sourceCalls(start, refusedMedia);
     assert.deepEqual(calls.map(([method]) => method),
-        ['editMessageText', 'editMessageText', 'editMessageMedia', 'editMessageText', 'sendMessage', 'editMessageMedia']);
+        ['editMessageText', 'editMessageText', 'editMessageMedia', 'editMessageText', 'sendDocument', 'editMessageReplyMarkup']);
     const [, fallback] = calls.at(-2);
-    assert.deepEqual(fallback.reply_parameters, { message_id: source.message_id, allow_sending_without_reply: false });
-    assert.equal(fallback.message_thread_id, 42);
-    assert.equal(calls.at(-1)[1].file.size, calls[2][1].file.size);
-    assert.deepEqual(JSON.parse(calls.at(-1)[1].reply_markup), markup);
+    assert.deepEqual(JSON.parse(fallback.reply_parameters), { message_id: source.message_id });
+    assert.equal(fallback.message_thread_id, '42');
+    assert.equal(await fallback.document.text(), await calls[2][1].file.text());
+    assert.equal(fallback.reply_markup, undefined);
+    assert.deepEqual(calls.at(-1)[1].reply_markup, markup);
     source.message_id++;
 
     start = replies.length;
@@ -465,9 +466,87 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         assert.equal(calls.filter(([method]) => method === 'deleteMessage').length, 1);
         assert.equal(calls.filter(([method]) => method === 'editMessageMedia').length, during === 'upload' ? 1 : 0);
         assert.ok(!calls.some(([method]) => method === 'sendMessage'));
-        assert.match(replies.find(([, args]) => args.callback_query_id === stranger.callback_query.id)[1].text, /недоступен/);
+        assert.match(replies.find(([, args]) => args.callback_query_id === stranger.callback_query.id)[1].text, /инициатор/);
         source.message_id++;
     }
+
+    const focusedMarkup = cards.pollingMarkup({ inline_keyboard: [[
+        { text: '🧬', callback_data: 'foc:export:gedcom' }, { text: '❌', callback_data: 'close' },
+        { text: '👀', callback_data: 'foc:det:P1' },
+    ]] }, { ...cards.cardRecord(44, { n: 'Юбиляр <&>', d: '1980-12-28', xref: 'P1' }, 1), focus: true });
+    const [focusedExport, focusedClose, focusedDetail] = focusedMarkup.inline_keyboard[0].map(btn => btn.callback_data);
+    const focusedTap = (data, from) => {
+        const update = originTap('close', { ...source, text: '1 Юбиляр <&> 1980-12-28', reply_markup: focusedMarkup }, from);
+        update.callback_query.data = data;
+        return update;
+    };
+    start = replies.length;
+    const slowDetail = focusedTap(focusedDetail);
+    await run({ updates: [slowDetail], async onReply(method) {
+        if (method === 'editMessageText') await new Promise(resolve => setTimeout(resolve, 850));
+    } });
+    const [[detailEdit, detailPanel]] = sourceCalls(start, slowDetail);
+    assert.equal(detailEdit, 'editMessageText');
+    assert.match(detailPanel.text, /#\d{4}г/);
+    assert.equal(replies.at(-1)[1].text, '👀 События подробно');
+    for (const during of ['progress', 'fallback']) {
+        start = replies.length;
+        const job = focusedTap(focusedExport), stranger = focusedTap(focusedClose, 55), owner = focusedTap(focusedClose);
+        const entered = Promise.withResolvers(), deleted = Promise.withResolvers();
+        await run({ updates: [job], async next(offset) {
+            if (offset !== stranger.update_id) return;
+            await entered.promise;
+            return [stranger, owner];
+        }, async onReply(method, args, signal) {
+            if (method === 'deleteMessage' && args.message_id === source.message_id) deleted.resolve();
+            if (during === 'fallback' && method === 'editMessageMedia') return sendFailure("message can't be edited");
+            if (during === 'progress' ? method === 'editMessageText' && /\n🧬⏳\.\.$/.test(args.text) : method === 'sendDocument') {
+                entered.resolve();
+                await deleted.promise;
+                assert.equal(signal.aborted, during === 'progress');
+                return ok({ message_id: during === 'progress' ? source.message_id : 99999 });
+            }
+        } });
+        calls = sourceCalls(start, job, stranger, owner);
+        assert.deepEqual(calls.filter(([method]) => method === 'deleteMessage').map(([, args]) => args.message_id),
+            during === 'fallback' ? [source.message_id, 99999] : [source.message_id]);
+        assert.ok(!calls.some(([method]) => method === 'editMessageReplyMarkup' || method === 'sendMessage'));
+        assert.match(replies.find(([, args]) => args.callback_query_id === stranger.callback_query.id)[1].text, /инициатор/);
+        source.message_id++;
+    }
+
+    start = replies.length;
+    const throttled = focusedTap(focusedExport);
+    let uploads = 0;
+    const waits = [];
+    await run({ updates: [throttled], sleep: async ms => { waits.push(ms); }, onReply: method => method === 'editMessageMedia'
+        && ++uploads < 3 && Response.json({ ok: false, error_code: 429, parameters: { retry_after: 2 } }, { status: 429 }) });
+    calls = sourceCalls(start, throttled);
+    assert.deepEqual(waits, [2000, 2000]);
+    assert.equal(calls.filter(([method]) => method === 'editMessageMedia').length, 3);
+    assert.ok(calls.every(([method, args]) => method.startsWith('editMessage') && Number(args.message_id) === source.message_id));
+    source.message_id++;
+
+    start = replies.length;
+    const refusedFocus = focusedTap(focusedExport);
+    let replyId;
+    await run({ updates: [refusedFocus], onReply(method) {
+        if (method === 'editMessageText') return sendFailure("message can't be edited");
+        if (method === 'sendDocument') replyId = 100 + replies.length;
+    } });
+    calls = sourceCalls(start, refusedFocus);
+    assert.deepEqual(calls.map(([method]) => method), ['editMessageText', 'editMessageReplyMarkup', 'sendDocument', 'editMessageReplyMarkup']);
+    assert.equal(calls.at(-1)[1].message_id, replyId);
+    assert.deepEqual(calls.at(-1)[1].reply_markup, focusedMarkup);
+    const retryOnReply = focusedTap(focusedExport);
+    Object.assign(retryOnReply.callback_query.message, { message_id: replyId, text: undefined,
+        caption: calls[2][1].caption, document: { file_id: 'fallback-document' } });
+    start = replies.length;
+    await run({ updates: [retryOnReply] });
+    calls = sourceCalls(start, retryOnReply);
+    assert.match(calls[0][1].caption, /^1 Юбиляр.*\n🧬⏳\.$/);
+    assert.equal(calls.at(-1)[0], 'editMessageMedia');
+    assert.equal(calls.at(-1)[1].message_id, String(replyId));
 
     start = replies.length;
     const replacing = originTap('export:bell', media()), closeDuringEdit = originTap('close', media());

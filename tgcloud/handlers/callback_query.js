@@ -424,12 +424,13 @@ export async function handleCallback(cq, ctx, journal) {
             }
         }
         await answer(exportToast(format));
-        if (focused && ctx?.local?.platform === 'wb') ctx.local.setFocusExportHead?.(focusHead(`${rec.n} ${rec.d}`, radius, rec.dd, rec.dabt));
+        const head = focused && ctx?.local ? focusHead(`${rec.n} ${rec.d}`, radius, rec.dd, rec.dabt) : undefined;
+        if (focused && ctx?.local?.platform === 'wb') ctx.local.setFocusExportHead?.(head);
         const { chat, message_id, message_thread_id } = cq.message;
         const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
             publishAttachment: ctx?.local?.publishAttachment }, rec, radius, ctx, journal);
-        if (ctx?.local?.runSourceExport && (focused ? ['bell', 'links'].includes(format) && (cq.message.document || cq.message.photo?.length) : menuOrigin(cq.message)))
-            return ctx.local.runSourceExport(format, run);
+        if (ctx?.local?.runSourceExport && (focused ? card && message_id > 0 : menuOrigin(cq.message)))
+            return ctx.local.runSourceExport(format, run, head);
         return run();
     }
 
@@ -749,7 +750,14 @@ export async function handleCallback(cq, ctx, journal) {
             const row = card ?? focus ?? await fvOf();
             if (!row || !card && row.pkey !== rec.n + ' ' + rec.d) { await answer('Карточка устарела'); return; }
             const radius = normalizeFocusRadius(row.radius, depth);
-            await renderFocus(rec, radius, depth, expand, cloudFocus || ctx?.local?.platform === 'wb');
+            if (ctx?.local?.platform === 'tg') {
+                try {
+                    if (await renderFocus(rec, radius, depth, expand, true) === false) return;
+                } catch (error) {
+                    journal?.error('focus.detail.edit', error);
+                    return answer('Не удалось обновить карточку');
+                }
+            } else await renderFocus(rec, radius, depth, expand, cloudFocus || ctx?.local?.platform === 'wb');
             await answer(detailToast(expand));
             return;
         }
@@ -972,18 +980,24 @@ export async function handleCallback(cq, ctx, journal) {
     async function renderFocus(rec, radius, depth, detail, jubilee = false) {
         const head = focusHead(rec.repairLabel ?? rec.n + ' ' + rec.d, radius, rec.dd, rec.dabt);
         const markup = cardMarkup(focusMarkup(cq.message.chat, chatId, await getSettings(chatId), radius, depth, rec.xref ?? rec.fx, detail), radius);
-        if (jubilee && !ctx?.local) {
+        if (jubilee && (!ctx?.local || ctx.local.platform === 'tg')) {
             const text = jubileeText(rec, '', detail);
             const target = { chat_id: chatId, message_id: cq.message.message_id, parse_mode: 'HTML', reply_markup: markup };
             const media = cq.message.document || cq.message.photo?.length;
             if (text.length > (media ? 1024 : 4000)) {
                 await answer('Юбилей не помещается при правке сообщения');
-                return;
+                return false;
             }
             try {
-                if (media) await api.editMessageCaption({ ...target, caption: text,
-                    ...(cq.message.photo?.length && { show_caption_above_media: true }) });
-                else await api.editMessageText({ ...target, text });
+                if (media) {
+                    const result = await api.editMessageCaption({ ...target, caption: text,
+                        ...(cq.message.photo?.length && { show_caption_above_media: true }) });
+                    if (ctx?.local && !confirmedEdit(result, target.message_id)) throw new Error('Focus detail edit not confirmed');
+                }
+                else {
+                    const result = await api.editMessageText({ ...target, text });
+                    if (ctx?.local && !confirmedEdit(result, target.message_id)) throw new Error('Focus detail edit not confirmed');
+                }
             } catch (error) { if (!notModified(error)) throw error; }
             return;
         }

@@ -628,4 +628,67 @@ for (const platform of Object.keys(platforms)) {
         assert.deepEqual(result.params.reply_markup, files[0].params.reply_markup);
         assert.ok(!trace.slice(trace.indexOf(files.at(-1)) + 1).some(row => ['sendMessage', 'deleteMessage', 'editMessageMedia'].includes(row.method)));
     });
+
+    if (platform === 'tg') test('tg: slash by reply keeps every focused export on its card', async t => {
+        const { trace } = await run(t, platform,
+            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/Анна\n>6 /\n'
+            + '/8 1\n/8 1\n/8 6\n/8 2\n/8 3\n/8 7\n/8 8\n/8 9\n/8 10\n/8 1\n/8 1\n/8 5\n/8 6\n/8 10\n');
+        const opened = trace.findIndex(row => row.method === 'editMessageText' && row.params.message_id === 8);
+        assert.ok(opened >= 0);
+        const taps = trace.slice(opened + 1);
+        assert.ok(!taps.some(row => ['sendMessage', 'sendDocument', 'deleteMessage'].includes(row.method)));
+        const files = taps.filter(row => row.method === 'editMessageMedia');
+        const extensions = files.map(row => /\.(?:ged\.csv|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
+        assert.deepEqual(extensions, ['.ged', '.ged.csv', '.html', '.epub', '.pdf', '.ged']);
+        const edits = taps.filter(row => row.method.startsWith('editMessage'));
+        assert.ok(edits.every(row => row.params.message_id === 8));
+        const [detail, summary] = edits.map(row => row.params.text);
+        assert.match(detail, /#\d{4}г/);
+        assert.doesNotMatch(detail, /<tg-spoiler>/);
+        assert.match(summary, /#\d{4}г[\s\S]*<tg-spoiler>/);
+        assert.ok(files.slice(0, -1).every(row => /^1 Анна/.test(row.caption)));
+        assert.ok(files.slice(0, -1).every(row => JSON.stringify(row.params.reply_markup) === JSON.stringify(trace[opened].params.reply_markup)));
+        const text = i => Buffer.from(files[i].base64, 'base64').toString();
+        assert.match(text(0), /1 NAME Борис/);
+        assert.doesNotMatch(text(0), /1 NAME (?:Вера|Посторонний)/);
+        assert.match(text(1), /Анна[\s\S]*Борис[\s\S]*Вера/);
+        assert.doesNotMatch(text(1), /Посторонний/);
+        assert.match(text(5), /1 NAME Вера/);
+        assert.doesNotMatch(text(5), /1 NAME Посторонний/);
+        const captions = edits.filter(row => row.method === 'editMessageCaption').map(row => row.params.caption);
+        assert.ok(captions.some(caption => /^1 Анна.*\n🔗⏳\.$/.test(caption)));
+        assert.ok(captions.some(caption => /^1 Анна.*\n-Анна/m.test(caption) && caption.includes('Вера')));
+        assert.ok(captions.some(caption => /^1 Анна.*\n/.test(caption) && caption.includes('Борис') && !caption.includes('Вера') && !caption.includes('--')));
+        assert.ok(captions.some(caption => /^2 Анна.*\n/.test(caption) && caption.includes('Вера') && !caption.includes('Посторонний')));
+        assert.ok(edits.some(row => row.method === 'editMessageCaption' && row.params.reply_markup.inline_keyboard.flat().some(button => button.text === '🌙')));
+        assert.ok(captions.some(caption => /#\d{4}г[\s\S]*<tg-spoiler>/.test(caption)));
+        const toasts = taps.filter(row => row.method === 'answerCallbackQuery');
+        assert.equal(toasts.length, 14);
+        assert.deepEqual(toasts.slice(0, 2).map(row => row.params.text), ['👀 События подробно', '🌙 Сводка событий']);
+        assert.ok(toasts.every(row => row.params.text.trim()));
+    });
+
+    if (platform === 'tg') test('tg: focused long Links attaches the full branch to the card', async t => {
+        const root = 'Анна 1950-01-07';
+        const { trace, sent } = await run(t, platform, '/\n/2 2\n/Анна\n/4 2\n', {}, undefined, db => {
+            db.exec("INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0); INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,'P1','Анна','1950-01-07')");
+            const person = db.prepare("INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,?,?,'1970-01-07')");
+            const link = db.prepare('INSERT INTO links(chat,p,c) VALUES(1,?,?)');
+            for (let i = 0; i < 70; i++) {
+                const name = `Ребёнок ${i} ${'Я'.repeat(65)}`;
+                person.run(`C${i}`, name);
+                link.run(root, `${name} 1970-01-07`);
+            }
+            db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES ('checkedDate',?)").run(new Date(Date.now() + 10800000).toISOString().slice(0, 10));
+        });
+        const empty = trace.find(row => row.method === 'editMessageText' && row.params.text === 'связей пока нет');
+        assert.equal(empty.params.message_id, sent('Отправьте событие').message_id);
+        const files = trace.filter(row => row.method === 'editMessageMedia');
+        assert.equal(files.length, 1);
+        assert.equal(files[0].params.message_id, sent('1 Анна').message_id);
+        assert.match(files[0].file, /\.ged\.txt$/);
+        assert.match(files[0].caption, /✂️$/);
+        assert.ok(files[0].caption.length <= 1024);
+        assert.match(Buffer.from(files[0].base64, 'base64').toString(), /Ребёнок 69/);
+    });
 }

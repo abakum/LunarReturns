@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer as NodeBuffer } from 'node:buffer';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2803,9 +2803,10 @@ if (process.argv[2] === '--run-bundle') {
     });
 
     test('pinned CLI publishes schema, migrates, then deploys the bundle and schedules to a mock cloud', { timeout: 120000 }, async t => {
-        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-deploy-'));
-        t.after(() => rmSync(dir, { recursive: true, force: true }));
-        mkdirSync(join(dir, '.tgcloud'));
+        const staging = mkdtempSync(join(tmpdir(), 'lr-tgcloud-deploy-'));
+        t.after(() => rmSync(staging, { recursive: true, force: true }));
+        const dir = join(staging, '.tgcloud', 'build');
+        mkdirSync(dir, { recursive: true });
         cpSync(bundle, join(dir, 'tgcloud'), { recursive: true });
         cpSync(new URL('../tgcloud.jsonc', bundle), join(dir, 'tgcloud.jsonc'));
         const expectedSchedules = {
@@ -2814,7 +2815,7 @@ if (process.argv[2] === '--run-bundle') {
         };
         let revision = 1, modules = { schema: starterSchema }, migrated = false, synced = true, migrationStatus = 'warning';
         let race = false, drift = false, unexpectedMigration = false, cleanup = false;
-        let schedules = {}, reportSchedules = true, ignoreSchedules = false;
+        let schedules = {}, reportSchedules = true, reportTasks = false, ignoreSchedules = false, taskReads = 0;
         const scheduleSnapshot = () => reportSchedules ? { schedules } : {};
         const writes = [];
         const changes = () => unexpectedMigration ? [{ kind: 'drop_table', table: 'indi', status: 'bad', sql: 'DROP TABLE indi' }]
@@ -2830,6 +2831,10 @@ if (process.argv[2] === '--run-bundle') {
             switch (`${req.method} ${req.url}`) {
             case 'GET /app123/manage/get': return reply({ revision, ...scheduleSnapshot(),
                 canonical_modules: drift ? { ...modules, 'lib/other': 'drift' } : modules });
+            case 'GET /app123/manage/tasks':
+                taskReads++;
+                return reply(reportTasks ? { schedules: Object.fromEntries(Object.entries(schedules).map(([name, schedule]) =>
+                    [name, { ...schedule, next_run: 1893456000, running: false, paused: false }])) } : {});
             case 'GET /app123/manage/migrate': return reply({ db_changes: changes() });
             case 'POST /app123/manage/migrate':
                 if (body.dry_run) return reply({ db_changes: changes() });
@@ -2878,6 +2883,8 @@ if (process.argv[2] === '--run-bundle') {
         migrationStatus = 'good';
         const { stdout } = await run();
         assert.match(stdout, /cloud revision 3; schema, schedules and webhook in sync/);
+        assert.ok(existsSync(join(dir, '.tgcloud', 'remote', 'schema.js')));
+        assert.ok(!existsSync(join(staging, '.tgcloud', 'remote')), 'Do not treat the service directory as the project root');
         assert.doesNotMatch(stdout, /app123|fixture/);
         assert.deepEqual(writes.slice(0, 2), [['deploy', 1, ['schema']], ['migrate', ['create_table:indi']]]);
         assert.deepEqual(writes[2].slice(0, 2), ['deploy', 2]);
@@ -2931,6 +2938,17 @@ if (process.argv[2] === '--run-bundle') {
         reportSchedules = false;
         await assert.rejects(run(), /Missing cloud schedule snapshot/);
         assert.equal(writes.length, stable, 'Schedule preflight must run before any writes');
+        reportTasks = true;
+        await assert.rejects(run(), /Unexpected schedule definition/);
+        assert.equal(writes.length, stable);
+        schedules = { ...installed, foreign: { task: 'external', cron: '0 0 * * *' } };
+        await assert.rejects(run(), /Unexpected schedule; refusing to replace cloud schedules/);
+        assert.equal(writes.length, stable);
+        schedules = installed;
+        modules['handlers/message'] = 'Previous handlers';
+        const beforeTaskReads = taskReads;
+        assert.match((await run()).stdout, /schema, schedules and webhook in sync/);
+        assert.ok(taskReads - beforeTaskReads >= 2, 'Read schedules before and after publishing');
         reportSchedules = true;
         schedules = {};
         ignoreSchedules = true;

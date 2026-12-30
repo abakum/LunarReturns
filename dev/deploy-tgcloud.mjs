@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -8,6 +8,7 @@ import { normalizeSchedules, stripJsonc } from '../node_modules/@tgcloud/cli/src
 
 const project = fileURLToPath(new URL('../.tgcloud/build', import.meta.url));
 const cli = fileURLToPath(new URL('../node_modules/@tgcloud/cli/bin/tgcloud.js', import.meta.url));
+const tasksApi = new URL('../node_modules/@tgcloud/cli/src/api/endpoints.js', import.meta.url).href;
 const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/templates/schema.js', import.meta.url), 'utf8');
 const expectedSchedules = {
     'tree-watchdog': { task: 'treeWatchdog', cron: '* * * * *' },
@@ -45,14 +46,20 @@ export function checkSnapshot(remote, local, count, exact = false) {
         'Published cloud modules do not match the build');
 }
 
-function checkSchedules(schedules, exact = false) {
+function checkSchedules(schedules, exact = false, taskStatus = false) {
     assert.ok(schedules && typeof schedules === 'object' && !Array.isArray(schedules), 'Missing or invalid cloud schedule snapshot');
     const normalized = normalizeSchedules(schedules);
     for (const [name, schedule] of Object.entries(schedules)) {
         assert.ok(Object.hasOwn(expectedSchedules, name), 'Unexpected schedule; refusing to replace cloud schedules');
-        assert.ok(schedule && typeof schedule === 'object' && !Array.isArray(schedule)
-            && isDeepStrictEqual(normalized[name], { input: {}, enabled: true, ...expectedSchedules[name] }),
-        'Unexpected schedule definition; refusing to replace cloud schedules');
+        const expected = { input: {}, enabled: true, ...expectedSchedules[name] };
+        const definition = normalized[name];
+        if (definition && taskStatus) {
+            for (const field of ['next_run', 'running', 'paused']) delete definition[field];
+        }
+        const differences = [...Object.keys(expected), ...Object.keys(definition ?? {}).filter(key => !Object.hasOwn(expected, key))]
+            .filter(key => !isDeepStrictEqual(definition?.[key], expected[key]));
+        assert.ok(definition && isDeepStrictEqual(definition, expected),
+            `Unexpected schedule definition for ${name} (${differences.join(', ')}); refusing to replace cloud schedules`);
     }
     if (exact) assert.equal(Object.keys(schedules).length, Object.keys(expectedSchedules).length, 'Schedule set does not match the expected schedules');
 }
@@ -130,10 +137,28 @@ export function deploy(root = project) {
     checkSchedules(config.schedules, true);
     for (const { task } of Object.values(expectedSchedules)) assert.ok(local.has(`tasks/${task}.js`), `Missing built task ${task}`);
     const state = join(root, '.tgcloud');
+    // The CLI selects the closest ancestor containing .tgcloud, even when cwd is set.
+    mkdirSync(state, { recursive: true, mode: 0o700 });
     const schedules = join(state, 'schedules.json');
     const checkScheduleSnapshot = exact => {
-        assert.ok(existsSync(schedules), 'Missing cloud schedule snapshot; refusing to deploy without schedule support');
-        checkSchedules(JSON.parse(readFileSync(schedules, 'utf8')), exact);
+        let snapshot;
+        const taskStatus = !existsSync(schedules);
+        if (!taskStatus) snapshot = JSON.parse(readFileSync(schedules, 'utf8'));
+        else {
+            // Some servers return schedules through GET /tasks but omit them from the module snapshot.
+            try {
+                snapshot = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e',
+                    `import { getTasks } from ${JSON.stringify(tasksApi)};
+                    const response = await getTasks(process.env.TGCLOUD_TOKEN);
+                    console.log(JSON.stringify(response?.schedules ?? null));`],
+                { cwd: root, encoding: 'utf8', timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] }));
+            } catch (error) {
+                throw new Error('Missing cloud schedule snapshot: GET /tasks failed; refusing to deploy');
+            }
+            assert.ok(snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot),
+                'Missing cloud schedule snapshot: GET /tasks did not return schedules; refusing to deploy');
+        }
+        checkSchedules(snapshot, exact, taskStatus);
     };
     const fetchSnapshot = exact => {
         // CLI fetch leaves the previous file untouched if the server omits schedules.

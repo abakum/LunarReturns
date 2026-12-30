@@ -44,6 +44,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
     const tgOrigins = new Map(), recentOrigins = new Map();
     const activeGedcom = new Set();
     const panelKey = query => `${query.message?.chat?.id}:${query.message?.message_id}`;
+    const tgSourceClose = query => query.data === 'close' || cards.isCardClose(cards.decodeCard(query.data), query.message?.chat?.id);
     const exportToClose = query => {
         const card = cards.decodeCard(query?.data);
         if (!cards.isCardClose(card, query?.message?.chat?.id) && !['close', 'dateless:close'].includes(query?.data)) return;
@@ -61,7 +62,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         }
         if (importOnly) return false;
         const origin = platform === 'tg' && query && tgOrigins.get(panelKey(query));
-        if (origin && query.data === 'close') return origin.cancel(query);
+        if (origin && tgSourceClose(query)) return origin.cancel(query);
         if (!work && /^work:cancel:\d+:[a-f0-9]{24}$/.test(query?.data ?? '')) {
             if (urgentOnly) return false;
             await answerCallback(query, 'Запрос устарел или недоступен').catch(() => {});
@@ -343,13 +344,15 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         }
         return body;
     }
-    async function progress(target, label, markup, signal, dots, caption, limit) {
+    async function progress(target, label, markup, signal, dots, caption, limit, photo) {
         const count = Math.min(dots, limit - label.length);
         if (count <= 0) return;
         await call(caption ? 'editMessageCaption' : 'editMessageText',
-            { ...target, [caption ? 'caption' : 'text']: label + '.'.repeat(count), reply_markup: markup }, signal, true);
+            { ...target, [caption ? 'caption' : 'text']: label + '.'.repeat(count), reply_markup: markup,
+                ...(photo && { show_caption_above_media: true }) }, signal, true);
     }
-    function indicator(target, label, markup, signal, onError = err => console.warn('worker progress: dots disabled for this operation:', err.message), caption = false) {
+    function indicator(target, label, markup, signal, onError = err => console.warn('worker progress: dots disabled for this operation:', err.message),
+        caption = false, photo = false) {
         const limit = caption && platform !== 'wb' ? 1024 : 4096;
         const next = workDots(() => limit - label.length);
         let tail = Promise.resolve(), disabled = false;
@@ -359,7 +362,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 const count = next(retry);
                 if (count) tail = tail.then(async () => {
                     if (signal.aborted || disabled) return;
-                    try { await progress(target, label, markup, signal, count, caption, limit); }
+                    try { await progress(target, label, markup, signal, count, caption, limit, photo); }
                     catch (err) {
                         disabled = true;
                         if (!signal.aborted) onError(err);
@@ -370,7 +373,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             flush: () => tail,
         };
     }
-    async function publish(args, file, signal, onRetry, onConfirmed, onSource = false, safeOnly = false) {
+    async function publish(args, file, signal, onRetry, onConfirmed, onSource = false) {
         const body = multipart(args, file);
         let uncertain = false;
         for (let attempt = 1;; attempt++) {
@@ -382,7 +385,6 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 throw new Error('Document edit not confirmed');
             } catch (err) {
                 signal.throwIfAborted();
-                if (safeOnly && err.code !== 429) throw err;
                 if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)
                     && !/message is not modified/i.test(err.description ?? err.message)) {
                     if (onSource && uncertain) throw new Error('Document edit not confirmed', { cause: err });
@@ -536,16 +538,18 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const cq = update.callback_query;
         const tgKey = platform === 'tg' && state && cq && panelKey(cq);
         if (tgKey && tgOrigins.has(tgKey)) {
-            if (cq.data === 'close') return state.cancelWork(cq);
+            if (tgSourceClose(cq)) return state.cancelWork(cq);
             return answerCallback(cq, 'Экспорт уже выполняется');
         }
         if (tgKey) {
             const recent = recentOrigins.get(tgKey);
             if (recent && recent.expires > Date.now()) {
                 const label = exportProgress(recent.format).slice(0, -1);
-                const body = incoming.caption ?? incoming.text ?? '';
+                const body = (incoming.caption ?? incoming.text ?? '').split('\n').at(-1);
                 const fromProgress = body.startsWith(label) && /^\.*$/.test(body.slice(label.length));
-                if (recent.closed || recent.format === tgSourceFormat(cq.data) && (fromProgress || recent.version === tgSourceVersion(incoming)))
+                const card = cards.decodeCard(cq.data);
+                const format = tgSourceFormat(card ? cards.pollingAction(card) : cq.data);
+                if (recent.closed || recent.format === format && (fromProgress || recent.version === tgSourceVersion(incoming)))
                     return answerCallback(cq, 'Запрос уже обработан');
             }
         }
@@ -614,20 +618,22 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             if (result !== true && result?.message_id !== source.message_id) throw new Error('Source panel edit not confirmed');
         };
         let tgOrigin;
-        async function runSourceExport(format, run) {
+        async function runSourceExport(format, run, head) {
             const chat_id = incoming.chat.id, message_id = incoming.message_id;
             const origin = { chat_id, message_id };
-            const media = Boolean(incoming.document || incoming.photo?.length);
+            const photo = Boolean(incoming.photo?.length), media = Boolean(incoming.document || photo);
             const editMethod = media ? 'editMessageCaption' : 'editMessageText';
             const field = media ? 'caption' : 'text';
-            const label = exportProgress(format);
+            const icon = exportProgress(format);
+            const headLimit = (media ? 1024 : 4096) - icon.length - 31;
+            const progressHead = head?.length > headLimit ? head.slice(0, headLimit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : head;
+            const label = progressHead ? `${progressHead}\n${icon}` : icon;
+            const photoCaption = photo ? { show_caption_above_media: true } : {};
             const topic = thread > 0 ? { message_thread_id: thread } : {};
             const controller = new AbortController();
             const signal = state.pollSignal ? AbortSignal.any([controller.signal, state.pollSignal]) : controller.signal;
             const user = cq.from?.id;
-            const button = `work:cancel:${user}:${randomBytes(12).toString('hex')}`;
-            const cancelMarkup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
-            let target = origin, dots, fallbackKey, inPlace = false, attempted = false, closed = false;
+            let replacement, dots, separate = false, attempted = false, closed = false;
             let cancelDone;
             const stop = state.watchWork?.();
             const discard = async panel => {
@@ -637,52 +643,69 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     if (!missingWorkMessage(new BotApiError(apiDescription(err), err.code))) throw err;
                 }
             };
-            const edit = async (method, panel, params, editSignal = signal) => {
+            const edit = async (method, panel, params) => {
+                signal.throwIfAborted();
                 try {
-                    const result = await call(method, { ...panel, ...params }, editSignal, true);
-                    editSignal.throwIfAborted();
+                    const result = await call(method, { ...panel, ...params }, signal, true);
+                    signal.throwIfAborted();
                     if (result !== true && result?.message_id !== panel.message_id) throw new Error('Source panel edit not confirmed');
                     return result;
                 } catch (err) {
                     if (!(err.code === 400 && /message is not modified/i.test(apiDescription(err)))) throw err;
                 }
             };
-            const restore = () => edit(editMethod, origin, { [field]: incoming[field] ?? '', reply_markup: sourceMarkup }).catch(() => {});
-            const send = async (text, reply_markup, newReply) => {
+            const editBody = (text, entities) => edit(editMethod, origin, { [field]: text, reply_markup: sourceMarkup,
+                ...(media ? { caption_entities: entities, ...photoCaption } : { entities }) });
+            const restore = () => editBody(incoming[field] ?? '', media ? incoming.caption_entities : incoming.entities)
+                .catch(err => { if (!canFallback(err)) throw err; });
+            const retryUpload = async (send, sendSignal = signal) => {
+                for (let attempt = 1; ; attempt++) {
+                    signal.throwIfAborted();
+                    try { return await send(sendSignal); }
+                    catch (err) {
+                        if (err.code !== 429 || attempt >= 3 || err.retryMs > 15000) throw err;
+                        await wait(err.retryMs || 1000, undefined, { signal });
+                    }
+                }
+            };
+            const fallback = async (text, file) => {
+                if (separate) {
+                    // Check the source before replying when the initial edit was refused.
+                    try { await edit('editMessageReplyMarkup', origin, { reply_markup: sourceMarkup }); }
+                    catch (err) { if (!canFallback(err)) throw err; }
+                } else await restore();
+                const args = { chat_id, ...topic, reply_parameters: { message_id } };
                 signal.throwIfAborted();
-                // Read the confirmation even if the user closes while sending, so we can remove a late send.
-                const result = await call('sendMessage', { chat_id, text, reply_markup, ...topic, ...newReply }, state.pollSignal, true);
+                // Keep reading the send confirmation after a user close to remove any late reply.
+                const result = file
+                    ? await retryUpload(sendSignal => call('sendDocument', multipart({ ...args, document: file, caption: text }, file), sendSignal, true),
+                        state.pollSignal ?? new AbortController().signal)
+                    : await call('sendMessage', { ...args, text }, state.pollSignal, true);
                 if (!Number.isSafeInteger(result?.message_id) || result.message_id <= 0 || result.message_id === message_id)
                     throw new Error('Export panel not confirmed');
-                if (controller.signal.aborted) await discard({ chat_id, message_id: result.message_id }).catch(() => {});
+                const panel = { chat_id, message_id: result.message_id };
+                if (controller.signal.aborted) await discard(panel).catch(() => {});
+                signal.throwIfAborted();
+                replacement = panel;
+                await edit('editMessageReplyMarkup', panel, { reply_markup: sourceMarkup }).catch(err => {
+                    if (!signal.aborted) log.warn('Telegram local: export reply keyboard edit failed');
+                });
                 signal.throwIfAborted();
                 return result;
-            };
-            const fallback = async () => {
-                const panel = await send(label, cancelMarkup, { reply_parameters: { message_id, allow_sending_without_reply: false } });
-                inPlace = false;
-                target = { chat_id, message_id: panel.message_id };
-                fallbackKey = `${chat_id}:${panel.message_id}`;
-                standalone.set(fallbackKey, { controller, user, button });
-                dots = indicator(target, label, cancelMarkup, signal);
             };
             async function finish(text) {
                 if (attempted || signal.aborted) return;
                 attempted = true;
-                await dots.flush();
+                await dots?.flush();
                 signal.throwIfAborted();
-                if (inPlace) {
-                    try { await edit(editMethod, origin, { [field]: media ? telegramCaption(text) : text, reply_markup: sourceMarkup }); }
+                if (!separate) {
+                    try { await editBody(media ? telegramCaption(text) : text); }
                     catch (error) {
                         if (!canFallback(error)) throw error;
-                        await restore();
-                        if (media) throw error;
-                        await fallback();
-                        await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
+                        if (media) { await restore(); return; }
+                        await fallback(text);
                     }
-                } else {
-                    await edit('editMessageText', target, { text, reply_markup: sourceMarkup });
-                }
+                } else if (!media) await fallback(text);
                 return true;
             }
             const close = async (panel, notify) => {
@@ -698,33 +721,38 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     const valid = Number.isSafeInteger(user) && user > 0 && user === query.from?.id && !signal.aborted && !closed;
                     if (valid) { closed = true; controller.abort(); }
                     const cancelling = (async () => {
-                        await answerCallback(query, valid ? 'Экспорт отменён' : 'Запрос устарел или недоступен').catch(() => {});
+                        await answerCallback(query, valid ? 'Экспорт отменён' : user !== query.from?.id
+                            ? 'Только инициатор операции' : 'Запрос устарел или недоступен').catch(() => {});
                         if (valid) {
                             await close(origin, true);
-                            if (target !== origin) await close(target, false);
+                            if (replacement) await close(replacement, false);
                         }
                         return true;
                     })();
                     if (valid) cancelDone = cancelling;
                     return cancelling;
                 },
-                finish,
+                finish, show: () => dots?.show(),
                 async attachment(_chat, _reply, fileFormat, make, measure = (_stage, fn) => fn()) {
                     signal.throwIfAborted();
-                    const [file, caption, text] = await make(signal, () => dots.show());
+                    const [file, caption, text] = await make(signal, () => dots?.show());
                     signal.throwIfAborted();
-                    if (!file) return text ? finish(text) : restore();
-                    await dots.flush();
-                    const upload = () => publish({ ...target, reply_markup: sourceMarkup,
-                        media: { type: 'document', media: file, caption: caption == null ? undefined : telegramCaption(caption) } },
-                    file, signal, () => dots.show(true), undefined, true, true);
+                    if (!file) return text ? finish(text) : !separate && restore();
+                    await dots?.flush();
+                    const shownCaption = caption == null ? undefined : telegramCaption(caption);
                     try {
                         const result = await measure('upload_publish', async () => {
-                            try { return await upload(); }
-                            catch (error) { if (!inPlace || !canFallback(error)) throw error; }
-                            await restore();
-                            await fallback();
-                            return upload();
+                            if (!separate) {
+                                const body = multipart({ ...origin, reply_markup: sourceMarkup,
+                                    media: { type: 'document', media: file, caption: shownCaption } }, file);
+                                try {
+                                    const sent = await retryUpload(editSignal => call('editMessageMedia', body, editSignal, true));
+                                    signal.throwIfAborted();
+                                    if (sent?.message_id !== message_id) throw new Error('Document edit not confirmed');
+                                    return sent;
+                                } catch (error) { if (!canFallback(error)) throw error; }
+                            }
+                            return fallback(shownCaption, file);
                         }, Boolean, { format: fileFormat, bytes: file.bytes.length });
                         attempted = true;
                         return result;
@@ -743,15 +771,13 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             tgOrigins.set(tgKey, tgOrigin);
             try {
                 try {
-                    await edit(editMethod, origin, { [field]: label, reply_markup: sourceMarkup });
-                    inPlace = true;
-                    dots = indicator(origin, label, sourceMarkup, signal, undefined, media);
+                    await editBody(label);
+                    dots = indicator(origin, label, sourceMarkup, signal, undefined, media, photo);
                 } catch (error) {
                     if (!canFallback(error)) throw error;
-                    if (media && (format === 'bell' || format === 'links' && cq.data.startsWith('foc:'))) throw error;
-                    await fallback();
+                    separate = true;
                 }
-                await dots.show();
+                await dots?.show();
                 signal.throwIfAborted();
                 return await run();
             } catch (err) {
@@ -761,7 +787,6 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             } finally {
                 await dots?.flush();
                 await cancelDone;
-                if (fallbackKey) standalone.delete(fallbackKey);
                 tgOrigins.delete(tgKey);
                 tgOrigin = undefined;
                 const recent = { format, closed, version: tgSourceVersion(incoming), expires: Date.now() + (closed ? 60000 : 3000) };
@@ -777,9 +802,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         const exportSignal = dna && (state.pollSignal ? AbortSignal.any([dna.controller.signal, state.pollSignal]) : dna.controller.signal);
         let exportWork;
         async function focusWithProgress(chat, key, radius, options) {
-            const work = exportWork;
-            const timer = work && setInterval(() => { void work.progress.show(true); }, 5000);
-            try { return await local.focusBell(chat, key, radius, { ...options, signal: work?.signal }); }
+            const work = exportWork, origin = tgOrigin;
+            const timer = (work || origin) && setInterval(() => { void (origin ? origin.show() : work.progress.show(true)); }, 5000);
+            try { return await local.focusBell(chat, key, radius, { ...options, signal: origin?.signal ?? work?.signal }); }
             finally {
                 if (timer) clearInterval(timer);
                 await work?.progress.flush();
@@ -1251,11 +1276,12 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
             catch (err) {
                 if (exportWork?.controller.signal.aborted) throw new BotApiError('message to edit not found', 400);
-                const menuEdit = platform === 'tg' && /^(?:rel:|tree:delete)/.test(action ?? '') && /^editMessage/.test(method);
+                const menuEdit = platform === 'tg' && /^(?:rel:|tree:delete|(?:foc:)?(?:det|mon):)/.test(action ?? '') && /^editMessage/.test(method);
                 throw new BotApiError(tgOrigin || menuEdit ? apiDescription(err) : err.message, err.code);
             }
         }, async () => {
-            const timer = cq?.id && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);
+            const localDetailTap = platform === 'tg' && /^(?:foc:)?(?:det|mon):/.test(action ?? '');
+            const timer = cq?.id && !localDetailTap && setTimeout(() => { acknowledge('Обрабатываю…').catch(() => {}); }, 750);
             try {
                 return await router.invoke(event, { update, local: context });
              } finally {

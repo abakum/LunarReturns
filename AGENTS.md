@@ -56,8 +56,8 @@ and true. For the full SDK reference (db, Bot API, fetch), see
    Оффлайн-репл для ВК: `node dev/vk-repl.mjs --fresh` (см. шапку файла)
    **репл-тест интерфейсного слоя VK-бота после правок, обязателен**.
 3. `node lunarreturns.js test "..."` — быстрая проверка ВК-логики без токена.
-Публикация в Telegram Serverless только после проверок, через GitHub Actions
-**Deploy tgcloud**. Сборка, миграция и проверка описаны в [TGCLOUD.md](TGCLOUD.md).
+Публикация в Telegram Serverless только после проверок: локально `make tgc`
+или через GitHub Actions **Deploy tgcloud**. См. [TGCLOUD.md](TGCLOUD.md).
 
 [Telegram Serverless]: https://core.telegram.org/bots/serverless
 
@@ -203,8 +203,7 @@ Full API in [docs/tgcloud-sdk.md](docs/tgcloud-sdk.md). The non-obvious parts:
 
 ## Deploy & migrate workflow
 
-Use [TGCLOUD.md](TGCLOUD.md) for Telegram Serverless deployment. Build and test
-with `npm run build:tgcloud` and `npm run test:tgcloud`, then use the manual
-**Deploy tgcloud** GitHub Actions workflow. Deploy the compiled ESM project
-in `.tgcloud/build/`, not the source tree. The workflow applies DB migrations
-as a separate step and verifies the platform-managed webhook.
+Use [TGCLOUD.md](TGCLOUD.md) for Telegram Serverless deployment. Run `make tgc`
+locally or start the manual **Deploy tgcloud** GitHub Actions workflow. Both
+build and test the compiled ESM project in `.tgcloud/build/`, not the source
+tree, then run the same script for DB migrations, publication and webhook checks.
