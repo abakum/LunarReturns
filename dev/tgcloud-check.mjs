@@ -139,7 +139,7 @@ if (process.argv[2] === '--run-bundle') {
         const uploads = () => apiCalls('editMessageMedia');
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
         const pageCap = 16;
-        let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, clockOffset = 0, beforePart, lateRows;
+        let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, yieldRender = false, clockOffset = 0, beforePart, lateRows;
         const submit = async (text, reply) => {
             const id = ++serial;
             await deliver(message, 'message', { chat, from, message_id: id, message_thread_id: thread, text, reply_to_message: reply }, false);
@@ -169,10 +169,13 @@ if (process.argv[2] === '--run-bundle') {
         db.all = async (sql, args) => {
             // These are full snapshot keyset reads, not the filtered address lookups.
             const table = / FROM (indi|fam|chil|edges) WHERE chat_id=:chat AND id>:after ORDER BY id LIMIT :size$/.exec(sql)?.[1];
-            if (delivery?.state.phase === 'viewer' && !table && /\b(?:FROM|JOIN) (?:indi|fam|chil|edges)\b/.test(sql))
+            const preflight = /SELECT count\(\*\) AS n FROM \(\s+SELECT 1 FROM indi WHERE chat_id=:chat AND birt_d IS NOT NULL AND birt_d<>'' LIMIT :size\)/.test(sql);
+            if (preflight) assert.equal(args[':size'], 1001);
+            if (delivery?.state.phase === 'viewer' && !table && !preflight && /\b(?:FROM|JOIN) (?:indi|fam|chil|edges)\b/.test(sql))
                 delivery.unexpectedReads.push(sql);
             if (!table || !delivery) return all(sql, args);
             const limit = args[':size'];
+            assert.ok(limit <= 2048);
             if (limit > pageCap) throw new Error('SQLITE_TOOBIG: mock page budget');
             const rows = await all(sql, args);
             delivery.pages.push({ table, after: args[':after'], limit, rows: rows.map(r => r.id) });
@@ -183,6 +186,8 @@ if (process.argv[2] === '--run-bundle') {
             return rows;
         };
         db.run = async (sql, args) => {
+            if (/^INSERT INTO ged_export_part\b/.test(sql))
+                assert.ok(new TextEncoder().encode(JSON.stringify(args)).length <= 480 * 1024);
             const hook = /^INSERT INTO ged_export_part\b/.test(sql) && beforePart;
             if (hook) {
                 beforePart = undefined;
@@ -190,6 +195,10 @@ if (process.argv[2] === '--run-bundle') {
             }
             const result = await run(sql, args);
             if (hook) lateRows = result.rowsAffected;
+            if (yieldRender && delivery?.state.viewer?.stage === 'render' && args?.[':partKind'] === 'bytes') {
+                yieldRender = false;
+                Date.now = () => realNow() + 7300;
+            }
             if (delivery && /^INSERT INTO runtime_journal\b/.test(sql)) {
                 delivery.log += args[':text'];
                 if (crowdAnnotations && delivery.state.viewer?.stage === 'annotations' && args[':text']?.trim().endsWith('export.viewer.annotations')) {
@@ -385,6 +394,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(pendingTasks.length, 1, `${format} ${route}: ${lastToast()}`);
                 pageDelay = format === 'html' && route === 'address' ? 7500 : 0;
                 crowdAnnotations = format === 'html' && route === 'address';
+                yieldRender = crowdAnnotations;
                 const steps = await drain();
                 pageDelay = 0;
                 const stages = steps.flatMap(stagesOf);
@@ -409,9 +419,10 @@ if (process.argv[2] === '--run-bundle') {
                         assert.ok(annotations[0].next.viewer.annotationCursor > 0);
                         assert.equal(annotations[1].state.viewer.annotationCursor, annotations[0].next.viewer.annotationCursor);
                     }
-                    const rendering = steps.find(step => step.state.viewer?.stage === 'render');
-                    assert.match(rendering.log, /export\.viewer\.render\.stream blocks=[1-9]\d*/);
-                    assert.doesNotMatch(rendering.log, /export\.viewer\.gedcom\.restore/);
+                    const rendering = steps.filter(step => step.state.viewer?.stage === 'render').map(step => step.log).join('');
+                    assert.match(rendering, /export\.viewer\.render\.stream blocks=[1-9]\d*/);
+                    if (route === 'address') assert.match(rendering, /export\.viewer\.render\.yield/);
+                    assert.doesNotMatch(rendering, /export\.viewer\.gedcom\.restore/);
                     assert.ok(steps.some(step => /export\.viewer\.gedcom\.position fromRecord=/.test(step.log)));
                     assert.ok(steps.every(step => !step.log.includes('export.viewer.gedcom.replay')));
                 } else assert.ok(!steps.some(step => step.state.viewer?.stage === 'annotations' || step.log.includes('export.viewer.render.stream')));
@@ -907,7 +918,7 @@ if (process.argv[2] === '--run-bundle') {
         });
         console.log('jubilee-cards-ok');
     } else if (exportOrigin) {
-        const { gedExportPart, indi, fam, chil, edges, focusView } = await import(new URL('schema.js', bundle));
+        const { gedExportPart, indi, fam, chil, edges, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
         let serial = 100, hook;
@@ -991,7 +1002,7 @@ if (process.argv[2] === '--run-bundle') {
                 await click(sourcePanel, 'export:' + format);
                 await drain();
                 assert.equal(last('editMessageMedia').message_id, source);
-                assert.ok(sourcePanel.document.filename.endsWith(ext));
+                assert.ok(sourcePanel.document.filename.endsWith(ext), `${format}: ${sourcePanel.caption ?? sourcePanel.text}`);
                 assert.ok(sourcePanel.document.bytes.length);
                 assert.deepEqual(sourcePanel.reply_markup, originalMarkup);
                 assert.equal(count('sendMessage'), start);
@@ -1119,6 +1130,40 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(calls.length, beforeReplay, 'Old task and watchdog cannot alter the current result');
             } finally { Date.now = clock; }
             assert.equal(await db.$count(gedExportPart), 0);
+
+            const large = Array.from({ length: 1800 }, (_, i) => ({ chatId: chat.id, xref: `L${i + 1}`,
+                name: `Персона ${i + 1} ` + 'Я'.repeat(145), birtD: '1950-01-07', note: 'annotation text'.repeat(110) }));
+            const largeKey = row => `${row.name} ${row.birtD}`;
+            await db.insert(indi).values(large).run();
+            await db.insert(fam).values({ chatId: chat.id, xref: 'LARGE', husb: large[0].xref }).run();
+            await db.insert(chil).values(large.slice(1, 94).map(({ xref }) => ({ chatId: chat.id, fam: 'LARGE', indi: xref }))).run();
+            await db.insert(edges).values(large.slice(1, 94).map(row => ({ chatId: chat.id, parent: largeKey(large[0]), child: largeKey(row), who: 'p' }))).run();
+            const largeMenu = panels.get(await open());
+            await click(largeMenu, 'export:html');
+            await drain();
+            const html = new TextDecoder().decode(largeMenu.document?.bytes);
+            const tree = JSON.parse(/<script id="tree-data" type="application\/json">(.*?)<\/script>/s.exec(html)?.[1]);
+            assert.ok(JSON.stringify(tree.annotations).length > 4 * 1024 * 1024);
+            assert.match(tree.gedcom, /Персона 1800 /);
+            assert.match(tree.gedcom, /annotation text/);
+            assert.match(tree.gedcom, /1 CHIL @L94@/);
+            assert.match((await db.select().from(runtimeJournal).get()).content, /export\.viewer\.render\.stream/);
+            const uploadsAfterHtml = count('editMessageMedia');
+            for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
+            assert.equal(await db.$count(gedExportPart), 0);
+            assert.equal(count('editMessageMedia'), uploadsAfterHtml);
+
+            const beforePdf = count('editMessageMedia');
+            await command('/pdf');
+            assert.equal(count('editMessageMedia'), beforePdf);
+            assert.match(last('editMessageText').text, /^🖨️ Лимит 1000 персон превышен\./);
+            const pdfLog = (await db.select().from(runtimeJournal).get()).content.split('export.viewer.pdf.preflight').at(-1);
+            assert.doesNotMatch(pdfLog, /export\.viewer\.read\.indi/);
+            assert.equal(await db.$count(gedExportPart), 0);
+            await db.run("DELETE FROM edges WHERE chat_id=1 AND parent LIKE 'Персона %'");
+            await db.run("DELETE FROM chil WHERE chat_id=1 AND fam='LARGE'");
+            await db.run("DELETE FROM fam WHERE chat_id=1 AND xref='LARGE'");
+            await db.run("DELETE FROM indi WHERE chat_id=1 AND xref LIKE 'L%'");
 
             const hero = 'Родитель 1950-01-01', chatId = chat.id;
             const children = Array.from({ length: 1000 }, (_, i) => ({ chatId, xref: `I${i + 3}`, name: `Ребёнок ${i}`, birtD: '1980-01-01' }));
@@ -2510,11 +2555,9 @@ if (process.argv[2] === '--run-bundle') {
         assert.match(out, /jubilee-cards-ok/);
     });
 
-    test('built tgcloud publishes unfocused slash menu exports on their source panel', t => {
-        const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-export-origin-'));
-        t.after(() => rmSync(dir, { recursive: true, force: true }));
+    test('built tgcloud publishes unfocused slash menu exports on their source panel', () => {
         execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--export-origin'], {
-            cwd: repo, encoding: 'utf8', timeout: 35000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+            cwd: repo, encoding: 'utf8', timeout: 120000, env: { ...process.env, LR_DEV_DB: ':memory:' },
         });
     });
 

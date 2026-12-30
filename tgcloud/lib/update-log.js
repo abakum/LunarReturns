@@ -6,6 +6,7 @@ function errorCode(error) {
     const code = error?.code;
     if (Number.isInteger(code) && code >= 0 && code <= 999) return `code=${code}`;
     const codeText = typeof code === 'string' ? code : '';
+    if (/^VIEWER_[A-Z_]+$/.test(codeText)) return codeText;
     const detail = error?.description ?? error?.message;
     const message = codeText + (typeof detail === 'string' ? ' ' + detail : '');
     if (message) {

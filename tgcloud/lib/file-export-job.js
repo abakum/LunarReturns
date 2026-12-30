@@ -1,11 +1,12 @@
 import { api, db, InputFile, tasks } from 'sdk';
 import { and, eq } from 'sdk/db';
-import { focusView, gedExportPart } from '../schema.js';
+import { focusView } from '../schema.js';
 import { acquireSourcePanel, hasOtherReaders, readExportGate, releaseGate, retireSourcePanel, sourceExportGates } from './chat-gate.js';
 import { changeExport, claimExport, createExport, exportPartPrefix, exportSqlOwner, exportState, finishExport, nextExport,
     ownsExport, wakeExport } from './export-watchdog.js';
 import { VIEW_AGE, branchFlatText, edgeKids, editWorkText, flatRowsFrom, focusHead, getSettings, isDatelessView, missingWorkMessage, snapshotGedcomRecords } from './bot.js';
 import { CHART_LIMIT_MESSAGE, fileBaseOf } from './chart.cjs';
+import { viewerOutput, viewerPartSize } from './viewer-io.js';
 import { exportProgress, exportToast, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
@@ -19,13 +20,13 @@ import { telegramCaption } from './text.cjs';
 import { advanceViewer } from './viewer-relay.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
-const exportLimitMessage = error => error.message === CHART_LIMIT_MESSAGE ? CHART_LIMIT_MESSAGE
+const exportLimitMessage = error => error.message === CHART_LIMIT_MESSAGE || /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) ? error.message
     : /^(?:PDF|EPUB|HTML): лимит [^\n]{1,160}$/.exec(error.message ?? '')?.[0];
 const task = 'exportFiles';
 const options = (state, index) => ({ inline_keyboard: [[{ text: '❌', callback_data: `xf:${state.id}:${index}` }]] });
 const key = (state, index) => exportPartPrefix(state) + index;
 const topic = payload => payload.message_thread_id > 0 ? { message_thread_id: payload.message_thread_id } : {};
-const partSize = 32768;
+const partSize = viewerPartSize;
 const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const confirmedId = sent => Number.isSafeInteger(sent?.message_id) && sent.message_id > 0;
 const captionLimit = 1024;
@@ -46,7 +47,7 @@ function payloadOf(kind, source, format, origin) {
         return payload;
     }
     if (origin) {
-        payload.document = message.document;
+        if (message.document) payload.document = true;
         if (message.photo?.length) payload.photo = true;
     }
     return { id: source.id, from: source.from, data: origin && !source.data.startsWith('foc:export:') ? `export:${format}` : source.data, message: payload };
@@ -404,15 +405,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (file.retryAt) await point(index, file);
                 const validate = origin && state.format === 'gedcom' ? parts => parts[0]?.startsWith('0 HEAD\n')
                     && /(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? '') : undefined;
-                const bytes = file.lines ? await readExportRecords(key(state, index), file.cursor, deadline, validate) : new Uint8Array(file.size);
-                for (let seq = 0; !file.lines && seq * partSize < file.size; seq++) {
-                    guardGedcom(deadline);
-                    const offset = seq * partSize;
-                    const part = await db.select({ content: gedExportPart.content }).from(gedExportPart)
-                         .where(eq(gedExportPart.key, key(state, index)), eq(gedExportPart.kind, 'bytes'), eq(gedExportPart.seq, seq)).get();
-                    if (!part || part.content.length !== 2 * Math.min(partSize, file.size - offset)) throw new Error('Incomplete export buffer');
-                    for (let j = 0; j < part.content.length; j += 2) bytes[offset + j / 2] = parseInt(part.content.slice(j, j + 2), 16);
-                }
+                const bytes = file.lines ? await readExportRecords(key(state, index), file.cursor, deadline, validate)
+                    : await viewerOutput(db, key(state, index), file.size, check);
                 guardGedcom(deadline);
                 await journal.checkpoint(`export.files id=${id} file=${index} upload bytes=${bytes.length}`);
                 guardGedcom(deadline);
@@ -455,7 +449,9 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                     await save(s => ({ ...s, files: { ...s.files, [index]: { ...s.files[index], phase: 'unconfirmed' } } }));
                 } else if (state.files[index]?.phase !== 'cancelled') {
                     await patchFile(index, { phase: 'failed' });
-                    if (!state.stopping && !(origin && missingWorkMessage(error))) await showError(file.panel, 'Не удалось выложить файл.');
+                    if (!state.stopping && !(origin && missingWorkMessage(error))) await showError(file.panel,
+                        exportLimitMessage(error) ?? (error instanceof GedcomDeadline
+                            ? 'Не удалось прочитать файл для отправки за 9 секунд.' : 'Не удалось выложить файл.'));
                 }
             }
             await schedulePublish();
@@ -602,8 +598,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             try {
                 await progress();
                 const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'), outputKey: key(state, '0'),
-                    check, progress, owner: () => exportSqlOwner(row),
-                    batchAnnotations: viewer.format === 'html', resumeGedcomRecords: viewer.format === 'html' });
+                    check, progress, owner: () => exportSqlOwner(row) });
                 if (result.viewer) {
                     if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
                 } else {
@@ -612,6 +607,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                         await schedulePublish();
                 }
             } catch (error) {
+                if (error.code === 'VIEWER_DB_WRITE') journal.step(`export.viewer.limit code=${error.code} ${error.detail}`);
                 journal.error('export.viewer', error);
                 if (!handedOff && await patchFile('0', { phase: 'failed' }, 'panel')) {
                     const limit = exportLimitMessage(error);

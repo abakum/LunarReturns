@@ -44,7 +44,7 @@ function createExportPool(timing, testOptions, idleMs = 90000) {
             if (active.signal?.aborted) {
                 pending.reject(new Error('VK job cancelled'));
                 active.release();
-            } else if (msg.error !== undefined) pending.reject(new Error(msg.error));
+            } else if (msg.error !== undefined) pending.reject(Object.assign(new Error(msg.error), { code: msg.code, detail: msg.detail }));
             else pending.resolve(msg.result);
         });
         current.on('error', e => { if (worker === current) retire(e); });

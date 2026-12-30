@@ -694,7 +694,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
             if (!focus?.addressedEvents) console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
-        if (format === 'html' && fileExport?.startViewer) {
+        if ((format === 'html' || format === 'pdf') && fileExport?.startViewer) {
             const linked = await db.get(`SELECT 1 FROM fam WHERE chat_id=:chat AND (husb IS NOT NULL OR wife IS NOT NULL)
                 UNION ALL SELECT 1 FROM chil WHERE chat_id=:chat LIMIT 1`, { ':chat': chatId });
             if (!linked) return await report('связей пока нет');

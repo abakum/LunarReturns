@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createExportPool } from '../tgcloud/lib/export-pool.cjs';
 import { treeReadPageRows } from '../tgcloud/lib/tree-read-page.js';
+import { viewerPageRows, viewerParts, viewerSize, writeViewerBlocks } from '../tgcloud/lib/viewer-io.js';
 import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -378,6 +379,41 @@ test('WB /ctoday hands off paged reads and publications with SQLite marks and no
     assert.ok(marks.some(mark => mark.stage === 'today.end' && mark.outcome === 'unconfirmed' && mark.overBudget));
 });
 
+test('WB cloud viewer IO keeps byte budgets and resumes a split write without gaps', async () => {
+    const data = new Map(), writes = [], reads = [];
+    const blocks = ['Я📖"\\'.repeat(45), 'f0'.repeat(240), 'ёж'.repeat(120), 'last'];
+    let lose = true;
+    const storage = {
+        run(_sql, args) {
+            assert.ok(viewerSize(args) <= 850);
+            const seq = args[':partSeq'], batch = JSON.parse(args[':blocks']);
+            writes.push(seq);
+            batch.forEach((content, i) => data.set(seq + i, content));
+            if (lose && writes.length === 2) throw new Error('Lost write response');
+            return { rowsAffected: batch.length };
+        },
+        all(_sql, args) {
+            const from = args[':from'], size = args[':size'];
+            reads.push([from, size]);
+            if (size > 1) throw new Error('SQLITE_TOOBIG');
+            return [{ seq: from, content: data.get(from) }];
+        },
+    };
+    const options = { key: 'abc', kind: 'fixture', seq: 0, blocks, check() {}, owner: () => ({ sql: '1', args: {} }), maxBytes: 850 };
+    await assert.rejects(writeViewerBlocks(storage, options), /Lost write response/);
+    lose = false;
+    await writeViewerBlocks(storage, options);
+    assert.deepEqual([...data.entries()], blocks.map((text, seq) => [seq, text]));
+    const output = [];
+    for await (const text of viewerParts(storage, 'abc', 'fixture', blocks.length, () => {})) output.push(text);
+    assert.deepEqual(output, blocks);
+    assert.deepEqual(reads, [[0, 4], [0, 2], [0, 1], [1, 1], [2, 1], [3, 1]]);
+    assert.equal(viewerPageRows(2049), 2048);
+    await assert.rejects(writeViewerBlocks(storage, { ...options, maxBytes: 10 }), { code: 'VIEWER_DB_WRITE' });
+    const oversized = { all() { throw new Error('SQLITE_TOOBIG'); } };
+    await assert.rejects(viewerParts(oversized, 'abc', 'fixture', 1, () => {}).next(), { code: 'VIEWER_DB_READ' });
+});
+
 test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
     const s = await setup(t);
     const db = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
@@ -391,13 +427,19 @@ test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
         INSERT INTO fam(chat,xref,husb) VALUES (55,'F1','I1'),(55,'F2','10'),(55,'F3','2');
         INSERT INTO chil(chat,fam,indi) VALUES (55,'F1','10'),(55,'F2','2'),(55,'F3','I4');
         INSERT INTO links(chat,p,c) VALUES (55,'Анна 1950-01-07','Борис 1970-01-07'),(55,'Борис 1970-01-07','Вера 1990-01-07'),(55,'Вера 1990-01-07','Дарья 2010-01-07');
+        INSERT INTO fam(chat,xref,husb,wife) VALUES (55,'NOISE','N1','N2');
+        INSERT INTO chil(chat,fam,indi) SELECT 55,'NOISE',xref FROM indi WHERE chat=55 AND rowid BETWEEN 7 AND 726;
+        INSERT INTO links(chat,p,c) SELECT 55,'Noise 1 1980-05-01',name||' '||birt_d FROM indi WHERE chat=55 AND rowid BETWEEN 7 AND 726;
+        INSERT INTO links(chat,p,c) SELECT 55,'Noise 2 1980-05-01',name||' '||birt_d FROM indi WHERE chat=55 AND rowid BETWEEN 7 AND 726;
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1800)
         INSERT INTO indi(chat,xref,name,birt_d,note) SELECT 56,'I'||i,'Member '||i||' '||hex(zeroblob(175)),
             '1950-01-07',replace(hex(zeroblob(105)),'00','annotation text') FROM n;
         INSERT INTO fam(chat,xref,husb) VALUES (56,'F1','I1');
-        INSERT INTO chil(chat,fam,indi) VALUES (56,'F1','I2');
+        INSERT INTO chil(chat,fam,indi) SELECT 56,'F1',xref FROM indi WHERE chat=56 AND rowid > (SELECT rowid FROM indi WHERE chat=56 AND xref='I1')
+            ORDER BY rowid LIMIT 90;
         INSERT INTO links(chat,p,c) SELECT 56, a.name||' 1950-01-07', b.name||' 1950-01-07'
-            FROM indi a JOIN indi b ON a.chat=b.chat WHERE a.chat=56 AND a.xref='I1' AND b.xref='I2';`);
+            FROM indi a JOIN chil c ON c.chat=a.chat AND c.fam='F1' JOIN indi b ON b.chat=c.chat AND b.xref=c.indi
+            WHERE a.chat=56 AND a.xref='I1';`);
     db.prepare("UPDATE indi SET note=? WHERE chat=55 AND xref='I1'").run('Text </script> \\ " \u2028 \u2029 \u{1F642}');
     const uploads = [], outputs = [];
     const refs = cards.pollingMarkup({ inline_keyboard: [[{ text: '🔔', callback_data: 'focbell' }]] },
@@ -405,9 +447,10 @@ test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
     const quoted = { message_id: 41, chat: { id: 55, type: 'private' }, from: { id: 22, is_bot: true }, text: 'Анна 1950-01-07', reply_markup: refs };
     await s.run(async (method, params, stop) => {
         if (method === 'getUpdates') {
-            if (params.offset === 0) return ok([message(1, '/chtml3@another_bot Анна 1950-01-07'), message(2, '/chtml3@test_bot Анна 1950-01 --budget=3'),
+            if (params.offset === 0) return ok([message(1, '/chtml3@another_bot Анна 1950-01-07'), message(2, '/chtml3@test_bot Анна 1950-01'),
                 { update_id: 3, message: { ...message(3, '/chtml3').message, reply_to_message: quoted } }, message(4, '/html3 Анна 1950-01-07'),
-                ...['/chtml', '/html'].map((command, i) => ({ update_id: 5 + i, message: { ...message(5 + i, command).message, chat: { id: 56, type: 'private' } } }))]);
+                ...['/chtml', '/html'].map((command, i) => ({ update_id: 5 + i, message: { ...message(5 + i, command).message, chat: { id: 56, type: 'private' } } })),
+                message(7, '/chtml3 Анна 1950-01-07 --profile=local')]);
             await stop.abort();
             return ok([]);
         }
@@ -425,6 +468,7 @@ test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
     const whole = uploads.filter(row => row.chat === 56).map(row => row.bytes);
     assert.ok(focused.every(html => html.equals(focused[0])), 'Same bytes for both stand routes and the ordinary command');
     assert.ok(whole[0].equals(whole[1]), 'Same bytes for whole-tree exports');
+    assert.ok(outputs.some(([, text]) => text === 'Стенд /chtml использует только облачный профиль и бюджет.'));
     assert.match(whole[0].toString(), /Member 1800/);
     assert.ok(whole[0].length > 4 * 1024 * 1024);
     assert.match(focused[0].toString(), /Дарья/);
@@ -435,11 +479,12 @@ test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
     const marks = s.logs.filter(line => line.startsWith('WB Chat: chtml ')).map(line => JSON.parse(line.slice('WB Chat: chtml '.length)));
     assert.equal(marks.filter(mark => mark.phase === 'render' && mark.stage.startsWith('export.viewer.render.stream blocks=')).length, 3);
     assert.ok(!marks.some(mark => mark.phase === 'render' && mark.stage.startsWith('export.viewer.gedcom.restore')));
-    const first = marks.filter(mark => mark.budgetMs === 3000);
+    assert.ok(marks.every(mark => mark.budgetMs === 9000));
+    const first = marks.filter(mark => mark.operation === marks[0].operation);
     assert.equal(first.filter(mark => mark.stage === 'export.viewer.read.indi').length, 10);
     const large = marks.find(mark => mark.stage.startsWith('export.viewer.model.size') && mark.stage.includes('chart=skipped'));
     assert.ok(large);
-    assert.match(large.stage, /chart=skipped chartUnits=0.*annotationUnits=0.*limitUnits=33554432$/);
+    assert.match(large.stage, /chart=skipped chartUnits=0.*annotationUnits=0.*limitUnits=4194304$/);
     assert.ok(Number(/modelUnits=(\d+)/.exec(large.stage)[1]) < 4 * 1024 * 1024);
     const slices = marks.filter(mark => mark.operation === large.operation && mark.stage.startsWith('export.viewer.annotations.saved'));
     let cursor = 0, units = 0;
@@ -452,7 +497,7 @@ test('WB /chtml3 uses the cloud stages on disk and matches /html3', async t => {
         units = +size;
     }
     assert.equal(cursor, 1800);
-    assert.ok(units > 1024 * 1024, 'Fixture exercises multi-block annotation storage');
+    assert.ok(units > 4 * 1024 * 1024, `Fixture crosses the former annotation limit: ${units}`);
     for (const stage of ['export.viewer.model.selection', 'export.viewer.gedcom', 'export.viewer.gedcom.restore', 'export.viewer.model.chart', 'export.viewer.annotations', 'export.viewer.render'])
         assert.ok(first.some(mark => mark.stage === stage), stage);
     const yielded = marks.find(mark => mark.stage.startsWith('export.viewer.gedcom.yield from=0 cursor=2048'));
@@ -515,7 +560,7 @@ test('WB /chtml cancellation or budget timeout stops worker and leaves no stagin
         let cancel, failure, removed;
         await s.run(async (method, params, stop) => {
             if (method === 'getUpdates') {
-                if (params.offset === 0) return ok([message(1, 'Анна 1950-01-07'), message(2, `/chtml3 Анна 1950-01-07 --budget=${abort ? 9 : 1}`)]);
+                if (params.offset === 0) return ok([message(1, 'Анна 1950-01-07'), message(2, '/chtml3 Анна 1950-01-07')]);
                 if (abort && params.offset === 3) {
                     await entered.promise;
                     if (stopStage === 'render') {

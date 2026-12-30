@@ -5,6 +5,7 @@ import { snapshotGedcomRecords } from './bot.js';
 import { fileBaseOf } from './chart.cjs';
 import { GEDCOM_BACKUP_NAME } from './text.cjs';
 import { treeReadPageRows } from './tree-read-page.js';
+import { viewerReadLimit, viewerSize, viewerSizeError } from './viewer-io.js';
 
 export const gedcomBudget = 9000;
 export const emptyButtons = { inline_keyboard: [] };
@@ -38,7 +39,7 @@ export async function readGedcom(chatId, deadline, journal, stage = 'gedcom', in
 }
 
 export async function* readTreePages(chatId, deadline, table, fields, { journal, stage, tracePage, joins = '', extra = '', filter = '', params = {},
-    cursor = 0, pageRows = treeReadPageRows, pageNumber = 1, onPage, beforePage } = {}) {
+    cursor = 0, pageRows = treeReadPageRows, pageNumber = 1, onPage, beforePage, maxResponseBytes } = {}) {
     const stageTable = `${stage}.read.${table}`;
     if (journal) await journal.checkpoint(stageTable);
     const qualifier = joins ? `${table}.` : '';
@@ -56,9 +57,16 @@ export async function* readTreePages(chatId, deadline, table, fields, { journal,
         }
         const started = tracePage && Date.now();
         let page;
-        try { page = await db.all(query, { ...params, ':chat': chatId, ':after': after, ':size': size }); }
+        try {
+            page = await db.all(query, { ...params, ':chat': chatId, ':after': after, ':size': size });
+            if (maxResponseBytes && viewerSize(page) > maxResponseBytes) throw new Error('SQLite response size limit');
+        }
         catch (error) {
-            if (size === 1 || !/SQLITE_TOOBIG|too (?:big|large)|(?:size|length) limit/i.test(`${error?.code} ${error?.message}`)) throw error;
+            if (!viewerSizeError(error)) throw error;
+            if (size === 1) {
+                if (maxResponseBytes) throw viewerReadLimit('Строка древа превышает предел чтения базы.', error);
+                throw error;
+            }
             size >>= 1;
             if (tracePage) await tracePage(`${label} resize next_limit=${size} sql_ms=${Date.now() - started}`, true);
             continue;

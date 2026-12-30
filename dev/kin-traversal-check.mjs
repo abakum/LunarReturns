@@ -73,4 +73,34 @@ for (let r = 1; r <= 5; r++) {
     assert.deepEqual([...focusGraphDist(cyclic, [], 'Hero', r)].sort(),
         [...focusGraphDist(cyclic.slice().reverse(), [], 'Hero', r)].sort());
 }
+// Compare queue order as well as distance with the original explicit clique.
+function cliqueDist(edges, marriages, hero, radius) {
+    const parents = new Map(), children = new Map(), spouses = new Map(), siblings = new Map();
+    const add = (map, k, v) => { if (!map.has(k)) map.set(k, []); map.get(k).push(v); };
+    for (const [p, c] of edges) { add(children, p, c); add(parents, c, p); }
+    for (const [a, b] of marriages) { add(spouses, a, b); add(spouses, b, a); }
+    const groups = new Map();
+    for (const [child, ps] of parents) if (ps.length === 2) add(groups, ps.slice().sort().join('|'), child);
+    for (const group of groups.values()) for (const [i, a] of group.entries()) for (const b of group.slice(0, i)) {
+        add(siblings, a, b); add(siblings, b, a);
+    }
+    const distance = new Map([[hero, 0]]), seen = [new Set([hero]), new Set()], queue = [[hero, 0, 0]];
+    for (const [key, d, down] of queue) {
+        if (d >= radius) continue;
+        for (const [map, phase] of [...(!down ? [[parents, 0], [siblings, 1]] : []), [children, 1], [spouses, 0]]) {
+            for (const other of map.get(key) ?? []) {
+                if (seen[phase].has(other)) continue;
+                seen[phase].add(other);
+                if (!distance.has(other)) distance.set(other, d + 1);
+                queue.push([other, d + 1, phase]);
+            }
+        }
+    }
+    return distance;
+}
+const options = [['Hero', 'Spouse'], ['Full', 'Half'], ['Hero', 'Full']];
+const siblingEdges = [...cyclic, ...Array.from({ length: 16 }, (_, i) => [['Mother', `S${i}`], ['Father', `S${i}`]]).flat()];
+for (const edges of [siblingEdges, siblingEdges.toReversed()]) for (const hero of ['Hero', 'Mother', 'S14', 'Half']) {
+    for (let r = 1; r <= 9; r++) assert.deepEqual([...focusGraphDist(edges, options, hero, r)], [...cliqueDist(edges, options, hero, r)]);
+}
 console.log('Phased traversal: oracle, R1–5, half/full siblings, shared children, explicit marriages, cycles and bounded candidates OK');

@@ -15,6 +15,7 @@ import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.c
 import { addressedEvents, eventAt, focusBell, familyFocusSelection } from '../tgcloud/lib/local-focus.cjs';
 import { telegramCaption } from '../tgcloud/lib/text.cjs';
 import { callbackToast, exportProgress } from '../tgcloud/lib/menu-layout.cjs';
+import { gedcomBudget, guardGedcom } from '../tgcloud/lib/gedcom-job.js';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
@@ -396,7 +397,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
         }
     }
-    async function cloudHtmlStand(incoming, command, radius, budgetMs) {
+    async function cloudHtmlStand(incoming, command, radius) {
+        const budgetMs = gedcomBudget;
         const chatId = incoming.chat.id, user = incoming.from?.id, key = randomBytes(12).toString('hex');
         const reply = { chat_id: chatId, ...(incoming.message_thread_id > 0 && { message_thread_id: incoming.message_thread_id }),
             reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } };
@@ -472,19 +474,21 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 await persist(0);
                 while (queue.length) {
                     await yieldIO(undefined, { signal });
-                    const step = queue.shift(), phase = viewer.stage, start = performance.now();
+                    const step = queue.shift(), phase = viewer.stage, start = performance.now(), deadline = Date.now() + budgetMs;
                     lastStep = step;
                     lastStage = phase;
                     await renew(step, phase);
                     record('start', { step, phase, cursor: viewer.cursor ?? 0 });
                     if (phase === 'publish') {
                         const { name, type, size, caption } = viewer.document;
-                        const bytes = await state.isolated(() => readWbViewerOutput(state.connection, key, size));
+                        const check = () => { signal.throwIfAborted(); guardGedcom(deadline); };
+                        const bytes = await state.isolated(() => readWbViewerOutput(state.connection, key, size, check));
                         await dots.flush();
+                        check();
                         const file = new InputFile(bytes, name, { type });
                         const result = await call('editMessageMedia', multipart({ ...target, reply_markup: empty,
                             media: { type: 'document', media: file, caption: telegramCaption(caption) } }, file),
-                            AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]), true);
+                             AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]), true);
                         signal.throwIfAborted();
                         if (result?.message_id !== panel.message_id) throw new Error('HTML publication not confirmed');
                         record('sent', { step, phase, bytes: size, ms: Math.round(performance.now() - start) });
@@ -495,7 +499,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                         if (stage) { lastStage = stage.split(' ', 1)[0]; record(stage, { step, phase }); void dots.show(); }
                     });
                     let result;
-                    try { result = await lease.step('wb_viewer_step', { file, chatId, step, key, budgetMs, gate }); }
+                    try { result = await lease.step('wb_viewer_step', { file, chatId, step, key, gate }); }
                     finally { lease.release(); }
                     signal.throwIfAborted();
                     stepSignal.throwIfAborted();
@@ -506,10 +510,11 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             });
         } catch (error) {
             record(signal.aborted ? 'cancelled' : 'failed', { step: lastStep, at: lastStage,
-                code: /^HTML: лимит /.test(error.message) ? 'VIEWER_LIMIT' : error.code ?? error.name });
+                 code: error.code ?? (/^HTML: лимит /.test(error.message) ? 'VIEWER_LIMIT' : error.name), detail: error.detail });
             if (target && !signal.aborted) {
                 await dots.flush();
-                const text = /^HTML: лимит /.test(error.message) ? error.message : 'Не удалось завершить шаг HTML за заданный бюджет или подтвердить отправку.';
+                const text = /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) || /^HTML: лимит /.test(error.message) ? error.message
+                    : 'Не удалось завершить шаг HTML за заданный бюджет или подтвердить отправку.';
                 await call('editMessageText', { ...target, text, reply_markup: empty }, signal, true).catch(() => {});
             }
         } finally {
@@ -550,11 +555,10 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             && /^\/chtml([1-9])?(?:@(\w+))?(?:[ \t]+(.*))?$/i.exec(incoming.text?.trim() ?? '');
         if (htmlStand) {
             if (htmlStand[2] && htmlStand[2].toLowerCase() !== bot.username?.toLowerCase()) return;
-            const arg = htmlStand[3] ?? '', budgetArg = /(?:^|\s)--budget=(\S+)$/.exec(arg);
-            const budget = budgetArg ? Number(budgetArg[1]) : 9;
-            if (!Number.isSafeInteger(budget) || budget < 1 || budget > 300) return call('sendMessage', { chat_id: incoming.chat.id,
-                text: 'Укажите бюджет шага от 1 до 300 с: /chtml3 Имя ДР --budget=3', ...(thread > 0 && { message_thread_id: thread }) });
-            return cloudHtmlStand(incoming, budgetArg ? arg.slice(0, budgetArg.index).trim() : arg, +(htmlStand[1] ?? 1), budget * 1000);
+            const arg = htmlStand[3] ?? '';
+            if (/(?:^|\s)--(?:budget|profile)(?:=\S*)?(?:\s|$)/.test(arg)) return call('sendMessage', { chat_id: incoming.chat.id,
+                text: 'Стенд /chtml использует только облачный профиль и бюджет.', ...(thread > 0 && { message_thread_id: thread }) });
+            return cloudHtmlStand(incoming, arg, +(htmlStand[1] ?? 1));
         }
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
             const today = /^\/ctoday(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');

@@ -144,6 +144,7 @@ parentPort.on('message', async ({ op, input }) => {
         const binary = Array.isArray(result) ? result[1] : result;
         parentPort.postMessage({ result, ms: Math.round(performance.now() - started) }, binary instanceof Uint8Array ? [binary.buffer] : []);
     } catch (e) {
-        parentPort.postMessage({ error: e.message, ms: Math.round(performance.now() - started) });
+        parentPort.postMessage({ error: e.message, ...(op === 'wb_viewer_step' && { code: e.code, detail: e.detail }),
+            ms: Math.round(performance.now() - started) });
     }
 });

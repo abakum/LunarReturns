@@ -23,9 +23,9 @@ function focusListMessage(head, body) {
     return head + (shown ? "\n" + shown : "");
 }
 
-function focusDepth(pairs, spousePairs, key, maxRadius = 5) {
+function focusDepth(pairs, spousePairs, key, maxRadius = 5, check) {
     let m = 0;
-    for (const d of focusGraphDist(pairs, spousePairs, key, maxRadius).values())
+    for (const d of focusGraphDist(pairs, spousePairs, key, maxRadius, check).values())
         if (d > m) { m = d; if (m >= maxRadius) return maxRadius; }
     return m;
 }
@@ -111,7 +111,7 @@ function prepareFocusList(pairs, spousePairs, sexOf, check, label = createKinLab
 // Возвращает Map ключ → дистанция (узлы дальше radius не включаются)
 // В кровном сегменте подъём разрешён только до первого спуска/сиблинга;
 // явный брак начинает новый сегмент. Общий ребёнок не заменяет брак.
-function focusGraphDist(pairs, spousePairs, key, radius) {
+function focusGraphDist(pairs, spousePairs, key, radius, check) {
     const parentsOf = new Map(), kidsOf = new Map(), spousesOf = new Map(), siblingsOf = new Map();
     const put = (map, a, b) => { if (!map.has(a)) map.set(a, []); map.get(a).push(b); };
     for (const [p, c] of pairs) {
@@ -120,33 +120,31 @@ function focusGraphDist(pairs, spousePairs, key, radius) {
     for (const [a, b] of spousePairs) { put(spousesOf, a, b); put(spousesOf, b, a); }
     // сиблинговое ребро — только полнокровным: дети одной родительской пары
     // (полукровные без ребра идут вверх+вниз = 2, сводные — через брак = 3);
-    // клика всех пар детей — дистанция сиблингов всегда 1, независимо от
-    // порядка строк связей (SELECT по индексу отдаёт их по алфавиту,
-    // ТГ-копия — по id; звезда от kids[0] давала дистанцию 2 «лишним»
-    // сиблингам — ВК терял Феодору Алексеевну из радиуса 1 Петра I
-    // на Romanov_family.ged)
+    // Keep clique distances and order without materializing quadratic edges.
     const groups = new Map(); // «родитель1|родитель2» → дети
     for (const [c, ps] of parentsOf) {
         if (ps.length === 2) {
             const g = ps.slice().sort().join("|");
             if (!groups.has(g)) groups.set(g, []);
-            groups.get(g).push(c);
+            const members = groups.get(g);
+            members.push(c);
+            siblingsOf.set(c, members);
         }
     }
-    for (const kids of groups.values())
-        for (let i = 1; i < kids.length; i++)
-            for (let j = 0; j < i; j++) {
-                put(siblingsOf, kids[j], kids[i]); put(siblingsOf, kids[i], kids[j]);
-            }
+    const expanded = new Map();
     const dist = new Map([[key, 0]]);
     // The same person reached during descent cannot veto an ascending state.
     const seen = [new Set([key]), new Set()];
     const queue = [[key, 0, 0]];
     for (let qi = 0; qi < queue.length; qi++) {
+        if (!(qi % 256)) check?.();
         const [k, d, down] = queue[qi];
         if (d >= radius) continue;
-        const step = (map, phase) => {
-            for (const x of map.get(k) || []) {
+        const step = (members, phase, except) => {
+            if (!members) return;
+            for (const [i, x] of members.entries()) {
+                if (!(i % 256)) check?.();
+                if (x === except) continue;
                 if (seen[phase].has(x)) continue;
                 seen[phase].add(x);
                 if (!dist.has(x)) dist.set(x, d + 1);
@@ -154,11 +152,16 @@ function focusGraphDist(pairs, spousePairs, key, radius) {
             }
         };
         if (!down) {
-            step(parentsOf, 0);
-            step(siblingsOf, 1);
+            step(parentsOf.get(k), 0);
+            const siblings = siblingsOf.get(k);
+            if (siblings) {
+                // After the first expansion, only its source can still lack a down state.
+                if (expanded.has(siblings)) step([expanded.get(siblings)], 1, k);
+                else { expanded.set(siblings, k); step(siblings, 1, k); }
+            }
         }
-        step(kidsOf, 1);
-        step(spousesOf, 0);
+        step(kidsOf.get(k), 1);
+        step(spousesOf.get(k), 0);
     }
     return dist;
 }

@@ -10,6 +10,7 @@ const state = { tables: {} };
 const definitions = new Map();
 
 function save() {
+    if (DB_FILE === ':memory:') return;
     fs.mkdirSync(path.dirname(DB_FILE) || '.', { recursive: true });
     const out = {};
     for (const [name, rows] of Object.entries(state.tables)) out[name] = rows;
@@ -17,6 +18,7 @@ function save() {
 }
 
 function load() {
+    if (DB_FILE === ':memory:') return;
     try {
         const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
         if (parsed && typeof parsed === 'object')
@@ -216,10 +218,35 @@ const db = {
     delete: del,
     $count: async (t, ...cs) => rows(t).filter(match(cs)).length,
     async all(query, params) {
+        // The viewer fetches many small pages of large blocks. Don't rebuild a
+        // SQLite mirror of every buffered block for each page in the mock.
+        if (DB_FILE === ':memory:' && /^SELECT seq,content FROM ged_export_part WHERE job_key=:key AND kind=(?::kind|'viewer-gedcom')\s+AND seq>=:from AND seq<:to ORDER BY seq LIMIT :size$/.test(query))
+            return (state.tables.ged_export_part ?? []).filter(row => row.key === params[':key'] && row.kind === (params[':kind'] ?? 'viewer-gedcom')
+                && row.seq >= params[':from'] && row.seq < params[':to']).sort((a, b) => a.seq - b.seq)
+                .slice(0, params[':size']).map(({ seq, content }) => ({ seq, content }));
         return withSqlMirror(mirror => params ? mirror.prepare(query).all(params) : mirror.prepare(query).all(), sqlTables(query));
     },
     async get(query, params) { return (await this.all(query, params))[0] ?? null; },
     async run(query, params) {
+        // Keep the real owner/UPSERT SQL, but mirror only rows this block batch can change.
+        if (DB_FILE === ':memory:' && query.startsWith('INSERT INTO ged_export_part (job_key,kind,seq,content,expires)')
+            && params?.[':blocks'] != null) {
+            const list = state.tables.ged_export_part ??= [];
+            const first = params[':partSeq'], end = first + JSON.parse(params[':blocks']).length;
+            const matches = row => row.key === params[':partKey'] && row.kind === params[':partKind'] && row.seq >= first && row.seq < end;
+            state.tables.ged_export_part = list.filter(matches);
+            try {
+                const result = withSqlMirror(mirror => {
+                    const outcome = mirror.prepare(query).run(params);
+                    return { rowsAffected: outcome.changes, lastInsertRowid: outcome.lastInsertRowid,
+                        rows: outcome.changes ? mirror.prepare('SELECT job_key AS key,kind,seq,content,expires FROM ged_export_part').all() : null };
+                }, sqlTables(query));
+                if (result.rows) state.tables.ged_export_part = [...list.filter(row => !matches(row)), ...result.rows];
+                else state.tables.ged_export_part = list;
+                const { rows: _, ...outcome } = result;
+                return outcome;
+            } catch (error) { state.tables.ged_export_part = list; throw error; }
+        }
         if (query.startsWith('INSERT INTO runtime_journal (chat_id, content)')) {
             patchDb ??= new DatabaseSync(':memory:');
             patchDb.exec(`CREATE TABLE IF NOT EXISTS runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT); DELETE FROM runtime_journal`);
