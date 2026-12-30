@@ -151,7 +151,8 @@ if (process.argv[2] === '--run-bundle') {
             }
             if (method === 'deleteMessage') { deleted.push(params); return true; }
             if (['editMessageText', 'editMessageCaption', 'editMessageMedia', 'editMessageReplyMarkup'].includes(method)) {
-                if (refuseRadius && method === 'editMessageText') throw new BotApiError('message can\'t be edited', 400);
+                if (refuseRadius && ['editMessageText', 'editMessageCaption'].includes(method))
+                    throw new BotApiError('message can\'t be edited', 400);
                 if (method === 'editMessageCaption') {
                     assert.ok(params.caption.length <= 1024 && params.caption.isWellFormed());
                     if (captionError && params.caption.includes('Борис')) throw captionError;
@@ -242,8 +243,16 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(edits.some(p => p.text === '2 Анна & 1950-01-07\n🧬⏳' && p.message_id === source));
             assert.equal(current.media.media.filename.endsWith('.ged'), true);
             assert.equal(current.reply_markup.inline_keyboard[0][0].callback_data, 'foc:det:P1');
+            const file = current.document;
+            refuseRadius = true;
             await tap('3');
-            assert.equal(edits.at(-1).method, 'editMessageReplyMarkup');
+            assert.equal((await view(source)).radius, 2, 'A refused caption edit does not change the saved radius');
+            refuseRadius = false;
+            await tap('3');
+            assert.equal(edits.at(-1).method, 'editMessageCaption');
+            assert.equal(current.caption, '3 Анна & 1950-01-07');
+            assert.equal(current.document, file);
+            assert.equal(sent.length, beforeFiles);
             assert.equal((await view(source)).radius, 3);
             current.reply_to_message = { message_id: quoted, chat };
             const trace = async () => (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;

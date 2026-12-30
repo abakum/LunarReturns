@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
+import cards from '../tgcloud/lib/card-buttons.cjs';
 
 test('installed Telegram handlers persist chat data and cursor in SQLite', { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
@@ -306,6 +307,32 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         assert.ok(toasts.every(args => args.text.trim()));
         return calls.filter(([method]) => method !== 'answerCallbackQuery');
     }
+
+    const radiusDb = new DatabaseSync(file);
+    try { radiusDb.exec(`INSERT INTO indi(chat,xref,name,birt_d) VALUES(44,'R1','Внук','2020-12-28');
+        INSERT INTO links(chat,p,c) VALUES(44,'Ребёнок 2000-12-28','Внук 2020-12-28');`); }
+    finally { radiusDb.close(); }
+    const radiusMarkup = cards.pollingMarkup({ inline_keyboard: [[{ text: '2', callback_data: 'foc2' }]] },
+        { ...cards.cardRecord(44, { n: 'Юбиляр <&>', d: '1980-12-28', xref: 'P1' }, 1), focus: true });
+    const radiusMessage = { ...media(), message_id: 10001, caption: '1 Юбиляр <&> 1980-12-28\nСтарый список', reply_markup: radiusMarkup };
+    const radiusTap = () => {
+        const update = originTap('close', radiusMessage);
+        update.callback_query.data = radiusMarkup.inline_keyboard[0][0].callback_data;
+        return update;
+    };
+    for (const refuse of [true, false]) {
+        const change = radiusTap(), before = replies.length;
+        await run({ updates: [change], onReply: method => refuse && method === 'editMessageCaption' && sendFailure("message can't be edited") });
+        const [[method, args], ...extra] = sourceCalls(before, change);
+        assert.equal(extra.length, 0, 'Do not send a new post if the radius caption is refused');
+        assert.equal(method, 'editMessageCaption');
+        assert.equal(args.message_id, radiusMessage.message_id);
+        assert.equal(args.caption, '2 Юбиляр <&> 1980-12-28');
+        assert.equal(cards.decodeCard(args.reply_markup.inline_keyboard.flat().find(button => button.text === '1').callback_data).radius, 2);
+    }
+    const removeRadiusFixture = new DatabaseSync(file);
+    try { removeRadiusFixture.exec("DELETE FROM links WHERE chat=44 AND c='Внук 2020-12-28'; DELETE FROM indi WHERE chat=44 AND xref='R1'"); }
+    finally { removeRadiusFixture.close(); }
 
     let start = replies.length;
     const exportTap = originTap('gedcom'), repeat = originTap('gedcom'), repeatProgress = originTap('gedcom', { ...source, text: '🧬⏳.' });

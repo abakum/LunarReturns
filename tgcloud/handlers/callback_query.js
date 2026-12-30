@@ -9,6 +9,7 @@ import { datelessFocusList } from '../lib/flat.cjs';
 import { sendFlatPack } from '../lib/bot.js';
 import { REL_DEFS, religiousYear } from '../lib/religion.cjs';
 import { isSlashMenu } from '../lib/menu-layout.cjs';
+import { telegramCaption } from '../lib/text.cjs';
 import {
     isHelpText, GED_TTL, relMarkup, getSettings, patchSetting, startMarkup, chatAdmin, jubileeMarkup,
     recordOf, recordByXref, sendLong,
@@ -828,9 +829,10 @@ export async function handleCallback(cq, ctx, journal) {
         try {
             await point(`focus.radius.edit radius=${radius}`);
             try {
-                const result = cq.message.document || cq.message.photo?.length ? await api.editMessageReplyMarkup(target)
-                    : await api.editMessageText({ ...target, text: focusHead(row.pkey, radius, rec.dd, rec.dabt) });
-                if (!confirmedEdit(result, target.message_id)) throw new Error('Radius panel edit not confirmed');
+                const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
+                if (cq.message.document || cq.message.photo?.length) await editMediaRadius(head, markup);
+                else if (!confirmedEdit(await api.editMessageText({ ...target, text: head }), target.message_id))
+                    throw new Error('Radius panel edit not confirmed');
             } catch (error) { if (!notModified(error)) throw error; }
             const saved = await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id), eq(focusView.radius, row.radius)).run();
             journal?.step(`focus.radius.done saved=${saved.rowsAffected}`);
@@ -869,11 +871,20 @@ export async function handleCallback(cq, ctx, journal) {
         const fxref = rec.xref ?? rec.fx ?? null;
         // список всегда по ММ-ДД (сортировка подписки касается только дампа)
         const byFull = false;
+        const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
+        if (selectRadius && ctx?.local?.platform === 'tg' && (cq.message.document || cq.message.photo?.length)) {
+            await answer(focusLabel(radius));
+            const markup = cardMarkup(focusMarkup(cq.message.chat, chatId, null, radius, depth, fxref, currentDetail), radius);
+            try {
+                await editMediaRadius(head, markup);
+                if (!card) await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
+            } catch (error) { journal?.error('focus.radius.edit', error); }
+            return;
+        }
         if (selectRadius && !card)
             await db.update(focusView).set({ radius }).where(eq(focusView.id, row.id)).run();
         if (data !== "foctree") await answer(data === "focbell" ? "список " + focusLabel(radius)
             : (data === "focflat" ? "роспись ветви " : "") + focusLabel(radius));
-        const head = focusHead(row.pkey, radius, rec.dd, rec.dabt);
         if (selectRadius) {
             await renderFocus(rec, radius, depth, currentDetail);
             return;
@@ -947,6 +958,15 @@ export async function handleCallback(cq, ctx, journal) {
             }
             return;
         }
+    }
+
+    async function editMediaRadius(head, reply_markup) {
+        const message_id = cq.message.message_id;
+        try {
+            const result = await api.editMessageCaption({ chat_id: chatId, message_id, caption: telegramCaption(head), reply_markup,
+                ...(cq.message.photo?.length && { show_caption_above_media: true }) });
+            if (!confirmedEdit(result, message_id)) throw new Error('Radius panel edit not confirmed');
+        } catch (error) { if (!notModified(error)) throw error; }
     }
 
     async function renderFocus(rec, radius, depth, detail, jubilee = false) {
