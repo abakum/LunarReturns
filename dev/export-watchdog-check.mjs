@@ -11,9 +11,10 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
     const sql = new DatabaseSync(':memory:');
     t.after(() => sql.close());
     sql.exec(`CREATE TABLE ged_export_job (job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL);
-        CREATE TABLE ged_export_part (job_key TEXT, kind TEXT, seq INTEGER, content TEXT, expires INTEGER, UNIQUE(job_key,kind,seq));`);
+        CREATE TABLE ged_export_part (job_key TEXT, kind TEXT, seq INTEGER, content TEXT, expires INTEGER, UNIQUE(job_key,kind,seq));
+        CREATE TABLE runtime_journal (chat_id INTEGER PRIMARY KEY, content TEXT);`);
     const calls = [], messages = [];
-    let loseNotice = false, deferredRun;
+    let loseNotice = false, rateLimitNotice = false, deferredRun;
     const db = {
         async run(query, args) {
             if (deferredRun && /INSERT INTO ged_export_part/.test(query)) await deferredRun;
@@ -30,6 +31,7 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
         async sendMessage(params) {
             messages.push(params);
             if (loseNotice) throw new Error('Connection lost after sending');
+            if (rateLimitNotice) throw Object.assign(new Error('Rate limited'), { code: 429, parameters: { retry_after: 3 } });
             return { message_id: 1000 + messages.length };
         },
     };
@@ -128,14 +130,17 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
     await w.sweepExportWatchdog(journal);
     assert.equal(life(16, 'large'), 'cleanup_pending');
     assert.equal(sql.prepare('SELECT COUNT(*) n FROM ged_export_part').get().n, 11);
+    assert.equal(w.exportState(read(16, 'large')).notice, 'sent', 'Report while blocks remain');
+    const afterLargeNotice = messages.length;
     assert.equal(await start(16, 'large'), null, 'Admission cannot overwrite pending cleanup');
     await w.sweepExportWatchdog(journal);
     assert.equal(life(16, 'large'), 'failed');
     assert.equal(sql.prepare('SELECT COUNT(*) n FROM ged_export_part').get().n, 0);
+    assert.equal(messages.length, afterLargeNotice);
     assert.deepEqual(messages.at(-1).reply_parameters, { message_id: 98, allow_sending_without_reply: true });
     assert.equal(messages.at(-1).message_thread_id, 55);
 
-    const origin = { kind: 'callback', origin: true, source: 70 };
+    const origin = { kind: 'callback', origin: true, source: 70, threadId: 11, format: 'epub' };
     const stale = await claim(await start(23, 'stale', { ...origin, textPublication: 'sending', files: { 0: { panel: 70, phase: 'publishing' } } }));
     assert.equal(await start(23, 'repeat', origin), null, 'Panel ownership is exclusive even for two chat readers');
     assert.ok(await start(23, 'sibling-panel', { ...origin, source: 71 }));
@@ -143,11 +148,38 @@ test('export watchdog fences lost steps, preserves publication and reaps bounded
     now += 18001;
     const latest = await start(23, 'latest', origin);
     assert.ok(latest, 'An expired panel lease does not block a successor');
-    const history = [calls.length, messages.length];
+    const history = calls.length;
     await w.sweepExportWatchdog(journal);
-    assert.deepEqual([calls.length, messages.length], history, 'Watchdog cannot touch a panel or send notices for an old menu attempt');
+    assert.equal(calls.length, history, 'Watchdog cannot touch a panel used by a newer attempt');
+    assert.deepEqual(messages.at(-1).reply_parameters, { message_id: 70, allow_sending_without_reply: true });
+    assert.equal(messages.at(-1).message_thread_id, 11);
+    assert.match(messages.at(-1).text, /Не удалось подтвердить публикацию/);
+    assert.match(sql.prepare('SELECT content FROM runtime_journal WHERE chat_id=23').get().content, /id=stale watchdog=running step=0/);
     assert.equal(life(23, 'stale'), 'failed');
     assert.equal(life(23, 'latest'), 'queued');
     assert.equal((await write(stale, 1)).rowsAffected, 0);
     assert.equal(sql.prepare('SELECT COUNT(*) n FROM ged_export_part').get().n, 0);
+
+    await claim(await start(24, 'epub', origin));
+    const epubNotices = () => messages.filter(message => message.chat_id === 24);
+    now += 18001;
+    rateLimitNotice = true;
+    await w.sweepExportWatchdog(journal);
+    await w.sweepExportWatchdog(journal);
+    assert.equal(epubNotices().length, 1);
+    assert.match(epubNotices()[0].text, /Выгрузка EPUB прервана/);
+    now += 3000;
+    await w.sweepExportWatchdog(journal);
+    now += 3000;
+    await w.sweepExportWatchdog(journal);
+    assert.equal(w.exportState(read(24, 'epub')).notice, 'failed');
+    rateLimitNotice = false;
+    await w.sweepExportWatchdog(journal);
+    assert.equal(epubNotices().length, 3);
+
+    await claim(await start(25, 'published', { ...origin, confirmed: true }));
+    now += 18001;
+    await w.sweepExportWatchdog(journal);
+    assert.equal(life(25, 'published'), 'done');
+    assert.equal(messages.find(message => message.chat_id === 25)?.text, 'Выгрузка опубликована.');
 });

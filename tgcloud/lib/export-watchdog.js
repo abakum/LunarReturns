@@ -64,7 +64,7 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
     }
     if (expired && !text && (state.confirmed || state.textPublication === 'done' && !files.length ||
         state.phase === 'publish' && files.some(file => file.confirmed) && files.every(file => ['done', 'cancelled'].includes(file.phase)))) {
-        text = state.status === 'today' ? undefined : 'Выгрузка опубликована.';
+        text = state.status === 'today' ? 'Сводка /today опубликована.' : 'Выгрузка опубликована.';
         finalStatus = 'done';
     }
     const panelIds = [state.panelId, state.parent, ...files.map(file => file.panel)].filter(Number.isSafeInteger);
@@ -72,15 +72,18 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
         ...files.filter(file => file.phase !== 'done' || !file.confirmed).map(file => file.panel)].filter(Number.isSafeInteger))];
     const { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource } = state;
     const started = expired || deadline <= Date.now() ? 0 : Date.now() + runningMs;
+    const fallback = state.text === interrupted && state.format ? `Выгрузка ${state.format.toUpperCase()} прервана. Повторите команду.` : state.text ?? interrupted;
     const claimed = await changeExport(row, { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource,
-        lifecycle: 'cleanup_pending', finalStatus, panels, replyTo: panels[0] ?? panelIds[0] ?? state.resultPanel,
-        // A menu panel can already belong to a newer attempt while this one is being reaped.
-        text: state.origin ? undefined : text ?? (expired && !(state.status === 'today' && finalStatus === 'done') ? state.text ?? interrupted : undefined),
+        lifecycle: 'cleanup_pending', finalStatus, panels,
+        // Reply without editing the source; it can already belong to a newer attempt.
+        replyTo: state.origin ? state.source : panels[0] ?? panelIds[0] ?? state.resultPanel ?? state.source,
+        text: expired ? text ?? fallback : state.origin ? undefined : text,
+        ...(expired && { expiredNotice: true }),
         ...(started && { cleanupLease: started }) }, 0, !expired);
     if (!claimed) return null;
     const line = `tree.RO.clear operation=${status === 'export' ? 'gedcom' : status === 'today' ? 'today' : 'export-files'} id=${id}${expired ? ` watchdog=${state.lifecycle} step=${step}` : ''}`;
     journal.step(line);
-    if (expired && status === 'today') await appendRuntimeLog(chatId, `${line}\n`).catch(error => journal.error('today.watchdog.log', error));
+    if (expired) await appendRuntimeLog(chatId, `${line}\n`).catch(error => journal.error('export.watchdog.log', error));
     if (started) await serviceExport(claimed, journal, deadline);
     return claimed;
 }
@@ -94,6 +97,27 @@ async function serviceExport(row, journal, deadline) {
         Object.assign(state, fields);
         return true;
     };
+    const notify = async () => {
+        if (!state.text || state.notice) return true;
+        if (!await change({ notice: 'sending' })) return false;
+        try {
+            const result = await api.sendMessage({ chat_id: state.chatId, text: state.text,
+                ...(state.threadId > 0 && { message_thread_id: state.threadId }),
+                ...(state.replyTo && { reply_parameters: { message_id: state.replyTo, allow_sending_without_reply: true } }) });
+            return change({ notice: result?.message_id > 0 ? 'sent' : 'unconfirmed' });
+        } catch (error) {
+            journal.error('export.watchdog.notice', error);
+            const tries = (state.noticeTries ?? 0) + 1;
+            if (error?.code === 429 && tries < 3) {
+                await change({ notice: null, noticeTries: tries, cleanupLease: 0, cleanupAfter: waitAfter(error) });
+                return false;
+            }
+            return change({ notice: [400, 403, 429].includes(error?.code) ? 'failed' : 'unconfirmed' });
+        }
+    };
+    if (Date.now() >= deadline) { await change({ cleanupLease: 0 }); return; }
+    if (state.expiredNotice && !await notify()) return;
+    if (Date.now() >= deadline) { await change({ cleanupLease: 0 }); return; }
     if (!state.partsDone) {
         const prefix = exportPartPrefix(state);
         const result = await db.run(`DELETE FROM ged_export_part WHERE rowid IN (
@@ -119,19 +143,7 @@ async function serviceExport(row, journal, deadline) {
         if (!await change({ panels, cleanupAfter: 0, panelRetries: 0 })) return;
     }
     if (state.panels.length || Date.now() >= deadline) { await change({ cleanupLease: 0 }); return; }
-    if (state.text && !state.notice) {
-        if (!await change({ notice: 'sending' })) return;
-        try {
-            const result = await api.sendMessage({ chat_id: state.chatId, text: state.text,
-                ...(state.threadId > 0 && { message_thread_id: state.threadId }),
-                ...(state.replyTo && { reply_parameters: { message_id: state.replyTo, allow_sending_without_reply: true } }) });
-            if (!await change({ notice: result?.message_id ? 'sent' : 'unconfirmed' })) return;
-        } catch (error) {
-            journal.error('export.watchdog.notice', error);
-            if (error?.code === 429) { await change({ notice: null, cleanupLease: 0, cleanupAfter: waitAfter(error) }); return; }
-            if (!await change({ notice: 'unconfirmed' })) return;
-        }
-    }
+    if (!await notify()) return;
     const { id, attempt, step, finalStatus, exportWatchdog, retiredSource } = state;
     await changeExport(row, { id, attempt, step, exportWatchdog, retiredSource, lifecycle: finalStatus,
         ...(state.notice && { notice: state.notice === 'sending' ? 'unconfirmed' : state.notice }), retainUntil: Date.now() + retentionMs }, 0, false);

@@ -631,7 +631,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(await partsOf(lost), []);
             assert.ok(parts.length > 0);
             assert.deepEqual(await partsOf(live), parts);
-            assert.ok(apiCalls('sendMessage').some(call => /Выгрузка прервана/.test(call.params.text)));
+            assert.ok(apiCalls('sendMessage').some(call => /Выгрузка PDF прервана/.test(call.params.text)));
             assert.deepEqual((await invoke(lost)).pages, [], 'Expired snapshots cannot resume');
             await drain();
             assert.equal(uploads().length, before + 1);
@@ -1342,7 +1342,11 @@ if (process.argv[2] === '--run-bundle') {
                 const beforeReplay = calls.length;
                 await watchdog({}, { task: { name: 'treeWatchdog' } });
                 await runTask(old);
-                assert.equal(calls.length, beforeReplay, 'Old task and watchdog cannot alter the current result');
+                const [notice] = calls.slice(beforeReplay);
+                assert.equal(calls.length, beforeReplay + 1, 'Only the watchdog notice may follow the new result');
+                assert.equal(notice.method, 'sendMessage');
+                assert.deepEqual(notice.params.reply_parameters, { message_id: stale.message_id, allow_sending_without_reply: true });
+                assert.match(notice.params.text, /Выгрузка GEDCOM прервана/);
             } finally { Date.now = clock; }
             assert.equal(await db.$count(gedExportPart), 0);
 
@@ -1935,11 +1939,13 @@ if (process.argv[2] === '--run-bundle') {
             failEnqueue = true;
             try { await command('/gedcom'); } finally { failEnqueue = false; }
             assert.equal(await activeGates(), 1, 'A lost queue response does not revoke the queued GEDCOM export');
+            const beforeWatchdog = trace.length;
             Date.now = () => clock() + 61000;
             try { await (await load('tasks/treeWatchdog.js'))({}, { task: { name: 'treeWatchdog' } }); }
             finally { Date.now = clock; }
             assert.equal(await activeGates(), 0);
-            assert.match(trace.at(-1).params.text, /Выгрузка прервана/);
+            const notice = trace.slice(beforeWatchdog).find(call => call.method === 'sendMessage');
+            assert.match(notice?.params.text, /Выгрузка прервана/);
             for (const old of ['del', 'del:yes', 'del:no', 'del:yes:1234567890abcdef12345678']) {
                 const start = trace.length;
                 await tap(old);
@@ -2175,6 +2181,7 @@ if (process.argv[2] === '--run-bundle') {
                 await seed(4, 'applying', { phase: 'report', mutated: true });
                 await seed(5, 'applying', { phase: 'clear', mutated: true, backup: { messageId: 91 } });
                 await seed(7, 'applying', { watchdog: undefined, phase: 'clear', mutated: true });
+                await seed(9, 'cleanup_pending', { outcome: 'failed' });
                 failClear = true;
                 await tick();
                 assert.equal((await rowOf(1)).status, 'queued');
@@ -2186,6 +2193,9 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(notices(3)[0][1].text, 'Импорт прерван. Древо очищено. Загрузите исходный файл заново.');
                 assert.deepEqual(notices(3)[0][1].reply_parameters, { message_id: 203, allow_sending_without_reply: true });
                 assert.equal(notices(3)[0][1].message_thread_id, thread);
+                assert.equal(notices(9).length, 1, 'Successful panel cleanup never replaces a watchdog notice');
+                assert.deepEqual(notices(9)[0][1].reply_parameters, { message_id: 209, allow_sending_without_reply: true });
+                assert.ok(!requests.some(([method, params]) => method === 'editMessageText' && params.message_id === 209));
                 assert.ok(requests.some(([method, params]) => method === 'sendMessage' && params.chat_id === 4 && /Запись древа завершилась/.test(params.text)));
                 assert.deepEqual(await people(4), ['Прежний']);
                 assert.equal((await rowOf(5)).status, 'cleanup_pending');
@@ -2197,6 +2207,7 @@ if (process.argv[2] === '--run-bundle') {
                 now += 60000;
                 await tick();
                 assert.equal(notices(1).length, 1, 'A possibly delivered notification is never replayed');
+                assert.equal(notices(9).length, 1);
                 assert.equal((await rowOf(5)).status, 'needs_replacement');
                 assert.match(notices(5)[0][1].text, /очистку подтвердить не удалось/);
                 await tap(5, 999, 'tree:delete');

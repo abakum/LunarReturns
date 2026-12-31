@@ -65,14 +65,14 @@ function retryAt(error, fallback) {
     return now() + (error?.code === 429 ? Math.max(1, Number(error.parameters?.retry_after) || 0) * 1000 : fallback);
 }
 
-async function notify(job, state, deadline, journal) {
+async function notify(job, state, deadline, journal, fromWatchdog) {
     const notice = state.notice;
     if (!notice || notice.status !== 'pending' || notice.at > now()) return;
     const change = updates => save(job, job.status, { ...state, notice: { ...notice, ...updates } });
     while (notice.panels.length && now() < deadline) {
         const messageId = notice.panels[0];
         try {
-            if (messageId === state.messageId && state.outcome) {
+            if (messageId === state.messageId && state.outcome && !fromWatchdog) {
                 try { await api.editMessageText({ chat_id: job.chatId, message_id: messageId, text: state.text, reply_markup: { inline_keyboard: [] } }); }
                 catch (error) {
                     if (error?.code !== 400 || !/not modified/i.test(error.description ?? error.message ?? '')) throw error;
@@ -95,7 +95,7 @@ async function notify(job, state, deadline, journal) {
         if (!await change({})) return;
     }
     if (now() >= deadline) return;
-    if (notice.panelResult) { await change({ status: 'sent' }); return; }
+    if (notice.panelResult && !fromWatchdog) { await change({ status: 'sent' }); return; }
     // Mark before sending. A hard termination after this point is indistinguishable from delivery.
     if (!await change({ status: 'sending', at: now() + importRunLimit })) return;
     const { messageId, threadId, text } = state;
@@ -114,7 +114,7 @@ async function notify(job, state, deadline, journal) {
     await change(outcome);
 }
 
-async function recover(job, deadline, journal) {
+async function recover(job, deadline, journal, fromWatchdog = false) {
     let state = JSON.parse(job.progress);
     if (job.status === 'cleanup_pending' || ['queued', 'preparing', 'applying', 'failed', 'cancelled'].includes(job.status) && !state.notice) {
         const recovered = job.status === 'cleanup_pending';
@@ -163,7 +163,7 @@ async function recover(job, deadline, journal) {
         await save(job, job.status, { ...state, notice: { ...state.notice, status: 'unknown' } });
         return;
     }
-    await notify(job, state, deadline, journal);
+    await notify(job, state, deadline, journal, fromWatchdog);
 }
 
 export async function sweepImportWatchdog(journal, deadline) {
@@ -175,7 +175,7 @@ export async function sweepImportWatchdog(journal, deadline) {
     ) ORDER BY COALESCE(json_extract(progress,'$.notice.at'),${deadlineJson}),chat_id LIMIT ${limit}`, { ':now': now() });
     for (const row of rows) {
         if (now() >= deadline) return;
-        try { await recover(row, deadline, journal); }
+        try { await recover(row, deadline, journal, true); }
         catch (error) { journal.error('watchdog.import.row', error); }
     }
     if (now() >= deadline) return;
