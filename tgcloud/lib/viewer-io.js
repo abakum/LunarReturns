@@ -52,9 +52,9 @@ export async function readViewerPage(storage, sql, args, size, check) {
     }
 }
 
-export async function* viewerParts(storage, key, kind, count, check, start = 0) {
+export async function* viewerParts(storage, key, kind, count, check, start = 0, more = () => true) {
     let page = 4;
-    for (let from = start; from < count;) {
+    for (let from = start; from < count && more();) {
         const { rows, size } = await readViewerPage(storage, `SELECT seq,content FROM ged_export_part WHERE job_key=:key AND kind=:kind
             AND seq>=:from AND seq<:to ORDER BY seq LIMIT :size`, { ':key': key, ':kind': kind, ':from': from, ':to': count },
         Math.min(page, count - from), check);

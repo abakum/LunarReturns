@@ -1,7 +1,7 @@
 import { api, db, InputFile } from 'sdk';
 import { eq, lt } from 'sdk/db';
 import { focusView } from '../schema.js';
-import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree } from '../lib/parse.cjs';
+import { parseTrigger, decodeGedcom, parseGedcom, gedStats, parseTree, FLAT_FILE_SUFFIX } from '../lib/parse.cjs';
 import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
@@ -151,7 +151,7 @@ async function graftDocument(chatId, doc, replyTo, local, journal) {
         await api.sendMessage({ chat_id: chatId, text: REPLY_TARGET_ERROR });
         return;
     }
-    const name = doc.file_name || "роспись.ged.txt";
+    const name = doc.file_name || "роспись.gedcom";
     let content;
     try {
         content = await downloadDoc(doc, false, journal);
@@ -334,9 +334,14 @@ export async function handleMessage(message, ctx, journal) {
     }
 
     const name = message.document?.file_name ?? '';
-    if (/\.ged$/i.test(name) || /\.ged\.txt$/i.test(name) && !message.reply_to_message) {
+    const flat = FLAT_FILE_SUFFIX.test(name);
+    if (flat && message.reply_to_message) {
+        if (await editBlocked()) return;
+        await graftDocument(chatId, message.document, message.reply_to_message, local, journal);
+        return;
+    }
+    if (/\.ged$/i.test(name) || flat) {
         if (!Number.isSafeInteger(message.message_id) || message.message_id <= 0 || !message.document.file_id) return;
-        const flat = /\.ged\.txt$/i.test(name);
         const source = message.message_id;
         local?.importLog('panel', { source });
         journal?.step('import.panel.read');
@@ -358,7 +363,7 @@ export async function handleMessage(message, ctx, journal) {
             journal?.step('import.panel.send');
             const sent = await api.sendMessage({ chat_id: chatId, reply_parameters: { message_id: source, allow_sending_without_reply: false },
                 ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
-                text: flat ? `📄 Файл ${name}. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.`
+                 text: flat ? `📄 Файл ${name}. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.`
                     : `🧬 Файл ${name}. Заменить события чата древом?`,
                 reply_markup: { inline_keyboard: [[{ text: 'Нет', callback_data: `doc:no:${source}` },
                     { text: 'Да', callback_data: `doc:yes:${source}` }]] } });
@@ -382,13 +387,6 @@ export async function handleMessage(message, ctx, journal) {
         }
         for (const { panel: old } of replaced) await removePanel(old);
         journal?.step('import.pending.ready');
-        return;
-    }
-
-    // A quoted flat tree bypasses the replacement panel and grafts the branch.
-    if (/\.ged\.txt$/i.test(name)) {
-        if (await editBlocked()) return;
-        await graftDocument(chatId, message.document, message.reply_to_message, local, journal);
         return;
     }
 
@@ -694,7 +692,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
             if (!focus?.addressedEvents) console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
-        if ((format === 'html' || format === 'pdf') && fileExport?.startViewer) {
+        if (['html', 'epub', 'pdf'].includes(format) && fileExport?.startViewer) {
             const linked = await db.get(`SELECT 1 FROM fam WHERE chat_id=:chat AND (husb IS NOT NULL OR wife IS NOT NULL)
                 UNION ALL SELECT 1 FROM chil WHERE chat_id=:chat LIMIT 1`, { ':chat': chatId });
             if (!linked) return await report('связей пока нет');

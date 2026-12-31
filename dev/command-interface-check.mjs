@@ -554,7 +554,7 @@ for (const platform of Object.keys(platforms)) {
         assert.match(ged[0], /1 NAME Посторонний/);
         assert.match(ged[1], /1 NAME Анна/);
         assert.doesNotMatch(ged[1], /1 NAME (?:Посторонний|Вера)/);
-        const branch = trace.filter(row => row.base64 && /\.ged\.csv(?:"|$)/.test(row.file ?? row.body ?? ''))
+        const branch = trace.filter(row => row.base64 && /\.csv(?:"|$)/.test(row.file ?? row.body ?? ''))
             .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
         assert.equal(branch.length, 1);
         assert.match(branch[0], /Анна[\s\S]*Борис[\s\S]*Вера/);
@@ -569,9 +569,10 @@ for (const platform of Object.keys(platforms)) {
 
     test(`${platform}: slash menu links and CSV buttons follow the GEDCOM panel flow`, async t => {
         const { trace, sent } = await run(t, platform, '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n');
-        const docs = trace.filter(row => row.base64 && /\.ged(?:\.(?:csv|txt))?(?:"|$)/.test(row.file ?? row.body ?? ''));
+        const docs = trace.filter(row => row.base64 && /\.(?:ged|gedcom|ged\.txt|csv)(?:"|$)/.test(row.file ?? row.body ?? ''));
         assert.equal(docs.length, 3);
-        for (const [file, suffix] of docs.map((doc, i) => [doc, ['.ged', '.ged.txt', '.ged.csv'][i]])) {
+        for (const [file, suffix] of docs.map((doc, i) => [doc, ['.ged', '.gedcom', '.csv'][i]])) {
+            assert.doesNotMatch(file.file ?? file.body ?? '', /\.ged\.csv(?:"|$)/);
             assert.ok((file.file ?? file.body).includes('Древо чата' + suffix));
             assert.match(Buffer.from(file.base64, 'base64').toString('utf8'), /Анна[\s\S]*Борис/);
         }
@@ -598,7 +599,7 @@ for (const platform of Object.keys(platforms)) {
         const { trace, call } = await run(t, platform,
             '-Анна 1970-01-07\\n--Борис 2000-01-07\n/html\n/pdf\n/epub\n/links\n/csv\n');
         let previous = -1;
-        for (const [icon, suffix] of [['🌐', platform === 'vk' ? '.zip' : '.html'], ['🖨️', '.pdf'], ['📖', '.epub'], ['🔗', '.ged.txt'], ['🧾', '.ged.csv']]) {
+        for (const [icon, suffix] of [['🌐', platform === 'vk' ? '.zip' : '.html'], ['🖨️', '.pdf'], ['📖', '.epub'], ['🔗', '.gedcom'], ['🧾', '.csv']]) {
             const progress = call(['messages.send', 'sendMessage'], ({ params }) => (params.message ?? params.text) === icon + '⏳.');
             const file = trace.findIndex(row => row.base64 && (row.file?.endsWith(suffix) || row.body?.includes(suffix + '"')));
             assert.ok(previous < progress && progress < file, `${suffix}: show progress before publication`);
@@ -612,7 +613,7 @@ for (const platform of Object.keys(platforms)) {
             '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n/4 5\n/4 6\n/4 7\n/4 8\n');
         const panel = sent('Отправьте событие');
         const files = trace.filter(row => row.method === 'editMessageMedia');
-        assert.deepEqual(files.map(row => row.file), ['.ged', '.ged.txt', '.ged.csv', '.html', '.epub', '.pdf']
+        assert.deepEqual(files.map(row => row.file), ['.ged', '.gedcom', '.csv', '.html', '.epub', '.pdf']
             .map(ext => 'Древо чата' + ext));
         assert.ok(files.every(row => row.params.message_id === panel.message_id));
         assert.match(Buffer.from(files[3].base64, 'base64').toString(), /Анна/);
@@ -638,8 +639,8 @@ for (const platform of Object.keys(platforms)) {
         const taps = trace.slice(opened + 1);
         assert.ok(!taps.some(row => ['sendMessage', 'sendDocument', 'deleteMessage'].includes(row.method)));
         const files = taps.filter(row => row.method === 'editMessageMedia');
-        const extensions = files.map(row => /\.(?:ged\.csv|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
-        assert.deepEqual(extensions, ['.ged', '.ged.csv', '.html', '.epub', '.pdf', '.ged']);
+        const extensions = files.map(row => /\.(?:csv|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
+        assert.deepEqual(extensions, ['.ged', '.csv', '.html', '.epub', '.pdf', '.ged']);
         const edits = taps.filter(row => row.method.startsWith('editMessage'));
         assert.ok(edits.every(row => row.params.message_id === 8));
         const [detail, summary] = edits.map(row => row.params.text);
@@ -669,9 +670,9 @@ for (const platform of Object.keys(platforms)) {
     });
 
     if (platform === 'tg') test('tg: focused long Links attaches the full branch to the card', async t => {
-        const root = 'Анна 1950-01-07';
+        const root = 'Анна Иванова 1950-01-07';
         const { trace, sent } = await run(t, platform, '/\n/2 2\n/Анна\n/4 2\n', {}, undefined, db => {
-            db.exec("INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0); INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,'P1','Анна','1950-01-07')");
+            db.exec("INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0); INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,'P1','Анна Иванова','1950-01-07')");
             const person = db.prepare("INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,?,?,'1970-01-07')");
             const link = db.prepare('INSERT INTO links(chat,p,c) VALUES(1,?,?)');
             for (let i = 0; i < 70; i++) {
@@ -686,7 +687,7 @@ for (const platform of Object.keys(platforms)) {
         const files = trace.filter(row => row.method === 'editMessageMedia');
         assert.equal(files.length, 1);
         assert.equal(files[0].params.message_id, sent('1 Анна').message_id);
-        assert.match(files[0].file, /\.ged\.txt$/);
+        assert.equal(files[0].file, `1 ${root}.gedcom`);
         assert.match(files[0].caption, /✂️$/);
         assert.ok(files[0].caption.length <= 1024);
         assert.match(Buffer.from(files[0].base64, 'base64').toString(), /Ребёнок 69/);

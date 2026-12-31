@@ -2,7 +2,7 @@
 const conflicts = require('../../tgcloud/lib/event-conflicts.cjs');
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, flatHitKey, parseSearchQuery, searchHead, treeReport } = require('../../tgcloud/lib/flat.cjs');
-const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
+const { gedStats, NOT_FOR_GRAFT, parseTrigger, withGraftMark, FLAT_FILE_SUFFIX } = require('../../tgcloud/lib/parse.cjs');
 const { CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, REPLY_TARGET_ERROR, TREE_EXPORT_COMMAND, BELL_COMMAND, addressedExport, chatSwitchText, eventDate, exportReplyRadius, helpText, weddingSearchKey, findWeddingSearch } = require('../../tgcloud/lib/text.cjs');
 const { COMMAND_MAX_RADIUS, focusDepth, isExactEvent, normalizeFocusRadius, prepareReplySearch, searchChain, searchProgressHead, searchRadius } = require('../../tgcloud/lib/tree.cjs');
 
@@ -41,22 +41,24 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
     // сообщение может быть без текста, caption не разбираем)
     const attachments = msg.attachments || [];
     const docs = attachments.filter(a => a?.type === 'doc' && a.doc).map(a => a.doc);
-    const isFlat = d => /\.ged\.txt$/i.test(String(d.title ?? '').trim());
-    const txtDoc = docs.find(isFlat);
-    const gedDoc = docs.find(d => !isFlat(d) && (/^\.?ged$/i.test(String(d.ext ?? '').trim()) || /\.ged$/i.test(String(d.title ?? '').trim())));
+    const isFlat = d => FLAT_FILE_SUFFIX.test(String(d.title ?? '').trim());
+    const hasSuffix = d => /\.[^.]+$/.test(String(d.title ?? '').trim());
+    let txtDoc = docs.find(isFlat) ?? docs.find(d => !hasSuffix(d) && /^\.?gedcom$/i.test(String(d.ext ?? '').trim()));
+    if (txtDoc && !isFlat(txtDoc)) txtDoc = { ...txtDoc, title: (String(txtDoc.title ?? '').trim() || 'роспись') + '.gedcom' };
+    const gedDoc = docs.find(d => /\.ged$/i.test(String(d.title ?? '').trim())
+        || !hasSuffix(d) && /^\.?ged$/i.test(String(d.ext ?? '').trim()));
     if (attachments.length && (peerId > 2000000000 || gedDoc || txtDoc)) {
         console.log('VK: attachment received', JSON.stringify({ peer: peerId, cmid: msg.conversation_message_id,
             types: attachments.map(a => a?.type), documents: docs.map(d => ({
                 ext: /^[\w.]{1,16}$/.test(String(d.ext ?? '').trim()) ? String(d.ext).trim() : null,
                 hasUrl: Boolean(d.url),
-            })), import: gedDoc ? 'ged' : txtDoc ? 'ged.txt' : null }));
+            })), import: gedDoc ? 'ged' : txtDoc ? 'flat' : null }));
     }
     if (gedDoc) {
-        await promptGedImport(peerId, gedDoc, msg.id, msg.conversation_message_id, msg.from_id);
+        const title = String(gedDoc.title ?? '').trim() || 'gedcom';
+        await promptGedImport(peerId, /\.ged$/i.test(title) ? gedDoc : { ...gedDoc, title: title + '.ged' }, msg.id, msg.conversation_message_id, msg.from_id);
         return;
     }
-    // дроп .ged.txt-документа с родословной росписью -+= (см. handleTxtDrop);
-    // голый .txt — мимо (не разбираем, ждём .ged или .ged.txt)
     if (txtDoc) {
         if (msg.reply_message) await handleTxtDrop(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.reply_message, apply);
         else await promptGedImport(peerId, txtDoc, msg.id, msg.conversation_message_id, msg.from_id, true);

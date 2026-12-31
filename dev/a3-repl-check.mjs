@@ -98,8 +98,8 @@ for (const failure of ['server', 'post', 'save', 'permanent', 'exhausted']) {
     });
 }
 // Ошибка одного артефакта не теряет успешные и не останавливает следующие.
-const artifactNames = ['test.ged.txt', 'test.ged', 'test.pdf', 'test.epub'];
-for (const failed of ['.ged', '.pdf', '.ged.txt', '.epub', 'all', 'none']) {
+const artifactNames = ['test.gedcom', 'test.ged', 'test.pdf', 'test.epub'];
+for (const failed of ['.ged', '.pdf', '.gedcom', '.epub', 'all', 'none']) {
     const attempted = [];
     const edits = [];
     const final = Promise.withResolvers();
@@ -225,7 +225,7 @@ if (!process.argv.includes('--search-anchors-only')) for (const platform of ['tg
     };
     const vkUploads = () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(JSON.parse)
         .filter(entry => entry.method === 'upload')
-        .map(entry => entry.body.match(/filename="[^"]+(\.ged\.txt|\.ged|\.pdf|\.epub)"/)[1]);
+        .map(entry => entry.body.match(/filename="[^"]+(\.gedcom|\.ged|\.pdf|\.epub)"/)[1]);
     const textEdits = log => [...log.matchAll(/\[(\d+)\] текст →\n((?:    .*\n)*)/g)];
     let radiusLog = runRadius();
     let selectedRadius = '1';
@@ -279,10 +279,10 @@ if (!process.argv.includes('--search-anchors-only')) for (const platform of ['tg
     if (platform === 'tg') {
         const docPattern = /\[\d+\] sendDocument: ([^\n]+)/g;
         const documents = [...overflowLog.matchAll(docPattern)].slice([...overflowSetup.matchAll(docPattern)].length);
-        assert.deepEqual(documents.map(m => m[1].match(/(\.ged\.txt|\.ged|\.pdf|\.epub) \(/)?.[1]),
-            ['.ged.txt', '.ged', '.pdf', '.epub']);
+        assert.deepEqual(documents.map(m => m[1].match(/(\.gedcom|\.ged|\.pdf|\.epub) \(/)?.[1]),
+            ['.gedcom', '.ged', '.pdf', '.epub']);
         assert.ok(documents[3].index < overflowLog.lastIndexOf('[' + overflowDna[1] + '] текст →'));
-    } else assert.deepEqual(vkUploads().slice(3), ['.ged.txt', '.ged', '.pdf', '.epub']);
+    } else assert.deepEqual(vkUploads().slice(3), ['.gedcom', '.ged', '.pdf', '.epub']);
     fs.writeFileSync(path.join(tmp, platform + '-dna-overflow.log'), overflowLog);
     const flatButton = [...overflowLog.matchAll(/\[(\d+)\.(\d+)\] -\+=/g)].at(-1);
     radiusCommands.push('/' + flatButton[1] + ' ' + flatButton[2]);

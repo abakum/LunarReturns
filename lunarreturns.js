@@ -50,7 +50,8 @@ const {
 // Канон — tgcloud/lib/parse.cjs (план .kilo/plans/20261107-shared-modules-plan.md): его же импортирует
 // ТГ-копия через ESM-шим; правки — только в .cjs, дословных копий больше нет.
 const {
-    parseTrigger, decodeGedcom, parseGedcom, gedText, gedStats, gedFictiveDates, parseTreeLine, NOT_FOR_GRAFT, withGraftMark, parseTree, packToCsv, trimImport } = reqLib("parse");
+    parseTrigger, decodeGedcom, parseGedcom, gedText, gedStats, gedFictiveDates, parseTreeLine, NOT_FOR_GRAFT, withGraftMark, parseTree, packToCsv, trimImport,
+    flatExportFilename } = reqLib("parse");
 const { mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } = reqLib("event-time");
 
 
@@ -1287,6 +1288,7 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
 
 // Повтор загрузки использует новый upload_url; docs.save повторяется при сетевом сбое.
 async function vkUploadDoc(peerId, title, content, signal, onRetry, backup = false) {
+    title = flatExportFilename(title);
     const { setTimeout: delay } = require('node:timers/promises');
     // таймаут по размеру: 10 с + ~1 с на КБ, кап 60 с (7 КБ → 17 с; upload
     // ~7 КБ наблюдался за 5 с, так что запас ~3×; большой PDF получает больше)
@@ -2356,7 +2358,7 @@ function gedImportKeyboard(source) {
 }
 
 async function promptGedImport(peerId, doc, msgId, source, fromId, flat = false) {
-    const name = String(doc.title ?? '').trim() || (flat ? 'роспись.ged.txt' : 'gedcom.ged');
+    const name = String(doc.title ?? '').trim() || (flat ? 'роспись.gedcom' : 'gedcom.ged');
     const id = vkDocId(doc), url = vkDocUrl(doc);
     const prompt = flat ? `📄 Файл ${name}. Заменить этим древо чата? В ответ на триггер — без замены: будет срезана и привита ветвь триггера.`
         : `🧬 Файл ${name}. Заменить события чата древом?`;
@@ -2382,10 +2384,6 @@ async function promptGedImport(peerId, doc, msgId, source, fromId, flat = false)
 }
 
 const { downloadDocument } = require('./runtime/download-document.cjs');
-
-async function fetchDocText(url) {
-    return new TextDecoder().decode(await downloadDocument(url, { redirect: 'follow' }));
-}
 
 async function readGedImport(peerId, source, { fromId, fileId }, flat, signal) {
     const { id, url: savedUrl } = JSON.parse(fileId);
@@ -2414,17 +2412,15 @@ async function readGedImport(peerId, source, { fromId, fileId }, flat, signal) {
     return flat ? new TextDecoder().decode(bytes) : decodeGedcom(bytes);
 }
 
-// A quoted .ged.txt grafts the branch immediately, outside the replacement panel flow.
+// A quoted register grafts the branch without a replacement panel.
 async function handleTxtDrop(peerId, doc, msgId, convMsgId, replyMsg, apply) {
+    const name = String(doc.title ?? '').trim() || 'роспись.gedcom';
     const resolved = resolveReply(peerId, replyMsg);
-    if (replyMsg && !resolved) {
-        await messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
-        return;
-    }
-    const name = doc.title || "роспись.ged.txt";
+    if (replyMsg && !resolved) return messagesSend(peerId, REPLY_TARGET_ERROR, msgId, convMsgId);
     let text;
     try {
-        text = await fetchDocText(doc.url);
+        const bytes = await downloadDocument(doc.url, { redirect: 'follow' });
+        text = new TextDecoder().decode(bytes);
     } catch (e) {
         console.error("txt download:", e.message);
         await messagesSend(peerId, "💥 Не удалось скачать файл " + name + ". Повторите отправку файла в чат.", msgId, convMsgId);

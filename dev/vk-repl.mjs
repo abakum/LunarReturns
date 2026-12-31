@@ -140,9 +140,9 @@ const srv = http.createServer((req, res) => {
             }
             if (process.env.LR_BACKUP_FAIL && body.includes('filename="Прежнее древо чата.ged"'))
                 return json({ error: 'injected backup upload failure' });
-            if (process.env.LR_CSV_FAIL && body.includes('.ged.csv"'))
+            if (process.env.LR_CSV_FAIL && body.includes('.csv"'))
                 return json({ error: 'injected CSV upload failure' });
-            if (process.env.LR_TXT_FAIL && body.includes('.ged.txt"'))
+            if (process.env.LR_TXT_FAIL && body.includes('.gedcom"'))
                 return json({ error: 'injected TXT upload failure' });
             json({ file: 'xyz' });
         });
@@ -404,15 +404,15 @@ async function dropFile(kind, file, replyNum) {
     try { data = fs.readFileSync(path.resolve(file)); } catch (e) { return fail('файл: ' + e.message); }
     files[fileN] = path.resolve(file);
     const doc = {
-        // как у реального документа ВК: роспись всегда *.ГЕД.txt, гедком *.ГЕД
         title: (() => {
             const b = path.basename(files[fileN]);
+            if (/\.gedcom$/i.test(b)) return b;
             return kind === 'ged' ? (b.endsWith('.ged') ? b : b + '.ged')
-                : (/\.ged\.txt$/i.test(b) ? b : b + '.ged.txt');
+                : b + '.gedcom';
         })(),
-        ext: kind === 'ged' ? 'ged' : 'txt',
         url: `http://127.0.0.1:${PORT}/file/${fileN}`,
     };
+    doc.ext = path.extname(doc.title).slice(1);
     fileN++;
     const cmid = ++cmid0;
     const replyMsg = replyNum && msgs[replyNum - 1]

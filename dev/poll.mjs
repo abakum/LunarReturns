@@ -35,7 +35,17 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
                 });
                 body = await response.json();
             } catch { signal.throwIfAborted(); }
-            if (response?.ok && body?.ok === true && Object.hasOwn(body, 'result')) return body.result;
+            if (response?.ok && body?.ok === true && Object.hasOwn(body, 'result')) {
+                const { result } = body;
+                if (params instanceof FormData && (method === 'editMessageMedia' || method === 'sendDocument')) {
+                    const sent = params.get(method === 'editMessageMedia' ? 'file' : 'document')?.name;
+                    const returned = result?.document?.file_name;
+                    if (typeof sent === 'string' && typeof returned === 'string' && sent !== returned) {
+                        log.warn(`Telegram local: ${method} returned a different document filename (message_id=${Number.isSafeInteger(result.message_id) ? result.message_id : '?'})`);
+                    }
+                }
+                return result;
+            }
             const code = Number.isSafeInteger(body?.error_code) ? body.error_code : response?.status;
             const limited = code === 429 || response?.status === 429;
             if (!limited && code >= 400 && code < 500) {

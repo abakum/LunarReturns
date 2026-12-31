@@ -81,11 +81,11 @@ for (const platform of (process.argv.includes('--vk-only') ? ['vk'] : ['tg', 'vk
     const exported = log => {
         if (platform === 'vk') {
             const upload = fs.readFileSync(env.LR_VK_TRACE, 'utf8').trim().split('\n').map(s => JSON.parse(s))
-                .filter(e => e.method === 'upload' && Buffer.from(e.base64, 'base64').toString('utf8').includes('.ged.txt"')).at(-1);
+                .filter(e => e.method === 'upload' && Buffer.from(e.base64, 'base64').toString('utf8').includes('.gedcom"')).at(-1);
             assert.ok(upload, log);
             return Buffer.from(upload.base64, 'base64').toString('utf8');
         }
-        const file = [...log.matchAll(/→ (.+\.ged\.txt)\n/g)].at(-1);
+        const file = [...log.matchAll(/→ (.+\.gedcom)\n/g)].at(-1);
         assert.ok(file, log);
         return fs.readFileSync(file[1], 'utf8');
     };

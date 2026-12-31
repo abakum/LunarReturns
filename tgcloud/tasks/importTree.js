@@ -1,6 +1,6 @@
 import { api } from 'sdk';
 import runImportContinuation from '../lib/import-continuation.js';
-import { parseTree, parseGedcom, trimImport } from '../lib/parse.cjs';
+import { parseTree, parseGedcom, trimImport, FLAT_FILE_SUFFIX } from '../lib/parse.cjs';
 import { applyTree, clearChatTree, getSettings, replaceWithGedcom, sendTreeBackup, splitText, treeReport } from '../lib/bot.js';
 import { cloudImportPanels } from '../lib/import-panel.js';
 import { withUpdateLog } from '../lib/update-log.js';
@@ -55,7 +55,11 @@ async function runLegacyImport({ chatId, panelId, sourceId, threadId, noticeId }
     await journal.checkpoint('import.panel.read');
     const row = await cloudImportPanels.match(chatId, panelId, sourceId);
     if (!row) { journal.step('import.panel.stale'); return; }
-    const flat = /\.ged\.txt$/i.test(row.fileName);
+    const flat = FLAT_FILE_SUFFIX.test(row.fileName);
+    if (!flat && !/\.ged$/i.test(row.fileName)) {
+        await notify('Нужен файл .ged или .gedcom. Прежнее древо цело.');
+        return;
+    }
     let content, parsed;
     await journal.checkpoint('import.download.start');
     try { content = await downloadDoc({ file_id: row.fileId }, !flat, journal); }

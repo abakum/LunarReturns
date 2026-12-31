@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer as NodeBuffer } from 'node:buffer';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,11 +11,48 @@ import { fileURLToPath, URL } from 'node:url';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { crc32, inflateRawSync } from 'node:zlib';
 import { strFromU8, unzipSync } from 'fflate';
 import { checkMigration, checkSnapshot, checkTarget, checkWebhook } from './deploy-tgcloud.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const bundle = new URL('../.tgcloud/build/tgcloud/', import.meta.url);
+
+function verifyEpubZip(data) {
+    const zip = NodeBuffer.from(data);
+    const end = zip.length - 22;
+    assert.equal(zip.readUInt32LE(end), 0x06054b50);
+    const count = zip.readUInt16LE(end + 10);
+    let central = zip.readUInt32LE(end + 16), local = 0;
+    assert.equal(central + zip.readUInt32LE(end + 12), end);
+    for (let i = 0; i < count; i++) {
+        assert.equal(zip.readUInt32LE(central), 0x02014b50);
+        assert.equal(zip.readUInt32LE(central + 42), local);
+        assert.equal(zip.readUInt32LE(local), 0x04034b50);
+        const method = zip.readUInt16LE(central + 10);
+        const packed = zip.readUInt32LE(central + 20);
+        const length = zip.readUInt16LE(local + 26);
+        const extra = zip.readUInt16LE(local + 28);
+        assert.equal(extra, 0);
+        assert.deepEqual(zip.subarray(local + 4, local + 28), zip.subarray(central + 6, central + 30));
+        const name = zip.subarray(local + 30, local + 30 + length);
+        assert.deepEqual(name, zip.subarray(central + 46, central + 46 + length));
+        const start = local + 30 + length;
+        const encoded = zip.subarray(start, start + packed);
+        const bytes = method ? inflateRawSync(encoded) : encoded;
+        assert.equal(method, i === 0 ? 0 : 8);
+        if (i === 0) {
+            assert.equal(name.toString(), 'mimetype');
+            assert.equal(bytes.toString(), 'application/epub+zip');
+        }
+        assert.equal(bytes.length, zip.readUInt32LE(central + 24));
+        assert.equal(crc32(bytes), zip.readUInt32LE(central + 16));
+        local = start + packed;
+        central += 46 + length;
+    }
+    assert.equal(local, zip.readUInt32LE(end + 16));
+    assert.equal(central, end);
+}
 const starterSchema = readFileSync(new URL('../node_modules/@tgcloud/cli/src/templates/schema.js', import.meta.url), 'utf8');
 const names = ['Анна 1950-01-07', 'Борис 1970-02-08', 'Вера 2000-03-09'];
 const tree = names.map((name, i) => '-'.repeat(i + 1) + name).join('\n');
@@ -26,14 +64,14 @@ const repeatedWeddings = ['-Иван 1950-01-01', '+1970-01-02 (Пермь) 1980
     'Мария 1951-01-01', '--Пётр 1975-01-01', '+1981-01-01 (Томск) 1990-01-01 (Омск) ~Wedding ^второй',
     'Мария 1951-01-01', '--Вера 1986-01-01'].join('\n');
 const importFixtures = [
-    ['ged.txt', tree + '\n-Анна 1950-01-07 ^заметка\n'],
+    ['gedcom', tree + '\n-Анна 1950-01-07 ^заметка\n'],
     ['ged', gedWithDateless.replace('0 @F1@ FAM', importedChild + '0 @F1@ FAM\n1 CHIL @I45@')
         .replace('0 TRLR', '0 @I44@ INDI\n1 NAME Галина\n1 BIRT\n2 DATE 10 APR 1980\n0 TRLR')],
-    ['ged.txt', repeatedWeddings],
+    ['gedcom', repeatedWeddings],
 ];
 const documents = [
     { file_id: 'ged', file_name: 'Древо чата.ged' },
-    { file_id: 'txt', file_name: 'Древо чата.ged.txt' },
+    { file_id: 'txt', file_name: 'Древо чата.gedcom' },
     { file_id: 'missing', file_name: 'Недоступен.ged' },
 ];
 
@@ -119,7 +157,7 @@ if (process.argv[2] === '--run-bundle') {
         const root = { xref: 'I1', name: 'Фёдор', birtD: '1964-04-12', note: 'PrivateBirthday', sex: 'M' };
         const wife = { xref: 'I2', name: 'Ольга', birtD: '1962-03-11', sex: 'F' };
         const kids = Array.from({ length: 50 }, (_, i) => ({ xref: `I${i + 3}`, name: `Потомок ${i + 1}`, birtD: '1986-09-15' }));
-        const grandchild = { xref: 'I53', name: 'Внук', birtD: '2009-05-17', note: 'Text </script> \\ " \u2028 \u2029 \u{1F642}' };
+        const grandchild = { xref: 'I53', name: 'Внук', birtD: '2009-05-17', note: 'Text </script> ]]> \\ " \u2028 \u2029 \u{1F642}' };
         const unrelated = { xref: 'I54', name: 'Unrelated', birtD: '1980-08-08' };
         const keyOf = p => `${p.name} ${p.birtD}`;
         const person = keyOf(root), wedding = `${root.name}+${wife.name} 1982-06-13`;
@@ -140,6 +178,7 @@ if (process.argv[2] === '--run-bundle') {
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
         let pageCap = 16;
         let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, yieldRender = false, clockOffset = 0, beforePart, lateRows;
+        let epubBudget, budgetClock;
         const submit = async (text, reply) => {
             const id = ++serial;
             await deliver(message, 'message', { chat, from, message_id: id, message_thread_id: thread, text, reply_to_message: reply }, false);
@@ -195,12 +234,27 @@ if (process.argv[2] === '--run-bundle') {
             }
             const result = await run(sql, args);
             if (hook) lateRows = result.rowsAffected;
+            if (budgetClock && /^INSERT INTO ged_export_part\b/.test(sql)) {
+                const clock = budgetClock;
+                if (args[':partKind'] === 'viewer-deflate' && epubBudget.render) {
+                    epubBudget.render = false;
+                    clock.ms = 7380;
+                } else if (args[':partKind'] === 'bytes' && epubBudget.pack) {
+                    epubBudget.pack = false;
+                    clock.ms = 7350;
+                }
+                clock.ms += 60;
+            }
             if (yieldRender && delivery?.state.viewer?.stage === 'render' && args?.[':partKind'] === 'bytes') {
                 yieldRender = false;
                 Date.now = () => realNow() + 7300;
             }
             if (delivery && /^INSERT INTO runtime_journal\b/.test(sql)) {
                 delivery.log += args[':text'];
+                if (budgetClock && epubBudget.annotations && args[':text']?.trim().endsWith('export.viewer.annotations')) {
+                    epubBudget.annotations = false;
+                    budgetClock.afterReads = 50;
+                }
                 if (crowdAnnotations && delivery.state.viewer?.stage === 'annotations' && args[':text']?.trim().endsWith('export.viewer.annotations')) {
                     crowdAnnotations = false;
                     // Let several entries finish, then force the soft cutoff without expiring the task.
@@ -215,8 +269,18 @@ if (process.argv[2] === '--run-bundle') {
             const report = delivery = { input, state, log: '', pages: [], unexpectedReads: [] };
             const started = performance.now();
             if (clockOffset) Date.now = () => realNow() + clockOffset;
+            const stage = state.viewer?.stage;
+            if (epubBudget && state.viewer?.format === 'epub' && ['annotations', 'render', 'pack'].includes(stage)) {
+                const clock = budgetClock = { start: realNow(), ms: 0, afterReads: Infinity };
+                Date.now = () => {
+                    if (--clock.afterReads === 0) clock.ms = 4850;
+                    return clock.start + clock.ms;
+                };
+            }
             try { await runTask(input); }
             finally {
+                if (budgetClock) report.budgetMs = budgetClock.ms;
+                budgetClock = undefined;
                 Date.now = realNow;
                 delivery = undefined;
             }
@@ -274,13 +338,15 @@ if (process.argv[2] === '--run-bundle') {
             try { await tick({}, { task: { name: 'treeWatchdog' } }); }
             finally { Date.now = realNow; }
         };
-        const assertClean = async () => {
-            assert.equal(await activeGates(), 0);
+        const assertClean = async ({ retired = false } = {}) => {
+            if (retired) {
+                assert.equal((await db.all("SELECT COUNT(*) AS n FROM ged_export_job WHERE expires>:now AND progress!='{}'", { ':now': Date.now() }))[0].n, 0);
+            } else assert.equal(await activeGates(), 0);
             assert.equal(await db.$count(gedExportPart), 0);
         };
         const settle = async input => {
             let state = await stateOf(input);
-            for (let i = 0; state.lifecycle === 'cleanup_pending' && i < 5; i++) {
+            for (let i = 0; state.lifecycle === 'cleanup_pending' && i < 32; i++) {
                 await tick({}, { task: { name: 'treeWatchdog' } });
                 state = await stateOf(input);
             }
@@ -328,6 +394,7 @@ if (process.argv[2] === '--run-bundle') {
         const decodeViewer = (bytes, format, radius, heroXref) => {
             let html = strFromU8(bytes), entries;
             if (format === 'epub') {
+                verifyEpubZip(bytes);
                 entries = Object.fromEntries(Object.entries(unzipSync(bytes)).map(([name, data]) => [name, strFromU8(data)]));
                 assert.equal(entries.mimetype, 'application/epub+zip');
                 assert.match(entries['EPUB/package.opf'], new RegExp(`Радиус родства ${radius}:`));
@@ -335,7 +402,7 @@ if (process.argv[2] === '--run-bundle') {
                     .replace(/(<meta property="dcterms:modified">)[^<]+/, '$1');
                 html = entries[Object.keys(entries).find(name => name.endsWith('.xhtml') && name !== 'EPUB/nav.xhtml')];
             }
-            const data = JSON.parse(html.match(/<script id="tree-data" type="application\/json">(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]);
+            const data = JSON.parse(html.match(/<script id="tree-data" type="application\/json">(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1].replaceAll(']]]]><![CDATA[>', ']]>'));
             assert.equal(data.heroXref, heroXref);
             assert.match(data.gedcom, /^0 HEAD\n[\s\S]+\n0 TRLR$/);
             assert.match(data.gedcom, /^0 @I1@ INDI$/m);
@@ -410,18 +477,18 @@ if (process.argv[2] === '--run-bundle') {
                     assert.ok(cursor > 0);
                 }
                 assert.ok(steps.every(step => stagesOf(step).length <= 1), 'Each stage gets a separate task budget');
-                if (format === 'html') {
+                if (format !== 'pdf') {
                     const annotations = steps.filter(step => step.state.viewer?.stage === 'annotations');
                     assert.ok(stages.indexOf('export.viewer.annotations') > model && stages.lastIndexOf('export.viewer.annotations') < render);
                     assert.ok(annotations.length > 0 && annotations.every(step => /export\.viewer\.annotations\.saved from=\d+ cursor=\d+ total=\d+ blocks=\d+/.test(step.log)));
-                    if (route === 'address') {
+                    if (format === 'html' && route === 'address') {
                         assert.ok(annotations.length > 1, 'The soft cutoff forces an annotation handoff');
                         assert.ok(annotations[0].next.viewer.annotationCursor > 0);
                         assert.equal(annotations[1].state.viewer.annotationCursor, annotations[0].next.viewer.annotationCursor);
                     }
                     const rendering = steps.filter(step => step.state.viewer?.stage === 'render').map(step => step.log).join('');
                     assert.match(rendering, /export\.viewer\.render\.stream blocks=[1-9]\d*/);
-                    if (route === 'address') assert.match(rendering, /export\.viewer\.render\.yield/);
+                    if (format === 'html' && route === 'address') assert.match(rendering, /export\.viewer\.render\.yield/);
                     assert.doesNotMatch(rendering, /export\.viewer\.gedcom\.restore/);
                     assert.ok(steps.some(step => /export\.viewer\.gedcom\.position fromRecord=/.test(step.log)));
                     assert.ok(steps.every(step => !step.log.includes('export.viewer.gedcom.replay')));
@@ -523,7 +590,7 @@ if (process.argv[2] === '--run-bundle') {
                 await assertClean();
             }
 
-            const before = uploads().length;
+        const before = uploads().length;
             const cancel = await submit(`/epub2 ${person}`);
             const read = await reach(step => step.next.viewer?.stage === 'model');
             const cancelPanel = filePanel(cancel);
@@ -685,18 +752,132 @@ if (process.argv[2] === '--run-bundle') {
             const markup = origin.reply_markup;
             pageCap = 512;
             const count = uploads().length;
-            await tap(origin, '📖');
-            const reports = await drain();
+            let lostEpub = false;
+            const reports = await withTaskQueue((name, input, opts) => {
+                assert.equal(name, 'exportFiles');
+                if (budgetClock) {
+                    budgetClock.ms += 450;
+                    assert.ok(budgetClock.ms < 9000, 'The next task was queued within the original invocation budget');
+                }
+                pendingTasks.push(input);
+                if (opts?.delay) delayed.push(opts.delay);
+                if (!lostEpub && budgetClock && delivery?.state.viewer?.stage === 'render') {
+                    lostEpub = true;
+                    throw new Error('EPUB continuation accepted but response lost');
+                }
+            }, async () => {
+                epubBudget = { annotations: true, render: true, pack: true };
+                try { await tap(origin, '📖'); return await drain(); }
+                finally { epubBudget = undefined; }
+            });
             assert.ok(reports.some(report => report.log.includes('export.viewer.model.selection.done')),
                 reports.find(report => report.log.includes('export.viewer.limit'))?.log);
             assert.equal(await settle(reports.at(-1).input), 'done');
+            assert.ok(lostEpub);
             assert.equal(uploads().length, count + 1);
             const { params } = uploads().at(-1);
             assert.equal(params.message_id, origin.message_id);
             assert.deepEqual(params.reply_markup, markup);
+            for (const stage of ['annotations', 'render', 'pack']) {
+                const steps = reports.filter(report => report.state.viewer?.stage === stage);
+                assert.ok(steps.length >= 2, `Expected a continuation during EPUB ${stage}`);
+                assert.ok(steps.every(step => step.budgetMs < 9000));
+                for (let i = 1; i < steps.length; i++) assert.deepEqual(steps[i].state.viewer, steps[i - 1].next.viewer);
+            }
             assert.deepEqual(decodeViewer(params.media.media.bytes, 'epub', 2, root.xref),
                 decodeViewer((await legacy('epub', root.xref, 2)).document.bytes, 'epub', 2, root.xref));
             await assertClean();
+
+            const hold = await submit(`/epub2 ${person}`);
+            const large = await reach(step => step.next.viewer?.stage === 'render');
+            const holdPanel = filePanel(hold).message_id;
+            const staged = pendingTasks[0];
+            const fake = 'x'.repeat(4080) + ']]>🙂' + 'кириллица '.repeat(900);
+            const fixtureBlocks = 300;
+            const prefix = `export:${staged.chatId}:${staged.id}:${staged.attempt}:viewer-input`;
+            await db.run("DELETE FROM ged_export_part WHERE job_key=:key AND kind='viewer-annotation'", { ':key': prefix });
+            for (let i = 0; i < fixtureBlocks; i += 20) {
+                const rows = Array.from({ length: 20 }, (_, j) => ({ key: prefix,
+                    kind: 'viewer-annotation', seq: i + j, content: (i + j ? ',' : '') + JSON.stringify('fixture' + (i + j)) + ':' + JSON.stringify(fake),
+                    expires: realNow() + 3600000 }));
+                await db.insert(gedExportPart).values(rows).run();
+            }
+            const largeRow = await rowOf(staged), largeState = JSON.parse(largeRow.progress);
+            largeState.viewer.annotationBlocks = fixtureBlocks;
+            await db.update(gedExportJob).set({ progress: JSON.stringify(largeState) }).where(eq(gedExportJob.key, largeRow.key)).run();
+            const largeReports = await drain();
+            assert.equal(await settle(large.input), 'done');
+            const largeFile = uploads().at(-1).params.media.media;
+            assert.equal(uploads().length, count + 2);
+            assert.equal(uploads().at(-1).params.message_id, holdPanel);
+            verifyEpubZip(largeFile.bytes);
+            const entries = unzipSync(largeFile.bytes);
+            const xhtml = entries[Object.keys(entries).find(name => name.endsWith('.xhtml') && name !== 'EPUB/nav.xhtml')];
+            assert.ok(xhtml.length > 4 * 1024 * 1024 && largeFile.bytes.length < 4 * 1024 * 1024);
+            const annotation = JSON.parse(strFromU8(xhtml).match(/<script id="tree-data"[^>]*><!\[CDATA\[([\s\S]*?)\]\]><\/script>/)[1]
+                .replaceAll(']]]]><![CDATA[>', ']]>')).annotations;
+            assert.equal(Object.keys(annotation).length, fixtureBlocks);
+            assert.equal(annotation.fixture299, fake);
+            assert.ok(largeReports.some(step => /xhtmlBytes=\d+ deflateBytes=\d+/.test(step.log)));
+            assert.ok(largeReports.some(step => /export\.viewer\.publish\.buffer/.test(step.log)));
+            assert.ok(largeReports.some(step => /export\.viewer\.publish\.input/.test(step.log)));
+            await assertClean();
+
+            const existingMedia = await card(person);
+            const previous = existingMedia.document = { file_id: 'old-epub' };
+            existingMedia.caption = existingMedia.text;
+            delete existingMedia.text;
+            await tap(existingMedia, '📖');
+            const capped = await reach(step => step.next.viewer?.stage === 'pack');
+            const cappedRow = await rowOf(capped.input), cappedState = JSON.parse(cappedRow.progress);
+            // A compressed XHTML of exactly 4 MiB still needs the ZIP headers and directory.
+            cappedState.viewer.epub.size = 4 * 1024 * 1024;
+            await db.update(gedExportJob).set({ progress: JSON.stringify(cappedState) }).where(eq(gedExportJob.key, cappedRow.key)).run();
+            await drain();
+            assert.equal(await settle(capped.input), 'failed');
+            assert.match(existingMedia.caption, /EPUB: лимит размера готового файла/);
+            assert.equal(existingMedia.document, previous);
+            assert.equal(uploads().length, count + 2);
+            await assertClean();
+
+            const slow = await card(person);
+            await tap(slow, '📖');
+            const noProgress = await reach(step => step.next.viewer?.stage === 'render');
+            const queued = pendingTasks.shift();
+            const slowAll = db.all;
+            try {
+                db.all = async (sql, args) => {
+                    const rows = await slowAll(sql, args);
+                    if (args?.[':kind'] === 'viewer-model') budgetClock.ms = 7250;
+                    return rows;
+                };
+                epubBudget = {};
+                await invoke(queued);
+            } finally { epubBudget = undefined; db.all = slowAll; }
+            assert.equal(pendingTasks.length, 0);
+            assert.equal(await settle(noProgress.input), 'failed');
+            assert.match(slow.text, /EPUB: лимит времени этапа/);
+            assert.equal(uploads().length, count + 2);
+            await assertClean();
+
+            for (const stage of ['render', 'pack']) {
+                const target = await card(person);
+                await tap(target, '📖');
+                const ready = await reach(step => step.next.viewer?.stage === stage);
+                const entry = pendingTasks.shift(), inWrite = Promise.withResolvers(), unblock = Promise.withResolvers();
+                beforePart = async () => { inWrite.resolve(); await unblock.promise; };
+                const writing = invoke(entry);
+                try {
+                    await inWrite.promise;
+                    await tap(target, '❌');
+                } finally { unblock.resolve(); await writing; }
+                await drain();
+                assert.equal(await settle(ready.input), 'cancelled');
+                assert.equal(lateRows, 0, `An EPUB ${stage} write cannot outlive cancellation`);
+                assert.equal(uploads().length, count + 2);
+                assert.ok(!panels.has(target.message_id));
+                await assertClean({ retired: true });
+            }
         });
         console.log('viewer-relay-ms ' + JSON.stringify(snapshots));
     } else if (jubileeCards) {
@@ -945,6 +1126,7 @@ if (process.argv[2] === '--run-bundle') {
         console.log('jubilee-cards-ok');
     } else if (exportOrigin) {
         const { gedExportPart, indi, fam, chil, edges, focusView, runtimeJournal } = await import(new URL('schema.js', bundle));
+        const { eq } = await import('./sdk-mock/db.js');
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
         let serial = 100, hook;
@@ -986,6 +1168,8 @@ if (process.argv[2] === '--run-bundle') {
                 delete panel.text;
             }
             Object.assign(panel, params);
+            if (method === 'editMessageMedia' && params.media.media.filename.endsWith('.csv'))
+                return { ...panel, document: { file_name: 'Древо_чата.csv' } };
             return panel;
         }, async () => {
             const empty = await open();
@@ -1017,23 +1201,28 @@ if (process.argv[2] === '--run-bundle') {
             await drain();
             assert.equal(count('answerCallbackQuery'), beforeLostAck + 1);
             assert.equal(last('answerCallbackQuery').text, '🔗 Экспорт родословной росписи');
-            assert.ok(lostAck.document.filename.endsWith('.ged.txt'));
+            assert.ok(lostAck.document.filename.endsWith('.gedcom'));
 
             const source = await open();
             const sourcePanel = panels.get(source);
             sourcePanel.reply_to_message = { message_id: 11, chat };
-            const files = [['gedcom', '.ged'], ['links', '.ged.txt'], ['csv', '.ged.csv'], ['html', '.html'], ['epub', '.epub'], ['pdf', '.pdf']];
+            const files = [['gedcom', '.ged'], ['links', '.gedcom'], ['csv', '.csv'], ['html', '.html'], ['epub', '.epub'], ['pdf', '.pdf']];
             for (const [format, ext] of files) {
                 const start = count('sendMessage');
                 await click(sourcePanel, 'export:' + format);
                 await drain();
                 assert.equal(last('editMessageMedia').message_id, source);
-                assert.ok(sourcePanel.document.filename.endsWith(ext), `${format}: ${sourcePanel.caption ?? sourcePanel.text}`);
+                assert.equal(sourcePanel.document.filename, 'Древо чата' + ext, `${format}: ${sourcePanel.caption ?? sourcePanel.text}`);
                 assert.ok(sourcePanel.document.bytes.length);
                 assert.deepEqual(sourcePanel.reply_markup, originalMarkup);
                 assert.equal(count('sendMessage'), start);
                 assert.equal(count('sendDocument'), 0);
                 if (format === 'gedcom') assert.match(new TextDecoder().decode(sourcePanel.document.bytes), /^0 HEAD\n[\s\S]+Анна[\s\S]+0 TRLR$/);
+                if (format === 'csv') {
+                    const log = (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
+                    assert.match(log, /export\.files\.filename\.changed method=editMessageMedia format=csv/);
+                    assert.doesNotMatch(log, /Древо_чата\.csv/);
+                }
             }
             const beforeBell = calls.length;
             const lastAttachment = sourcePanel.document;
@@ -1106,7 +1295,7 @@ if (process.argv[2] === '--run-bundle') {
             hook = undefined;
             assert.equal(last('sendDocument').message_thread_id, 42);
             assert.deepEqual(last('sendDocument').reply_parameters, { message_id: refused.message_id });
-            assert.match(last('sendDocument').document.filename, /ged\.txt$/);
+            assert.match(last('sendDocument').document.filename, /\.gedcom$/);
             assert.deepEqual(panels.get(serial).reply_markup, originalMarkup);
 
             const lost = panels.get(await open());
@@ -1268,7 +1457,7 @@ if (process.argv[2] === '--run-bundle') {
                     return { message_id: params.message_id };
                 }
                 if (doc.filename === 'Древо чата.ged') assert.equal(params.media.caption, undefined);
-                if (/^Древо чата\.ged\.(?:txt|csv)$/.test(doc.filename)) assert.equal(params.media.caption, undefined);
+                if (/^Древо чата\.(?:gedcom|csv)$/.test(doc.filename)) assert.equal(params.media.caption, undefined);
                 const panel = [...panelsByLabel.values()].find(p => p.message_id === params.message_id);
                 assert.ok(panel);
                 media.push({ name: doc.filename, id: params.message_id, bytes: doc.bytes });
@@ -1308,7 +1497,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.ok(toasts.at(-1));
                 await drain();
                 assert.equal(media.length, before + 1);
-                assert.equal(media.at(-1).name, 'Древо чата.ged.' + ext);
+                assert.equal(media.at(-1).name, ext === 'txt' ? 'Древо чата.gedcom' : 'Древо чата.csv');
                 const [panel] = sentPanels.slice(start);
                 assert.equal(sentPanels.length, start + 1, 'Only the file panel is sent');
                 assert.equal(panel.params.reply_parameters.message_id, 87);
@@ -1387,7 +1576,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(edits.findLast(edit => edit.message_id === dateless)?.text, /Бездатный[\s\S]+Борис/);
             await submit('/csv Бездатный+Анна 1995-01');
             await drain();
-            assert.match(media.at(-1).name, /\.ged\.csv$/);
+            assert.equal(media.at(-1).name, '1 Бездатный+Анна 1995-01-07.csv');
             assert.match(new TextDecoder().decode(media.at(-1).bytes), /Борис/);
             const links = edits.length;
             await submit('/links Бездатный+Анна 1995-01');
@@ -1418,7 +1607,7 @@ if (process.argv[2] === '--run-bundle') {
             await submit('В другом чате 1990-01-01', { chat: { ...chat, id: 77 } });
             assert.equal(await db.$count(indi), baseline + 1);
             await drain();
-            assert.deepEqual(media.slice(uploads).map(file => file.name).sort(), ['Древо чата.ged', 'Древо чата.ged.txt']);
+            assert.deepEqual(media.slice(uploads).map(file => file.name).sort(), ['Древо чата.ged', 'Древо чата.gedcom']);
             assert.equal(await activeGates(), 0);
             const log = await readLog();
             for (const kind of ['gedcom', 'export-files']) {
@@ -1604,7 +1793,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(pendingTasks.length, 1);
             await drain();
             assert.equal(files.length, count + 1);
-            assert.equal(files.at(-1).name, 'Древо чата.ged.txt');
+            assert.equal(files.at(-1).name, 'Древо чата.gedcom');
             assert.ok(files.at(-1).ged.includes('Персона 4999'));
             assert.doesNotMatch(files.at(-1).ged, /Другой чат/);
             assert.ok(trace.some(row => row.method === 'sendMessage' && row.params.text === '🔗⏳.'));
@@ -2132,10 +2321,10 @@ if (process.argv[2] === '--run-bundle') {
         }, async () => {
             const snapshot = id => Promise.all(tables.map(async table => (await db.select().from(table).where(eq(table.chatId, id)).all())
                 .map(({ id, chatId, ...row }) => Object.fromEntries(Object.entries(row).filter(([key, v]) => v != null && !(key === 'adopted' && !v))))));
-            const importFile = async (format, text, id, oldVersion = false) => {
+            const importFile = async (format, text, id, oldVersion = false, name = 'tree.' + format) => {
                 inputText = text;
                 const target = { id, type: 'private' };
-                await post({ chat: target, document: { file_id: 'fixture', file_name: 'tree.' + format } });
+                await post({ chat: target, document: { file_id: 'fixture', file_name: name } });
                 forced = new Set();
                 interrupted = [];
                 interruptedUpdate = false;
@@ -2164,12 +2353,12 @@ if (process.argv[2] === '--run-bundle') {
             }
             assert.equal(familyUpdates, 0, 'New families must not be updated after their insert');
             assert.equal(largest.get(fam), 2, 'Consecutive new marriages share an insert');
-            await importFile('ged.txt', repeatedWeddings, 35, true);
+            await importFile('gedcom', repeatedWeddings, 35, true);
             assert.equal(familyUpdates, 2, 'Version 2 preserves INSERT + UPDATE and its cursor');
             assert.deepEqual(await snapshot(35), await snapshot(22));
             // Exercise both limits without duplicating the large legacy fixture's I/O.
             const medium = '-Родитель 1920-01-01\n' + Array.from({ length: 201 }, (_, i) => `--${nameAt(i)} 1970-01-01\n`).join('');
-            await importFile('ged.txt', medium, 34);
+            await importFile('gedcom', medium, 34);
             const direct = await snapshot(34);
             assert.deepEqual(direct.map(rows => rows.length), [202, 1, 201, 201]);
             assert.equal(largest.get(indi), 47);
@@ -2178,7 +2367,7 @@ if (process.argv[2] === '--run-bundle') {
             await db.insert(runtimeJournal).values({ chatId: 30, content: 'ДО ИМПОРТА' }).run();
             await db.insert(runtimeJournal).values({ chatId: 31, content: 'Соседний чат' }).run();
             measuring = true;
-            await importFile('ged.txt', large, 30);
+            await importFile('gedcom', large, 30);
             measuring = false;
             const [people, families, children, links] = await snapshot(30);
             assert.equal(people.length, 5257);
@@ -2269,7 +2458,7 @@ if (process.argv[2] === '--run-bundle') {
             }
             return result;
         };
-        const doc = { file_id: 'large', file_name: 'probe.ged.txt' };
+        const doc = { file_id: 'large', file_name: 'probe.gedcom' };
         let reserveWait = false;
         await withBotApi(async (method, params) => {
             if (method === 'getFileContent') {
@@ -2321,7 +2510,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.ok(!messages.some(row => row.method === 'getFileContent' || row.filename === 'Прежнее древо чата.ged'));
                 const prompt = messages.find(row => row.markup?.inline_keyboard?.[0]?.[1]?.callback_data?.startsWith('doc:'));
                 assert.deepEqual(prompt.markup.inline_keyboard[0].map(button => button.text), ['Нет', 'Да']);
-                assert.match(prompt.text, /^📄 Файл probe\.ged\.txt\. Заменить/);
+                assert.match(prompt.text, /^📄 Файл probe\.gedcom\. Заменить/);
                 return prompt;
             };
             mode = 'no-write';
@@ -2563,11 +2752,21 @@ if (process.argv[2] === '--run-bundle') {
     });
     console.log('TRACE ' + JSON.stringify(trace));
 } else {
+    test('EPUB DEFLATE slices form one raw stream, including incompressible bytes', async () => {
+        const { default: { deflatePart } } = await import('../tgcloud/lib/epub-deflate.cjs');
+        const random = i => createHash('sha256').update(String(i)).digest();
+        const noisy = NodeBuffer.concat(Array.from({ length: 1024 }, (_, i) => random(i)));
+        const inputs = [noisy, ...Array.from({ length: 256 }, (_, i) => noisy.subarray(i, i * 2 + 1)),
+            NodeBuffer.alloc(32768, 65), noisy];
+        const stream = NodeBuffer.concat([...inputs.map(deflatePart), NodeBuffer.from([1, 0, 0, 255, 255])]);
+        assert.deepEqual(inflateRawSync(stream), NodeBuffer.concat(inputs));
+    });
+
     test('built tgcloud relays focused HTML, EPUB and PDF export across durable tasks', t => {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-viewer-relay-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
         const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--viewer-relay'], {
-            cwd: repo, encoding: 'utf8', timeout: 60000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+            cwd: repo, encoding: 'utf8', timeout: 180000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         t.diagnostic(out.split('\n').find(line => line.startsWith('viewer-relay-ms ')));
     });

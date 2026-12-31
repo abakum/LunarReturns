@@ -185,9 +185,9 @@ test('WB addressed commands resolve in SQL, retain reply behavior and export a w
     assert.match(editedFor(5), /Вера/);
     assert.match(editedFor(6), /Вера/);
     assert.doesNotMatch(editedFor(6), /Галина/);
-    assert.match(files.find(([name]) => name.endsWith('.ged.csv'))?.[1], /Вера/);
-    assert.doesNotMatch(files.find(([name]) => name.endsWith('.ged.csv'))?.[1], /Галина/);
-    assert.match(files.find(([name, , source]) => source === 17 && name.endsWith('.ged.csv'))?.[1], /Вера/);
+    assert.match(files.find(([name]) => name.endsWith('.csv'))?.[1], /Вера/);
+    assert.doesNotMatch(files.find(([name]) => name.endsWith('.csv'))?.[1], /Галина/);
+    assert.match(files.find(([name, , source]) => source === 17 && name.endsWith('.csv'))?.[1], /Вера/);
     assert.match(files.find(([name]) => name.endsWith('.ged'))?.[1], /0 @I3@ INDI/);
     for (const [id, extension] of [[12, '.pdf'], [13, '.html'], [14, '.epub']])
         assert.ok(files.some(([name, content, source]) => source === id && name.endsWith(extension) && content.length));
@@ -1152,7 +1152,7 @@ test('WB confirms a large GEDCOM replacement, backs up and resumes queued comman
 
 test('WB keeps only the latest file reference across restart', { timeout: 15000 }, async t => {
     const s = await setup(t);
-    const source = upload('ged.txt');
+    const source = upload('gedcom');
     source.message.chat = { id: -77, type: 'supergroup' };
     source.message.message_thread_id = 42;
     await s.seed({ offset: 0, botId: 22, groups: { '-77': { status: 'approved' } } });
@@ -1211,7 +1211,7 @@ test('WB keeps only the latest file reference across restart', { timeout: 15000 
     ]);
     assert.ok(sent.some(([m, p]) => m === 'editMessageText' && p.message_id === 82 && /^✅ древо: персон 2/.test(p.text)));
     assert.ok(s.logs.some(line => line.includes('"stage":"import.decode"') && line.includes(String(Buffer.byteLength(fileContent)))));
-    assert.ok(!s.logs.some(line => line.includes('tree.ged.txt') || line.includes('Первая') || line.includes('Последняя')));
+    assert.ok(!s.logs.some(line => line.includes('tree.gedcom') || line.includes('Первая') || line.includes('Последняя')));
     assert.deepEqual(db.prepare('SELECT name FROM indi WHERE chat=-77 ORDER BY birt_d').all().map(row => row.name), ['Первая', 'Последняя']);
     for (const table of ['lr_import_panel', 'lr_import', 'ged_drops']) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
 });
@@ -1244,7 +1244,7 @@ test('WB keeps the old panel when sending or storing a new one fails', { timeout
 
 test('WB keeps the old tree and the button when reading or parsing the deferred file fails', { timeout: 15000 }, async t => {
     const s = await setup(t);
-    const source = upload('ged.txt');
+    const source = upload('gedcom');
     const ready = Promise.withResolvers(), sent = [];
     let panel, attempts = 0;
     await s.run(async (method, params, stop) => {
@@ -1397,7 +1397,7 @@ test('WB accepts backup cancellation from the next poll while upload waits', { t
     assert.equal((await s.cursor()).offset, 6);
 });
 
-for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from the original panel and rolls back without acknowledging pending updates`, { timeout: 15000 }, async t => {
+for (const format of ['ged', 'gedcom']) test(`WB cancels a ${format} write from the original panel and rolls back without acknowledging pending updates`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const { db: sdk } = await s.sdkDb();
     const wrote = Promise.withResolvers(), cancelSeen = Promise.withResolvers();
@@ -1473,7 +1473,7 @@ for (const format of ['ged', 'ged.txt']) test(`WB cancels a ${format} write from
 });
 
 for (const [format, extension, icon, name] of [['gedcom', 'ged', '🧬', 'древа'],
-    ['links', 'ged.txt', '🔗', 'родословной росписи'], ['csv', 'ged.csv', '🧾', 'таблицы родословной росписи']])
+    ['links', 'gedcom', '🔗', 'родословной росписи'], ['csv', 'csv', '🧾', 'таблицы родословной росписи']])
 test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const publishing = Promise.withResolvers();
@@ -1592,7 +1592,7 @@ test('WB reads a confirmed document after restart and rolls back a failing repla
     } finally { database.close(); }
 });
 
-test('WB still consumes a legacy stored import through its original button', async t => {
+test('WB rejects a stored import with an obsolete register extension', async t => {
     const s = await setup(t);
     await s.run((method, params, stop) => { stop.abort(); return ok([]); });
     const database = new DatabaseSync(join(s.dir, 'lunarreturns.db'));
@@ -1612,9 +1612,8 @@ test('WB still consumes a legacy stored import through its original button', asy
         return ok({ message_id: 80 });
     });
     assert.ok(!sent.some(([method]) => method === 'getFile'));
-    assert.ok(sent.some(([method, params]) => method === 'editMessageText' && /^✅ древо: персон 1/.test(params.text)));
-    assert.equal(database.prepare('SELECT count(*) AS n FROM lr_import').get().n, 0);
-    assert.equal(database.prepare('SELECT name FROM indi WHERE chat=55').get().name, 'Предыдущая заявка');
+    assert.ok(sent.some(([method, params]) => method === 'answerCallbackQuery' && /Нужен файл .ged или .gedcom/.test(params.text)));
+    assert.equal(database.prepare('SELECT count(*) AS n FROM indi WHERE chat=55').get().n, 0);
 });
 
 test('WB updates progress and cancels /html while its worker is computing', { timeout: 18000 }, async t => {
@@ -1742,7 +1741,7 @@ test('WB publishes one HTML from a button and one full register from /links', as
         }
         return ok({ message_id: params.message_id ?? 90 });
     });
-    assert.deepEqual(documents.map(name => name.match(/(?:\.ged\.txt|\.html)$/)?.[0]), ['.ged.txt', '.html']);
+    assert.deepEqual(documents.map(name => name.match(/(?:\.gedcom|\.html)$/)?.[0]), ['.gedcom', '.html']);
     assert.deepEqual(progress.filter(([, label]) => /^(?:🔗|🌐)⏳\.$/.test(label)),
         [['sendMessage', '🔗⏳.', undefined], ['editMessageText', '🌐⏳.', 91]]);
     const stages = log.mock.calls.filter(({ arguments: args }) => args[0] === 'DNA export timing:')
@@ -2007,7 +2006,7 @@ test('WB /links does not recreate a file panel with an unknown ID; /csv is indep
         return ok({ message_id: 90 });
     });
     assert.equal(attempts, 2);
-    assert.deepEqual(files, ['Древо чата.ged.csv']);
+    assert.deepEqual(files, ['Древо чата.csv']);
     assert.ok(statuses.includes('Не удалось подготовить файл.'));
 });
 

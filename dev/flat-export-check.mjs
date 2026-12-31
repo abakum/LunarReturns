@@ -56,9 +56,10 @@ for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], 
     if (name === 'retry') assert.deepEqual(button[0].params, button[1].params);
     if (name === 'csv-fail') assert.match(log, /Не удалось выгрузить CSV/);
     const uploads = calls.filter(c => c.method === 'upload');
-    assert.deepEqual(uploads.map(c => /\.ged\.(txt|csv)"/.exec(c.body)?.[1]), ['txt', 'csv', 'txt', 'csv']);
+    assert.deepEqual(uploads.map(c => /\.(gedcom|csv)"/.exec(c.body)?.[1]), ['gedcom', 'csv', 'gedcom', 'csv']);
+    assert.ok(uploads.every(c => !c.body.includes('.ged.csv"')));
     for (const ext of ['txt', 'csv']) {
-        const bodies = uploads.filter(c => c.body.includes('.ged.' + ext + '"'));
+        const bodies = uploads.filter(c => c.body.includes(ext === 'txt' ? '.gedcom"' : '.csv"'));
         assert.equal(bodies.length, 2);
         const expected = ext === 'txt' ? '\uFEFF' + NOT_FOR_GRAFT : '\uFEFF';
         assert.ok(bodies.every(c => contentsOf(c.body).startsWith(expected)));
@@ -69,8 +70,8 @@ for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], 
 for (const platform of ['vk', 'tg']) {
     const switches = [pack.replaceAll('\n', '\\n'), '/csv1', '/links', '/csv0', '/links', '/csv'];
     const { log: switched, calls } = run(platform, platform + '-csv-switch', switches);
-    assert.deepEqual(platform === 'vk' ? calls.filter(c => c.method === 'upload').map(c => /\.ged\.(txt|csv)"/.exec(c.body)?.[1])
-        : Array.from(switched.matchAll(/(?:sendDocument|editMessageMedia): Древо чата\.ged\.(txt|csv)/g), m => m[1]),
+    assert.deepEqual(platform === 'vk' ? calls.filter(c => c.method === 'upload').map(c => c.body.includes('.gedcom"') ? 'txt' : /\.(csv)"/.exec(c.body)?.[1])
+        : Array.from(switched.matchAll(/(?:sendDocument|editMessageMedia): Древо чата\.(gedcom|csv)/g), m => m[1] === 'gedcom' ? 'txt' : m[1]),
     ['txt', 'txt', 'csv'], switched);
     const { log } = run(platform, platform + '-empty', ['/', '/2 3', '/2 4', '/links', '/csv']);
     assert.match(log, /древо пусто|связей пока нет/i);
@@ -78,17 +79,17 @@ for (const platform of ['vk', 'tg']) {
 }
 const txtFail = run('vk', 'txt-fail', vkCommands, { LR_TXT_FAIL: '1' });
 assert.equal(txtFail.calls.filter(c => c.method === 'messages.edit' && c.params.message.startsWith('💥')).length, 2);
-assert.equal(txtFail.calls.filter(c => c.method === 'upload' && c.body.includes('.ged.csv"')).length, 2);
+assert.equal(txtFail.calls.filter(c => c.method === 'upload' && c.body.includes('.csv"')).length, 2);
 assert.match(txtFail.log, /Не удалось выложить роспись/);
 const tg = run('tg', 'tg-export', tgCommands);
 assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia):/g) || []).length, 4, tg.log);
-assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.ged\.csv/g) || []).length, 2, tg.log);
+assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.csv/g) || []).length, 2, tg.log);
 assert.match(tg.log, /\[4\.3\] 🔗/);
 const vkCalls = fs.readFileSync(path.join(tmp, 'normal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
 for (const ext of ['txt', 'csv']) {
-    const body = vkCalls.find(c => c.method === 'upload' && c.body.includes('.ged.' + ext + '"')).body;
+    const body = vkCalls.find(c => c.method === 'upload' && c.body.includes(ext === 'txt' ? '.gedcom"' : '.csv"')).body;
     const content = contentsOf(body);
-    const output = tg.log.match(new RegExp('→ (.+Древо чата\\.ged\\.' + ext + ')'))[1];
+    const output = tg.log.match(new RegExp('→ (.+Древо чата\\.' + (ext === 'txt' ? 'gedcom' : 'csv') + ')'))[1];
     assert.equal(fs.readFileSync(output, 'utf8'), content);
 }
 {
@@ -161,7 +162,7 @@ for (const platform of ['tg', 'vk']) {
     const contents = {};
     for (const ext of ['txt', 'csv']) {
         if (platform === 'tg') {
-            const output = log.match(new RegExp('→ (.+Древо чата\\.ged\\.' + ext + ')'));
+            const output = log.match(new RegExp('→ (.+Древо чата\\.' + (ext === 'txt' ? 'gedcom' : 'csv') + ')'));
             assert.ok(output, log);
             contents[ext] = fs.readFileSync(output[1], 'utf8').replace(/^\uFEFF/, '');
         } else {
@@ -195,7 +196,7 @@ for (const platform of ['tg', 'vk']) {
          ['!ged ' + fixture, '/2 2', '/csv', '/links', '/bell', '!dump']);
     const exported = (result, ext) => {
         if (platform === 'tg') {
-            const output = result.log.match(new RegExp('→ (.+(?:Древо чата|Гедком-древо чата)\\.ged' + (ext ? '\\.' + ext : '') + ')\\r?$','m'));
+            const output = result.log.match(new RegExp('→ (.+(?:Древо чата|Гедком-древо чата)\\.' + (ext === 'txt' ? 'gedcom' : ext || 'ged') + ')\\r?$','m'));
             assert.ok(output, result.log);
             return fs.readFileSync(output[1], 'utf8').replace(/^\uFEFF/, '');
         }
@@ -243,7 +244,7 @@ for (const platform of ['tg', 'vk']) {
         const contents = {};
         for (const ext of ['txt', 'csv']) {
             if (platform === 'tg') {
-                const output = log.match(new RegExp('→ (.+Древо чата\\.ged\\.' + ext + ')'));
+                const output = log.match(new RegExp('→ (.+Древо чата\\.' + (ext === 'txt' ? 'gedcom' : 'csv') + ')'));
                 assert.ok(output, log);
                 contents[ext] = fs.readFileSync(output[1], 'utf8').replace(/^\uFEFF/, '');
             } else {
@@ -279,11 +280,11 @@ for (const platform of ['tg', 'vk']) {
             ['!txt ' + roundFile, '/2 2', '/links', '/bell', ...(platform === 'vk' ? ['!wait 300'] : [])]);
         let roundTxt;
         if (platform === 'tg') {
-            const output = round.log.match(/→ (.+Древо чата\.ged\.txt)/);
+            const output = round.log.match(/→ (.+Древо чата\.gedcom)/);
             assert.ok(output, round.log);
             roundTxt = fs.readFileSync(output[1], 'utf8').replace(/^\uFEFF/, '');
         } else {
-            const upload = round.calls.find(c => c.method === 'upload' && c.body.includes('.ged.txt"'));
+            const upload = round.calls.find(c => c.method === 'upload' && c.body.includes('.gedcom"'));
             assert.ok(upload, round.log);
             roundTxt = upload.body.slice(upload.body.indexOf('\r\n\r\n') + 4, upload.body.lastIndexOf('\r\n--')).replace(/^\uFEFF/, '');
         }

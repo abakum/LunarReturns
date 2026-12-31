@@ -179,7 +179,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     const drop = (id, file_name) => ({ update_id: id, message: { ...message(id, 11, undefined).message,
         message_thread_id: 42, document: { file_id: 'file', file_name } } });
     const beforeImport = replies.length;
-    await run({ updates: [drop(28, 'tree.ged'), drop(29, 'tree.ged.txt')], document: ged });
+    await run({ updates: [drop(28, 'tree.ged'), drop(29, 'tree.gedcom')], document: ged });
     const prompts = replies.map(([method, args], i) => ({ method, args, id: 101 + i }))
         .slice(beforeImport).filter(({ method, args }) => method === 'sendMessage' && /Заменить/.test(args.text));
     assert.deepEqual(prompts.map(({ args }) => args.reply_markup.inline_keyboard[0].map(b => b.callback_data)),
@@ -198,7 +198,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         if (offset === 33) return [{ update_id: 33, callback_query: await prompt.promise }];
         if (offset === 34) { await publishing.promise; return [message(34, 11, 'После 2000-01-07'), message(35, 22, '/')]; }
     }, async onReply(method, body) {
-        if (method === 'sendMessage' && body.text.startsWith('🧬 Файл')) {
+        if (method === 'sendMessage' && body.text.startsWith('🧬 Файл tree.ged')) {
             assert.equal(fileReads, 0, 'Opening the import panel does not download');
             prompt.resolve({ id: 'replace', from: { id: 11 }, data: body.reply_markup.inline_keyboard[0][1].callback_data,
                 message: { message_id: 100 + replies.length, chat: { id: 11, type: 'private' }, message_thread_id: 42 } });
@@ -276,7 +276,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     const focus = checks.find(([method, args]) => method === 'editMessageText' && args.message_id === 101 + beforeFocus + loading);
     assert.match(focus?.[1].text, /^1 Юбиляр <&> 1980-12-28/);
     const csv = checks.find(([method]) => method === 'editMessageMedia');
-    assert.match(csv?.[1].file.name, /\.ged\.csv$/);
+    assert.equal(csv?.[1].file.name, '1 Юбиляр & 1980-12-28.csv');
     assert.doesNotMatch(checks.map(([, args]) => args.reply_parameters?.message_id).join(','), /1002/);
 
     const slash = message(1003, 44, '/');
@@ -336,7 +336,14 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
 
     let start = replies.length;
     const exportTap = originTap('gedcom'), repeat = originTap('gedcom'), repeatProgress = originTap('gedcom', { ...source, text: '🧬⏳.' });
-    await run({ updates: [exportTap, repeat, repeatProgress] });
+    const warningStart = warnings.length;
+    await run({ updates: [exportTap, repeat, repeatProgress], onReply(method, args) {
+        if (method === 'editMessageMedia') {
+            assert.equal(args.file.name, 'Древо чата.ged');
+            return ok({ message_id: source.message_id, document: { file_name: 'Древо_чата.ged' } });
+        }
+    } });
+    assert.deepEqual(warnings.slice(warningStart), [`Telegram local: editMessageMedia returned a different document filename (message_id=${source.message_id})`]);
     let calls = sourceCalls(start, exportTap, repeat, repeatProgress);
     assert.ok(calls.every(([method, args]) => method.startsWith('editMessage') && Number(args.message_id) === source.message_id));
     assert.deepEqual(calls.slice(0, 2).map(([, args]) => args.text), ['🧬⏳.', '🧬⏳..']);
@@ -608,4 +615,25 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         try { assert.equal(db.prepare('SELECT count(*) AS n FROM indi WHERE chat=44').get().n, accept ? 0 : 22); }
         finally { db.close(); }
     }
+
+    const namedReply = (id, ref, name = 'branch.gedcom') => {
+        const update = drop(id, name);
+        update.message.reply_to_message = ref;
+        return update;
+    };
+    const ref = message(20000, 11, 'Якорь 1971-04-03');
+    const checkStart = replies.length;
+    await run({ updates: [ref, namedReply(20001, ref.message, 'branch.ged')], document: ged });
+    assert.ok(replies.slice(checkStart).some(([method, args]) => method === 'sendMessage' && /Файл branch\.ged\. Заменить/.test(args.text)));
+    const graftStart = replies.length;
+    await run({ updates: [namedReply(20002, ref.message)], document: '-Якорь 1971-04-03\n--Ребёнок 2020-01-01' });
+    assert.ok(replies.slice(graftStart).some(([method, args]) => method === 'sendMessage' && /ветвь (?:обновлена|срезана)/.test(args.text)),
+        JSON.stringify(replies.slice(graftStart)));
+    assert.ok(!replies.slice(graftStart).some(([, args]) => args.reply_markup?.inline_keyboard.flat().some(button => button.callback_data?.startsWith('doc:yes:'))));
+
+    const rejected = replies.length, reads = fileReads;
+    await run({ updates: [drop(20003, 'branch.ged.txt'), drop(20004, 'branch ged.txt'), namedReply(20005, ref.message, 'branch_ged.txt')],
+        document: '-Якорь 1971-04-03\n--Не импортировать 2021-01-01' });
+    assert.equal(fileReads, reads);
+    assert.equal(replies.length, rejected);
 });

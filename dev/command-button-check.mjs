@@ -261,8 +261,9 @@ try {
         assert.doesNotMatch(last(longBell), /Descendant109/);
         const links = run(platform, 'links-command', [...largeSetup, largeReply + '/links']);
         const flat = run(platform, 'flat-button', [...largeSetup, button(largeProbe.log, '-+=')]);
-        const pack = exported(links, '.ged.txt');
-        assert.equal(pack, exported(flat, '.ged.txt'), platform + ': long branch command/button file');
+        const suffix = '.gedcom';
+        const pack = exported(links, suffix);
+        assert.equal(pack, exported(flat, suffix), platform + ': long branch command/button file');
         assert.ok(!pack.includes(marker), platform + ': complete branch must permit graft');
         for (const child of children) assert.ok(pack.includes(child.name), 'Lost descendant: ' + child.name);
         assert.match(last(links), /✂/);
@@ -272,17 +273,17 @@ try {
                 assert.ok(message.text.length <= 4000, platform + ': branch preview exceeds transport budget');
             }
         }
-        const packPath = path.join(tmp, platform + '-branch.ged.txt');
+        const packPath = path.join(tmp, platform + '-branch' + suffix);
         fs.writeFileSync(packPath, pack);
         const graft = run(platform, 'graft-export', [...largeSetup,
             `!txt ${packPath} >${anchor(largeProbe.log)}`, largeReply + '/links']);
         assert.match(graft.log, /ветвь срезана/);
-        assert.equal(exported(graft, '.ged.txt'), pack, platform + ': graft preserves full exported branch');
+        assert.equal(exported(graft, suffix), pack, platform + ': graft preserves full exported branch');
         const longId = links.output.at(-1).id;
         const botGraft = run(platform, 'graft-bot-export', [...largeSetup, largeReply + '/links',
             ...(platform === 'vk' ? ['!wait 2500'] : []), `!txt ${packPath} >${longId}`, largeReply + '/links']);
         assert.match(botGraft.log, /ветвь срезана/);
-        assert.equal(exported(botGraft, '.ged.txt'), pack);
+        assert.equal(exported(botGraft, suffix), pack);
 
         const romanovSetup = ['!txt dev/fixtures/Romanov_family.ged.txt', '/2 2', '/Фёдор III'];
         const romanov = run(platform, 'romanov-focus', romanovSetup);

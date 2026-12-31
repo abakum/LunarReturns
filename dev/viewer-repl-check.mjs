@@ -106,7 +106,7 @@ Object.defineProperty(globalThis, '__tgdev', { configurable: true, set(value) {
             ...(method === 'editMessageMedia' ? { media: { type: params.media.type, caption: params.media.caption } } : {})
         } }) + '\\n');
         if (fail === 'cannot-delete' && method === 'deleteMessage') throw new Error('injected delete failure');
-        if (method === 'sendDocument' && (fail === 'cancel-pack' && doc.filename.endsWith('.ged.csv')
+        if (method === 'sendDocument' && (fail === 'cancel-pack' && doc.filename.endsWith('.csv')
             || fail === 'cancel-dna' && doc.filename.endsWith('.html'))) {
             return (async () => {
                 await cancel({ chat: sent[0].chat, message_id: params.reply_parameters.message_id },
@@ -442,7 +442,8 @@ function checkHiddenExports() {
         assert.ok(chatButton, menu.log);
         const dna = run(platform, 'hide-dna', ['/', '/gedcom1', tap(chatButton)], '', resume);
         assert.equal(attachment(dna, '.ged').bytes.toString(), rendered[platform]);
-        const flat = attachment(dna, '.ged.txt').bytes.toString();
+        const flatSuffix = '.gedcom';
+        const flat = attachment(dna, flatSuffix).bytes.toString();
         assert.ok(flat.startsWith('\uFEFF' + NOT_FOR_GRAFT + '\n'));
         assert.match(flat, /Живой(?: ~LIVE)? 2000- \(UTC\+5\)/);
         assert.match(flat, /Около года(?: ~YEARABT)? 2002\?(?:\s|$)/);
@@ -462,9 +463,9 @@ function checkHiddenExports() {
         assert.ok(focusButton, direct.log);
         const focusDna = run(platform, 'hide-focus-dna', [personSearch, '/html1', '/2 ' + focusButton[1]], '', resume);
         const focusGed = attachment(focusDna, '.ged');
-        const focusFlat = attachment(focusDna, '.ged.txt');
+        const focusFlat = attachment(focusDna, flatSuffix);
         assert.equal(focusGed.name, focusTitle + '.ged');
-        assert.equal(focusFlat.name, focusTitle + '.ged.txt');
+        assert.equal(focusFlat.name, focusTitle + flatSuffix);
         assert.deepEqual(focusGed.bytes, direct.files.find(f => f.name === focusGed.name).bytes);
         assert.ok(focusFlat.bytes.toString().startsWith('\uFEFF' + NOT_FOR_GRAFT + '\n'));
         assert.doesNotMatch(focusFlat.bytes.toString(), exact);
@@ -492,7 +493,7 @@ function checkHiddenExports() {
         assert.equal(attachment(restored, '.ged').bytes.toString(), full);
         for (const [suffix, upload] of [['.ged', '!ged'], ['.ged.txt', '!txt']]) {
             const file = path.join(tmp, platform + '-death-roundtrip' + suffix);
-            fs.writeFileSync(file, attachment(restored, suffix).bytes);
+            fs.writeFileSync(file, attachment(restored, upload === '!txt' ? flatSuffix : suffix).bytes);
             const round = run(platform, 'death-roundtrip-' + suffix.slice(1), [`${upload} ${file}`, '/2 2', '/gedcom'], '', quick);
             const p = parseGedcom(attachment(round, '.ged').bytes.toString()).indis.find(p => p.birt?.date === '1980-02-06');
             assert.deepEqual([p.deat.yes, p.deat.date, p.deat.time], [true, undefined, undefined]);
@@ -616,7 +617,7 @@ if (process.argv.includes('--tg-cancel-only')) {
     }
 
     const flat = run('tg', 'cancel-flat', [...setup, '/csv1', '/links'], 'cancel-pack');
-    assert.deepEqual(flat.files.map(f => f.name), ['Древо чата.ged.txt']);
+    assert.deepEqual(flat.files.map(f => f.name), ['Древо чата.gedcom']);
     assert.ok(flat.events.some(e => e.method === 'deleteMessage'));
     assert.ok(flat.events.filter(e => e.method === 'sendDocument').every(e => e.params.reply_parameters.allow_sending_without_reply === false));
     for (const long of [false, true]) {
@@ -888,7 +889,8 @@ for (const platform of ['tg', 'vk']) {
         .map(([, hex]) => Buffer.from(hex, 'hex').swap16().toString('utf16le')).join('\n');
     assert.ok(comments.includes('(48.466825, 33.821283) ' + coords));
     assert.doesNotMatch(comments, /https:\/\/ya\.ru\/maps\/\?text=/);
-    const flat = mapped.files.find(f => f.name.endsWith('.ged.txt'));
+    const flatSuffix = '.gedcom';
+    const flat = mapped.files.find(f => f.name.endsWith(flatSuffix));
     assert.ok(flat?.bytes.toString().includes(coords));
     const flatMap = path.join(tmp, platform + '-maps.ged.txt');
     fs.writeFileSync(flatMap, flat.bytes);
@@ -958,7 +960,7 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(rang.events.some(e => e.method === editMethod && /^2 Павел I[^\n]*\n[\s\S]+/.test(messageText(e))
         && !messageText(e).includes('⏳')), rang.log);
 
-    const filesOf = result => result.files.map(f => f.name.match(/(?:\.ged\.txt|\.[^.]+)$/)[0]);
+    const filesOf = result => result.files.map(f => f.name.match(/(?:[. ]ged\.txt|\.[^.]+)$/)[0]);
     const htmlExt = platform === 'tg' ? '.html' : '.zip';
     const chatTitle = 'Древо чата';
     const focusTitle = radius => `${radius} Павел I Петрович Романов 1754-09-20`;
@@ -971,7 +973,7 @@ for (const platform of ['tg', 'vk']) {
     assert.ok(register.events.some(e => e.method === editMethod && /^-Ада Байрон 1815-12-10/m.test(messageText(e))));
     const overflow = run(platform, 'register-focus-overflow', [`!ged ${longFocus}`, '/2 2', '/Павел I', select,
         buttonOf(switched.log, '🔗', 4)]);
-    assert.deepEqual(filesOf(overflow), ['.ged.txt'], overflow.log);
+    assert.deepEqual(filesOf(overflow), [flatSuffix], overflow.log);
     checkRegisterFile(overflow.files[0]);
     const longText = overflow.files[0].bytes.toString();
     assert.match(longText, /^\uFEFF(?:#not for cut and graft\n)?-Павел I/);
@@ -982,9 +984,9 @@ for (const platform of ['tg', 'vk']) {
 
     const formats = run(platform, 'direct-format-buttons', [...setup, '/',
         ...['🧬', '🔗', '🧾', '🌐', '📖', '🖨️'].map(label => buttonOf(chatMenu.log, label))]);
-    assert.deepEqual(filesOf(formats).sort(), ['.ged', '.ged.txt', '.csv', htmlExt, '.epub', '.pdf'].sort(), formats.log);
+    assert.deepEqual(filesOf(formats).sort(), ['.ged', flatSuffix, '.csv', htmlExt, '.epub', '.pdf'].sort(), formats.log);
     assert.equal(checkPayloads(formats, false), outputs[platform]);
-    checkRegisterFile(formats.files.find(f => f.name.endsWith('.ged.txt')));
+    checkRegisterFile(formats.files.find(f => f.name.endsWith(flatSuffix)));
     const directHtml = readHtml(platform, formats.files.find(f => f.name.endsWith(htmlExt)), chatTitle);
     const { gedcom, heroXref, annotations, births, keys, xhtml } = readBook(formats.files.find(f => f.name.endsWith('.epub')));
     assert.match(xhtml, /<svg[^>]*\bid="life-chart"/);

@@ -1165,6 +1165,10 @@ const withGraftMark = t =>
     t.replace(/^\uFEFF/, "").trimStart().toLowerCase().startsWith(NOT_FOR_GRAFT.toLowerCase())
         ? t : NOT_FOR_GRAFT + "\n" + t;
 
+const FLAT_FILE_SUFFIX = /\.gedcom$/i;
+
+const flatExportFilename = name => name.replace(/\.ged\.txt$/, '.gedcom').replace(/\.ged\.csv$/, '.csv');
+
 // CSV is lazy so its preparation can fail independently of the TXT export.
 function chatFlatArtifacts(pack) {
     const content = withGraftMark(pack.replace(/^\uFEFF/, ""));
@@ -1218,4 +1222,4 @@ function trimImport(data) {
 // NOT_FOR_GRAFT экспортируется: роспись метит платформенный chatFlatText
 // (bot.js для ТГ, инлайн ВК), sendGedArtifacts ВК режет перелив по метке;
 // у bot.js своя идентичная копия как точка реэкспорта для ТГ-хендлеров
-module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, packCsvRecords, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };
+module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, FLAT_FILE_SUFFIX, flatExportFilename, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, packCsvRecords, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };

@@ -10,7 +10,7 @@ import { viewerOutput, viewerPartSize } from './viewer-io.js';
 import { exportProgress, exportToast, isSlashMenu } from './menu-layout.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
 import { flatTreeRecords } from './flat.cjs';
-import { NOT_FOR_GRAFT, packCsvRecords } from './parse.cjs';
+import { NOT_FOR_GRAFT, packCsvRecords, flatExportFilename } from './parse.cjs';
 import { ambiguousExportPublication, appendExportRecords, emptyButtons, exportPublicationRetryAt, GedcomDeadline, gedcomBudget,
     guardGedcom, readExportRecords, readGedcom, writeExportPart } from './gedcom-job.js';
 import { streamBell } from './event-stream.js';
@@ -268,6 +268,11 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             return false;
         }
     };
+    const checkFilename = (method, filename, result) => {
+        const returned = result.document?.file_name;
+        if (typeof returned === 'string' && returned !== filename)
+            journal.step(`export.files.filename.changed method=${method} format=${state.format} message_id=${result.message_id}`);
+    };
     // Separate results are not interactive until we know their ID and can fence cancellation.
     const sendOrigin = async (send, args, attachment = false) => {
         if (!attachment && !await save(s => !s.stopping && { ...s, textPublication: 'sending' })) return false;
@@ -277,6 +282,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             sent = await send({ chat_id: chatId, ...topic(message), ...args,
                 reply_parameters: { message_id: source } });
             if (!confirmedId(sent) || sent.message_id === source) throw new Error('Unconfirmed replacement panel');
+            if (attachment) checkFilename('sendDocument', args.document.filename, sent);
         } catch (error) {
             if (!attachment && !ambiguousExportPublication(error)) await save(s => ({ ...s, textPublication: 'failed' }));
             throw error;
@@ -344,14 +350,17 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             ? { text: prefix + command, entities: [{ type: 'bot_command', offset: prefix.length, length: command.length }] }
             : { text }) }).catch(() => api.editMessageReplyMarkup({ ...target(panel), reply_markup: emptyButtons }).catch(() => {}));
     };
-    const enqueue = async (phase, delay, retryIndex) => {
+    const enqueue = async (phase, delay, retryIndex, viewer) => {
         const retryAt = delay ? Date.now() + delay * 1000 : undefined;
+        const started = Date.now();
         for (;;) {
             await refresh();
             if (state.stopping) return;
-            if (!await nextExport(row, { ...state, phase, retryIndex }, retryAt)) continue;
+            if (viewer) guardGedcom(deadline);
+            if (!await nextExport(row, { ...state, phase, retryIndex, ...(viewer && { viewer }) }, retryAt)) continue;
             handedOff = true;
             await tasks.enqueue(task, { chatId, id, step: step + 1, attempt }, delay ? { delay } : undefined);
+            if (viewer) journal.step(`export.viewer.handoff stage=${viewer.stage} ms=${Date.now() - started} remainingMs=${deadline - Date.now()}`);
             return;
         }
     };
@@ -405,8 +414,10 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                 if (file.retryAt) await point(index, file);
                 const validate = origin && state.format === 'gedcom' ? parts => parts[0]?.startsWith('0 HEAD\n')
                     && /(?:^|\n)0 TRLR$/.test(parts.at(-1) ?? '') : undefined;
+                const started = Date.now();
                 const bytes = file.lines ? await readExportRecords(key(state, index), file.cursor, deadline, validate)
                     : await viewerOutput(db, key(state, index), file.size, check);
+                if (state.format === 'epub') journal.step(`export.viewer.publish.buffer ms=${Date.now() - started} bytes=${bytes.length}`);
                 guardGedcom(deadline);
                 await journal.checkpoint(`export.files id=${id} file=${index} upload bytes=${bytes.length}`);
                 guardGedcom(deadline);
@@ -414,14 +425,18 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
                     await schedulePublish();
                     return;
                 }
-                const media = { type: 'document', media: new InputFile(bytes, file.name, { type: file.type }),
+                const inputStarted = Date.now();
+                const filename = flatExportFilename(file.name);
+                const media = { type: 'document', media: new InputFile(bytes, filename, { type: file.type }),
                     ...(file.caption === undefined ? {} : { caption: file.caption }) };
+                if (state.format === 'epub') journal.step(`export.viewer.publish.input ms=${Date.now() - inputStarted} remainingMs=${deadline - Date.now()}`);
                 let separate = origin && state.separate;
                 if (!separate) {
                     try {
                         if (origin) await check();
                         const sent = await api.editMessageMedia({ ...target(file.panel), reply_markup: origin ? sourceMarkup : emptyButtons, media });
                         if (sent?.message_id !== file.panel) throw new Error('Unconfirmed document edit');
+                        checkFilename('editMessageMedia', filename, sent);
                     } catch (error) {
                         if (!origin || !editUnavailable(error)) throw error;
                         await restoreOrigin().catch(error => { if (!editUnavailable(error)) throw error; });
@@ -596,11 +611,13 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             if (!viewer || state.files['0']?.phase !== 'panel') return;
             const progress = async () => { await check(); await point('0', state.files['0']); await check(); };
             try {
-                await progress();
+                if (viewer.format === 'epub' && ['annotations', 'render', 'pack'].includes(viewer.stage)) await check();
+                else await progress();
                 const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'), outputKey: key(state, '0'),
                     check, progress, owner: () => exportSqlOwner(row) });
                 if (result.viewer) {
-                    if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
+                    if (viewer.format === 'epub') await enqueue('viewer', undefined, undefined, result.viewer);
+                    else if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
                 } else {
                     const { name, type, size, caption } = result.document;
                     if (await patchFile('0', { name, type, size, caption: telegramCaption(caption), phase: 'ready' }, 'panel'))

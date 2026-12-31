@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import url from 'node:url';
 import readline from 'node:readline/promises';
+import { FLAT_FILE_SUFFIX } from '../tgcloud/lib/parse.cjs';
 
 const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -389,9 +390,8 @@ const handle = async raw => {
         try { content = fs.readFileSync(path.resolve(tm[1]), 'utf8'); }
         catch (e) { console.log('ERROR: ' + e.message); return; }
         const fileName = path.basename(tm[1]);
-        // бот раздаёт файлы с двойным расширением .ged.txt; если локальный
-        // файл уже с ним — имя сохраняем, иначе добавляем
-        const docName = /\.ged\.txt$/i.test(fileName) ? fileName : fileName + '.ged.txt';
+        // Keep recognized register filenames when simulating a document upload.
+        const docName = FLAT_FILE_SUFFIX.test(fileName) ? fileName : fileName + '.gedcom';
         const fid = 'dev-' + fileName;
         globalThis.__tgdev.files = globalThis.__tgdev.files || {};
         globalThis.__tgdev.files[fid] = new TextEncoder().encode(content);

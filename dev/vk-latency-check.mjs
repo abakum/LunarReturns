@@ -394,7 +394,7 @@ if (!dualOnly && !uploadOnly) await bench('GEDCOM backup retries, cancellation a
         assert.equal(s.log.filter(e => e.index >= since && e.kind === 'upload').length, 1);
     }
     for (const [id, title, contents] of [[7, 'change.ged', ged('From File')],
-        [8, 'change.ged.txt', '-Flat Parent 1950-01-01\n--Flat Child 1980-01-01'], [9, 'cancel-download.ged', ged('Must Not Import')]]) {
+        [8, 'change.gedcom', '-Flat Parent 1950-01-01\n--Flat Child 1980-01-01'], [9, 'cancel-download.ged', ged('Must Not Import')]]) {
         const since = s.log.length;
         const before = s.people(A);
         await s.push(s.importFile(id, title, contents));

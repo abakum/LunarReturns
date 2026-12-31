@@ -14,6 +14,7 @@ import eventConflicts from '../tgcloud/lib/event-conflicts.cjs';
 import { localAnniversaries, localBellText } from '../tgcloud/lib/local-events.cjs';
 import { addressedEvents, eventAt, focusBell, familyFocusSelection } from '../tgcloud/lib/local-focus.cjs';
 import { telegramCaption } from '../tgcloud/lib/text.cjs';
+import { flatExportFilename } from '../tgcloud/lib/parse.cjs';
 import { callbackToast, exportProgress } from '../tgcloud/lib/menu-layout.cjs';
 import { gedcomBudget, guardGedcom } from '../tgcloud/lib/gedcom-job.js';
 
@@ -335,11 +336,12 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
     function multipart(args, file) {
         const body = new FormData();
         const blob = new Blob([file.bytes], { type: file.type || 'application/octet-stream' });
+        const name = flatExportFilename(file.filename);
         for (const [key, value] of Object.entries(args)) {
-            if (key === 'document') body.append(key, blob, file.filename);
+            if (key === 'document') body.append(key, blob, name);
             else if (key === 'media') {
                 body.append(key, JSON.stringify({ ...value, media: 'attach://file' }));
-                body.append('file', blob, file.filename);
+                body.append('file', blob, name);
             } else if (value != null) body.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
         }
         return body;

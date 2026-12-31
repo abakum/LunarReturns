@@ -3,7 +3,7 @@ import { and, eq } from 'sdk/db';
 import { focusView } from '../schema.js';
 import { jubileeText } from '../lib/text.js';
 import { normalizeFocusRadius, focusListMessage } from '../lib/tree.cjs';
-import { parseGedcom, parseTree, trimImport } from '../lib/parse.cjs';
+import { parseGedcom, parseTree, trimImport, FLAT_FILE_SUFFIX } from '../lib/parse.cjs';
 import { fileBaseOf } from '../lib/chart.cjs';
 import { datelessFocusList } from '../lib/flat.cjs';
 import { sendFlatPack } from '../lib/bot.js';
@@ -1087,12 +1087,14 @@ export async function handleCallback(cq, ctx, journal) {
             journal?.step('import.cancelled');
             return;
         }
+        const flat = FLAT_FILE_SUFFIX.test(row.fileName);
+        if (!flat && !/\.ged$/i.test(row.fileName)) return answer('Нужен файл .ged или .gedcom');
         if (deferred && !local) {
             const message = cq.message;
             if (JSON.parse((await readImportTask(chatId, message.message_id))?.progress ?? '{}').attempt) {
                 await answer('запрос устарел или недоступен'); return;
             }
-            const source = { fileId: row.fileId, flat: /\.ged\.txt$/i.test(row.fileName), fileName: row.fileName,
+            const source = { fileId: row.fileId, flat, fileName: row.fileName,
                 trim: Boolean((await getSettings(chatId)).trim), importYear: new Date(Date.now() + 180 * 60000).getUTCFullYear() };
             const input = { chatId, panelId: message.message_id, sourceId: Number(id), threadId: message.message_thread_id ?? 0, step: 0 };
             const attempt = await startImportTask(chatId, message.message_id, cq.from?.id ?? 0, source, input);
@@ -1107,7 +1109,6 @@ export async function handleCallback(cq, ctx, journal) {
         }
         const timing = local?.importTiming?.({ chat: chatId, request: id, ...(deferred ? {} : { file: row.fileName }) });
         const measure = timing?.measure ?? ((stage, run) => { journal?.step('import.' + stage); return run(); });
-        const flat = /\.ged\.txt$/i.test(row.fileName);
         const backupEnabled = Boolean(local); // Temporarily skip cloud backups for the import timing test.
         let status = 'error';
         let work;

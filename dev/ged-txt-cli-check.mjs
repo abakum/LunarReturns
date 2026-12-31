@@ -11,6 +11,7 @@ const tmp = fs.mkdtempSync(path.join('/tmp/kilo', 'lr-cli-'));
 const sentinel = path.join(tmp, 'do-not-touch.db');
 fs.writeFileSync(sentinel, 'not a database');
 const read = file => fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+const registerPath = file => file.replace(/\.ged$/i, '.gedcom');
 function run(mode, args, success = true) {
     const result = spawnSync(process.execPath, [path.join(root, 'bin', mode + '.cjs'), ...args], {
         cwd: tmp, encoding: 'utf8', timeout: 30000,
@@ -50,24 +51,25 @@ try {
         const input = path.join(tmp, name + ' with spaces.GED');
         fs.writeFileSync(input, '\uFEFF' + source);
         const conversion = run('ged2txt', [input]);
-        const txt = read(input + '.txt');
+        const register = registerPath(input);
+        const txt = read(register);
         if (name === 'ged-child-birth-order') {
             const warnings = read(path.join(root, 'dev/fixtures', name + '.stderr.txt'));
-            assert.equal(conversion.stdout, input + '.txt\n');
+            assert.equal(conversion.stdout, register + '\n');
             assert.equal(conversion.stderr, warnings);
             assert.doesNotMatch(txt, /Оценочные даты рождения|порядок старшинства|годовой интервал/);
             assert.match(txt, /Fallback Child ~C2 2000-01-01~/);
         }
-        assert.equal(fs.readFileSync(input + '.txt')[0], 0xef);
+        assert.equal(fs.readFileSync(register)[0], 0xef);
         assert.equal(parseTree(txt).errors.length, 0, txt);
         assert.ok(txt.length);
         run('ged2txt', [input], false);
-        const output = input.replace(/\.ged$/i, '.txt.ged');
-        run('txt2ged', [input + '.txt']);
+        const output = register + '.ged';
+        run('txt2ged', [register]);
         assert.equal(read(input), source);
         const converted = fs.readFileSync(output);
         assert.equal(converted[0], 0xef);
-        run('txt2ged', [input + '.txt'], false);
+        run('txt2ged', [register], false);
         assert.deepEqual(fs.readFileSync(output), converted);
         const ged = parseGedcom(read(output));
         assert.ok(ged);
@@ -147,7 +149,7 @@ try {
                 return xrefs.get(token);
             });
         };
-        assert.equal(normalize(read(output + '.txt')), normalize(txt), name + ': normalized TXT must repeat');
+        assert.equal(normalize(read(registerPath(output))), normalize(txt), name + ': normalized TXT must repeat');
         console.log(name + ': contents and round-trip OK');
     }
     for (const name of fixtures) {
@@ -201,9 +203,9 @@ try {
         Buffer.from('\n1 BIRT\n2 DATE 1 JAN 1940\n2 PLAC\n3 MAP\n4 LATI N48.466825\n4 LONG E33.821283\n1 DEAT\n2 CAUS fever\n0 TRLR\n')]);
     fs.writeFileSync(legacy, Buffer.concat([Buffer.from('0 HEAD\n1 CHAR ANSI\n'), body]));
     run('ged2txt', [legacy]);
-    assert.match(read(legacy + '.txt'), /Петров 1940-01-01.*https:\/\/ya\.ru\/maps\/\?pt=33\.821283,48\.466825&z=13.*Причина смерти: fever/);
-    run('txt2ged', [legacy + '.txt']);
-    const exported = read(path.join(tmp, 'legacy.txt.ged'));
+    assert.match(read(registerPath(legacy)), /Петров 1940-01-01.*https:\/\/ya\.ru\/maps\/\?pt=33\.821283,48\.466825&z=13.*Причина смерти: fever/);
+    run('txt2ged', [registerPath(legacy)]);
+    const exported = read(path.join(tmp, 'legacy.gedcom.ged'));
     assert.match(exported, /1 CHAR UTF-8[\s\S]*1 NAME Петров\n(?:1 SEX M\n)?1 BIRT\n2 DATE 1 JAN 1940\n2 PLAC\n3 MAP\n4 LATI N48\.466825\n4 LONG E33\.821283\n1 DEAT Y\n2 CAUS fever/);
     run('trim', [legacy]);
     assert.match(read(path.join(tmp, 'legacy.trim.ged')), /1 CHAR UTF-8[\s\S]*1 NAME П\n/);
@@ -214,33 +216,53 @@ try {
         run(mode, [], false);
         run(mode, ['a', 'b'], false);
         run(mode, ['wrong.extension'], false);
-        run(mode, ['missing' + (mode === 'txt2ged' ? '.ged.txt' : '.ged')], false);
+        run(mode, ['missing' + (mode === 'txt2ged' ? '.gedcom' : '.ged')], false);
     }
     for (const [mode, name, content] of [
         ['ged2txt', 'bad.ged', 'not GEDCOM'],
-        ['txt2ged', 'bad-tree.ged.txt', '-Father 1950\n===Orphan 1980'],
-        ['txt2ged', 'empty.ged.txt', ''],
+        ['txt2ged', 'bad-tree.gedcom', '-Father 1950\n===Orphan 1980'],
+        ['txt2ged', 'empty.gedcom', ''],
         ['ged2txt', 'invalid-utf8.ged', Buffer.from([0xff, 0xfe])],
     ]) {
         const input = path.join(tmp, name);
         fs.writeFileSync(input, content);
         run(mode, [input], false);
-        assert.ok(!fs.existsSync(mode === 'ged2txt' ? input + '.txt' : input.replace(/\.ged\.txt$/i, '.txt.ged')));
+        assert.ok(!fs.existsSync(mode === 'ged2txt' ? registerPath(input) : input + '.ged'));
     }
-    const upper = path.join(tmp, 'Mixed.Ged.TXT');
+    const upper = path.join(tmp, 'Mixed.GeDcOm');
     fs.writeFileSync(upper, '\uFEFF-Father 1950\n+\n--Child 1980');
     run('txt2ged', [upper]);
-    assert.ok(fs.existsSync(path.join(tmp, 'Mixed.txt.ged')));
+    assert.ok(fs.existsSync(upper + '.ged'));
     assert.equal(read(upper), '-Father 1950\n+\n--Child 1980');
-    const dotted = path.join(tmp, 'Stem.ged.part.gED.TxT');
+    for (const suffix of ['.ged.txt', ' ged.txt', '_ged.txt']) {
+        const input = path.join(tmp, 'Obsolete' + suffix);
+        fs.copyFileSync(upper, input);
+        run('txt2ged', [input], false);
+        assert.ok(!fs.existsSync(input + '.ged'));
+        assert.ok(!fs.existsSync(path.join(tmp, 'Obsolete.txt.ged')));
+    }
+    const dotted = path.join(tmp, 'Stem.ged.part.gEDCOM');
     fs.writeFileSync(dotted, read(upper));
     run('txt2ged', [dotted]);
-    assert.ok(fs.existsSync(path.join(tmp, 'Stem.ged.part.txt.ged')));
+    assert.ok(fs.existsSync(dotted + '.ged'));
+    for (const name of ['My.Tree.gedcom', 'My Tree.GEDCOM']) {
+        const input = path.join(tmp, name);
+        fs.copyFileSync(upper, input);
+        run('txt2ged', [input]);
+        assert.equal(read(input + '.ged'), read(upper + '.ged'));
+        assert.equal(read(input), read(upper));
+        run('txt2ged', [input], false);
+        assert.equal(read(input + '.ged'), read(upper + '.ged'));
+    }
+    const actualGedcom = path.join(tmp, 'Actual.gedcom');
+    fs.copyFileSync(upper + '.ged', actualGedcom);
+    run('txt2ged', [actualGedcom], false);
+    assert.ok(!fs.existsSync(actualGedcom + '.ged'));
     fs.mkdirSync(path.join(tmp, 'directory.ged'));
     run('ged2txt', [path.join(tmp, 'directory.ged')], false);
     const link = path.join(tmp, 'linked.ged');
     fs.writeFileSync(link, fs.readFileSync(path.join(root, 'dev/fixtures/divorce-without-wedding.ged')));
-    fs.symlinkSync(link, link + '.txt');
+    fs.symlinkSync(link, registerPath(link));
     const before = fs.readFileSync(link);
     run('ged2txt', [link], false);
     assert.deepEqual(fs.readFileSync(link), before);
@@ -250,9 +272,9 @@ try {
     run('trim', [path.join(tmp, 'bad.ged')], false);
     run('trim', [path.join(tmp, 'invalid-utf8.ged')], false);
     assert.deepEqual(fs.readFileSync(link), before);
-    const linkedTxt = path.join(tmp, 'linked-back.ged.txt');
+    const linkedTxt = path.join(tmp, 'linked-back.gedcom');
     fs.writeFileSync(linkedTxt, read(upper));
-    fs.symlinkSync(linkedTxt, path.join(tmp, 'linked-back.txt.ged'));
+    fs.symlinkSync(linkedTxt, linkedTxt + '.ged');
     run('txt2ged', [linkedTxt], false);
     assert.equal(read(linkedTxt), read(upper));
     console.log('CLI errors, UTF-8/BOM, case, paths, existing outputs and DB isolation OK');

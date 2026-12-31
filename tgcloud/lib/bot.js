@@ -15,9 +15,9 @@ import { localRecord, mskGedcom, DEAT_Y_ABT, DIV_Y_ABT, familyEvent } from './ev
 import { weddingEvent } from './event-query.cjs';
 import { viewerAnnotations, viewerAnnotationSource, viewerRenderInputs } from './viewer.cjs';
 import { createPdfAnnotationText, pdfPersonMetadata, prepareXrefChart } from './annotations.cjs';
-import { viewerWithChart, viewerEpub, EPUB_TYPE, epubBase, checkEpubLimit, epubChart, chartBarXrefs } from './epub.cjs';
+import { viewerWithChart, viewerEpub, epubCreators, EPUB_TYPE, epubBase, checkEpubLimit, epubChart, chartBarXrefs } from './epub.cjs';
 import { exportPrivacy, redactGedcom } from './export-privacy.cjs';
-import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, packToCsv, trimImport } from './parse.cjs';
+import { chatFlatArtifacts, gedNoteLines, gedText, gedFictiveDates, packToCsv, flatExportFilename, trimImport } from './parse.cjs';
 import { familyXref, focusDepth, focusKeys, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, famsByGenerations, gedcomBacklinks, eventListText, isAnniversary, normalizeFocusRadius } from './tree.cjs';
 // фокус-список (focusListText) — канон tree.cjs (с A3): реэкспорт — точки
 // импорта handlers не менялись
@@ -2090,13 +2090,14 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
         check(gedcom.length + JSON.stringify(annotations).length);
     }
     const inputs = viewerRenderInputs(gedcom, snapshot, privacy, chartBarXrefs(model));
+    const creators = format === 'epub' && batchAnnotations && publicKey ? epubCreators(gedcom, anchor) : undefined;
     check();
     return { title, name: base + '.' + format, type: format === 'html' ? 'text/html' : EPUB_TYPE,
-        base, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs };
+        base, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs, creators };
 }
 
-export async function focusedViewerAnnotationSource(chatId, artifact, settings, source, deadline, artifactLimit) {
-    const check = focusedViewerCheck('html', deadline, artifactLimit);
+export async function focusedViewerAnnotationSource(chatId, artifact, settings, source, deadline, artifactLimit, format = 'html') {
+    const check = focusedViewerCheck(format, deadline, artifactLimit);
     const snapshot = flatRowsFrom(source, check);
     const families = await famList(chatId, snapshot);
     const spouses = families.filter(f => f.parents.length === 2).map(f => f.parents);
@@ -2124,14 +2125,6 @@ export function renderFocusedViewer(format, artifact, deadline, artifactLimit) {
     }
     check();
     return bytes;
-}
-
-export function packFocusedEpub({ gedcom, base, heroXref, publicKey, radius }, html, deadline, artifactLimit) {
-    const check = focusedViewerCheck('epub', deadline, artifactLimit);
-    check(html.length);
-    const epub = viewerEpub(gedcom, base, heroXref, undefined, { heroKey: publicKey, radius, html, check });
-    check(epub.length);
-    return epub;
 }
 
 async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { snapshot, privacy, selector, graph }, file = (...args) => new InputFile(...args)) {
@@ -2168,7 +2161,7 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
 
 export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup,
     snapshot = keys?.snapshot, heroXref = keys?.heroXref, timing, signal, local, journal, fileExport) {
-    const makeFile = fileExport?.file ?? ((...args) => new InputFile(...args));
+    const makeFile = fileExport?.file ?? ((bytes, name, opts) => new InputFile(bytes, local ? name : flatExportFilename(name), opts));
     const measure = timing?.measure ?? ((_stage, run) => run());
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: false };
     const edit = text => editWorkText(chatId, replyTo, text, markup);
@@ -2628,7 +2621,7 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
 export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, csv) {
     const format = csv ? 'ged.csv' : 'ged.txt';
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
-    const makeFile = ({ content, name, type }) => file(new TextEncoder().encode(content), name, { type });
+    const makeFile = ({ content, name, type }) => file(new TextEncoder().encode(content), local || fileExport ? name : flatExportFilename(name), { type });
     const prefix = head ? head + '\n' : '';
     const empty = key === null ? 'связей пока нет' : prefix + 'ветвь пуста';
     return sendWorkDocument(chatId, message, format, async (signal, progress) => {
@@ -2679,7 +2672,7 @@ export async function sendFlatPack(chatId, key, head, message, origin, local, jo
             if (!artifact) return null;
             const { content, name, type } = artifact;
             if (fileExport) return fileExport.file(new TextEncoder().encode(content), name, { type });
-            return new InputFile(new TextEncoder().encode(content), name, { type });
+            return new InputFile(new TextEncoder().encode(content), local ? name : flatExportFilename(name), { type });
         };
         const publish = fileExport?.publishAttachment ?? local?.publishAttachment;
         if (publish) return publish(chatId, reply_parameters, format, async (signal, progress) => [await document(signal, progress)]);

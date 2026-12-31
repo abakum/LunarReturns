@@ -1,7 +1,8 @@
 import { db } from 'sdk';
-import { focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, packFocusedEpub, prepareFocusedViewer, renderFocusedViewer } from './bot.js';
+import { focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, prepareFocusedViewer, renderFocusedViewer } from './bot.js';
 import { appendExportRecords, guardGedcom, readTreePages, treeExportSources } from './gedcom-job.js';
-import { viewerWithChart } from './epub.cjs';
+import { epubFiles, epubViewerSections, viewerWithChart, zipCrc, zipEntry, zipLayout } from './epub.cjs';
+import deflate from './epub-deflate.cjs';
 import { CHART_MAX, checkChartLimit } from './chart.cjs';
 import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, normalizeFocusRadius } from './tree.cjs';
 import { escapeViewerJson } from './viewer.cjs';
@@ -14,6 +15,12 @@ const cloudArtifactLimit = 4 * 1024 * 1024;
 const cloudHtmlLimit = 16 * 1024 * 1024;
 const blockSize = 16384;
 const blockBatch = 4;
+const epubSlice = 32768;
+const deflateEnd = Uint8Array.of(1, 0, 0, 255, 255);
+function sliceEnd(text, from, length) {
+    const end = Math.min(from + length, text.length);
+    return end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
+}
 const hex = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 function hexPart(bytes) {
     let text = '';
@@ -21,7 +28,8 @@ function hexPart(bytes) {
     return text;
 }
 const limits = { snapshot: 'размера снимка', annotation_units: 'размера аннотаций',
-    output_bytes: 'размера готового файла', selection_time: 'времени отбора', gedcom_units: 'размера GEDCOM' };
+    output_bytes: 'размера готового файла', selection_time: 'времени отбора', gedcom_units: 'размера GEDCOM',
+    step_time: 'времени этапа', xhtml_bytes: 'размера XHTML' };
 const limitError = (format, scope = 'preparation', detail = '') => {
     const error = new RangeError(`${format.toUpperCase()}: лимит ${limits[scope] ?? 'облачной подготовки'} превышен. Выберите меньший радиус или выгрузите файл локальным ботом.`);
     error.code = `VIEWER_${scope.toUpperCase()}`;
@@ -66,6 +74,9 @@ function selection(source, input, format, deadline) {
 export async function advanceViewer(chatId, viewer, { deadline, journal, key, outputKey, check, progress, owner,
     storage = db, readPages = readTreePages }) {
     const format = viewer.format;
+    const epub = format === 'epub';
+    const cutoff = deadline - 1800;
+    const noProgress = stage => limitError(format, 'step_time', `stage=${stage}`);
     const artifactLimit = cloudArtifactLimit;
     const checkpoint = async (stage, run) => {
         await journal.checkpoint(`export.viewer.${stage}`);
@@ -94,7 +105,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         for (let seq = 0; seq < blocks.length; seq += blockBatch) await write(key, kind, start + seq, blocks.slice(seq, seq + blockBatch));
         return start + blocks.length;
     };
-    const readBlocks = (kind, count, start) => viewerParts(storage, key, kind, count, check, start);
+    const readBlocks = (kind, count, start, more) => viewerParts(storage, key, kind, count, check, start, more);
     const load = async (kind, count) => {
         const blocks = [];
         for await (const block of readBlocks(kind, count)) blocks.push(block);
@@ -155,10 +166,10 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         for (const [kind] of tables) data[kind] = (await load(`viewer-input-${kind}`, viewer.blocks[kind])).flatMap(json => JSON.parse(json));
         return data;
     });
-    const readGedcom = async function* (start = 0) {
+    const readGedcom = async function* (start = 0, more = () => true) {
         let seq = start;
         let size = 4;
-        while (seq < viewer.lines) {
+        while (seq < viewer.lines && more()) {
             const page = await readViewerPage(storage, `SELECT seq,content FROM ged_export_part WHERE job_key=:key AND kind='viewer-gedcom'
                 AND seq>=:from AND seq<:to ORDER BY seq LIMIT :size`, { ':key': key, ':from': seq, ':to': viewer.lines }, size, check);
             size = page.size;
@@ -170,7 +181,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 yield { content: part.content, next: seq };
             }
         }
-        if (!seq) throw new Error('Incomplete viewer GEDCOM');
+        if (!seq && more()) throw new Error('Incomplete viewer GEDCOM');
     };
     const restoreGedcom = () => checkpoint('gedcom.restore', async () => {
         const parts = [];
@@ -178,11 +189,6 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         return parts.join('\n');
     });
     const loadModel = async () => JSON.parse((await load('viewer-model', viewer.model)).join(''));
-    const loadRenderArtifact = async () => {
-        const artifact = await loadModel();
-        if (format !== 'pdf' && artifact.gedcom == null) artifact.gedcom = await restoreGedcom();
-        return artifact;
-    };
     if (viewer.stage === 'select' || viewer.stage === 'model' && !viewer.selection) {
         const source = await snapshot();
         const input = await checkpoint('model.selection', () => selection(source, viewer.input, format, deadline - 1200));
@@ -193,7 +199,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const source = await snapshot();
         const input = JSON.parse((await load('viewer-selection', viewer.selection)).join(''));
         let units = viewer.gedcomUnits;
-        const position = format === 'html' ? viewer.gedcomPosition ?? (viewer.lines === 0 ? { record: 0, line: 0 } : undefined) : undefined;
+        const position = viewer.gedcomPosition ?? (viewer.lines === 0 ? { record: 0, line: 0 } : undefined);
         const result = await checkpoint('gedcom', () => appendExportRecords({ key, cursor: viewer.lines,
             records: focusedViewerGedcomRecords(chatId, input, viewer.settings, source, deadline - 500, format, undefined, position?.record),
             deadline, stage: 'export.viewer.gedcom', beforeWrite: check, owner, journal, maxLines: 2048, position,
@@ -210,7 +216,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const source = await snapshot();
         const input = JSON.parse((await load('viewer-selection', viewer.selection)).join(''));
         const gedcom = format === 'pdf' ? undefined : await restoreGedcom();
-        const batches = format === 'html';
+        const batches = format !== 'pdf';
         const model = await checkpoint('model', async () => {
             const result = await prepareFocusedViewer(chatId, format, input, viewer.settings, source, deadline - 1200,
                 stage => journal.checkpoint(`export.viewer.model.${stage}`), gedcom,
@@ -223,9 +229,11 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 + ` chartUnits=${chart ? JSON.stringify(chart).length : 0} gedcomUnits=${gedcom?.length ?? 0}`
                 + ` annotationUnits=${result.annotations ? JSON.stringify(result.annotations).length : 0} inputUnits=${result.inputs ? JSON.stringify(result.inputs).length : 0}`
                 + ` modelUnits=${model.length} limitUnits=${artifactLimit}`);
-            return model;
+            const { base, title, name, type, publicKey, radius, creators } = result;
+            return { model, epubMeta: epub ? JSON.stringify({ base, title, name, type, publicKey, radius, creators }) : undefined };
         });
-        const next = { format, stage: 'render', lines: viewer.lines, model: await store('viewer-model', model) };
+        const next = { format, stage: 'render', lines: viewer.lines, model: await store('viewer-model', model.model),
+            ...(epub && { epubMeta: await store('viewer-epub-meta', model.epubMeta), epubTime: Date.now(), epubId: Math.random().toString(36).slice(2) }) };
         return { viewer: batches ? { ...viewer, ...next, stage: 'annotations', annotationCursor: 0, annotationBlocks: 0, annotationUnits: 0 } : next };
     }
     if (viewer.stage === 'annotations') {
@@ -233,17 +241,20 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const from = viewer.annotationCursor;
         const batch = await checkpoint('annotations', async () => {
             // Yield before the model's synchronous guard, leaving time to store the batch.
-            const cutoff = Math.min(deadline - 1500, Date.now() + 4800);
-            const { people, entry } = await focusedViewerAnnotationSource(chatId, artifact, viewer.settings, source, deadline - 1500);
+            const annotationCutoff = Math.min(deadline - (epub ? 1800 : 1500), Date.now() + 4800);
+            const { people, entry } = await focusedViewerAnnotationSource(chatId, artifact, viewer.settings, source, deadline - 1500, undefined, format);
             // JSON.stringify places integer-like xrefs before other keys.
             const xrefs = Object.keys(Object.fromEntries(people.map(({ key }) => [key, null])));
             let cursor = from;
             const rows = [];
-            while (cursor < xrefs.length && cursor - from < 256 && Date.now() < cutoff) {
+            let units = 0;
+            while (cursor < xrefs.length && cursor - from < 256 && Date.now() < annotationCutoff && (!epub || units < 65536)) {
                 const [xref, annotation] = entry(xrefs[cursor++]);
-                rows.push((cursor === 1 ? '' : ',') + JSON.stringify(xref) + ':' + JSON.stringify(annotation));
+                const text = (cursor === 1 ? '' : ',') + JSON.stringify(xref) + ':' + JSON.stringify(annotation);
+                rows.push(text);
+                units += text.length;
             }
-            if (cursor === from && cursor < xrefs.length) throw limitError(format);
+            if (cursor === from && cursor < xrefs.length) throw noProgress('annotations');
             return { cursor, total: xrefs.length, text: rows.join('') };
         });
         const annotationUnits = viewer.annotationUnits + batch.text.length;
@@ -254,9 +265,16 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const annotationBlocks = await store('viewer-annotation', batch.text, viewer.annotationBlocks, cloudHtmlLimit);
         journal.step(`export.viewer.annotations.saved from=${from} cursor=${batch.cursor} total=${batch.total} blocks=${annotationBlocks} units=${annotationUnits}`);
         return { viewer: batch.cursor < batch.total ? { ...viewer, annotationCursor: batch.cursor, annotationBlocks, annotationUnits }
-            : { format, stage: 'render', lines: viewer.lines, model: viewer.model, annotationBlocks } };
+            : { format, stage: 'render', lines: viewer.lines, model: viewer.model, annotationBlocks,
+                ...(epub && { epubTime: viewer.epubTime, epubId: viewer.epubId, epubMeta: viewer.epubMeta }) } };
     }
     if (viewer.stage === 'render') {
+        if (epub && viewer.annotationBlocks == null) throw noProgress('outdated-render');
+        if (epub) {
+            const result = await checkpoint('render', streamEpub);
+            if (result.renderCursor) return { viewer: { ...viewer, ...result } };
+            return { viewer: { format, stage: 'pack', epubMeta: viewer.epubMeta, epubTime: viewer.epubTime, epubId: viewer.epubId, ...result } };
+        }
         if (format === 'html' && viewer.annotationBlocks != null) {
             const artifact = await loadModel();
             const { size, cursor } = await checkpoint('render', () => streamHtml(artifact));
@@ -264,16 +282,18 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
             await journal.checkpoint(`export.viewer.output.size bytes=${size} limitBytes=${cloudHtmlLimit}`);
             return document(artifact, size);
         }
-        const artifact = await loadRenderArtifact();
+        const artifact = await loadModel();
+        if (format === 'html' && artifact.gedcom == null) artifact.gedcom = await restoreGedcom();
         const result = await checkpoint('render', () => renderFocusedViewer(format, artifact, deadline - 1200));
-        if (format === 'epub') return { viewer: { ...viewer, stage: 'pack', html: await store('viewer-html', result) } };
         return saveOutput(artifact, format === 'html' ? new TextEncoder().encode(result) : result);
     }
-    if (viewer.stage === 'pack') {
-        const artifact = await loadRenderArtifact();
-        const html = (await load('viewer-html', viewer.html)).join('');
-        const bytes = await checkpoint('pack', () => packFocusedEpub(artifact, html, deadline - 1200));
-        return saveOutput(artifact, bytes);
+    if (epub && viewer.stage === 'pack') {
+        if (!viewer.epub) throw noProgress('outdated-pack');
+        const artifact = JSON.parse((await load('viewer-epub-meta', viewer.epubMeta)).join(''));
+        const result = await checkpoint('pack', () => assembleEpub(artifact));
+        if (result.packCursor) return { viewer: { ...viewer, ...result } };
+        journal.step(`export.viewer.output.size bytes=${result.size} limitBytes=${artifactLimit}`);
+        return document(artifact, result.size);
     }
     throw new Error('Unknown viewer export stage');
 
@@ -281,53 +301,226 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         return { document: { name: artifact.name, type: artifact.type, caption: artifact.title, size } };
     }
 
-    async function streamHtml(artifact) {
-        const { before, after, heroXref, fields } = viewerWithChart(undefined, artifact.base, artifact.heroXref, undefined,
-            { chart: artifact.chart, inputs: artifact.inputs, split: true });
-        const encoder = new TextEncoder(), buffer = new Uint8Array(viewerPartSize);
+    async function blockWriter(partKey, kind, tailKind, start, limit, scope) {
+        const buffer = new Uint8Array(viewerPartSize);
         const pending = [];
-        const resume = viewer.renderCursor;
-        let size = resume?.size ?? 0, seq = Math.floor(size / viewerPartSize), used = size % viewerPartSize;
+        let size = start, seq = Math.floor(size / viewerPartSize), used = size % viewerPartSize;
         if (used) {
-            const [part] = await storage.all(`SELECT content FROM ged_export_part WHERE job_key=:key AND kind=:kind AND seq=:seq`,
-                { ':key': outputKey, ':kind': 'viewer-tail', ':seq': size });
-            if (part?.content.length !== used * 2 || /[^a-f0-9]/.test(part.content)) throw new Error('Incomplete viewer render tail');
-            for (let i = 0; i < used; i++) buffer[i] = parseInt(part.content.slice(i * 2, i * 2 + 2), 16);
+            buffer.set(await readTail(partKey, tailKind, size, used));
         }
-        const cutoff = deadline - 1800;
         const flush = async () => {
-            await write(outputKey, 'bytes', seq, pending);
-            if (!seq) journal.step('export.viewer.render.first-block');
+            await write(partKey, kind, seq, pending);
+            if (!seq) journal.step(`export.viewer.${kind === 'viewer-deflate' || format === 'html' ? 'render' : 'pack'}.first-block`);
             seq += pending.length;
             pending.length = 0;
         };
+        return { get size() { return size; }, get seq() { return seq; }, async emit(bytes) {
+            size += bytes.length;
+            if (size > limit) throw limitError(format, scope, `bytes=${size} limit=${limit}`);
+            for (let offset = 0; offset < bytes.length;) {
+                const take = Math.min(viewerPartSize - used, bytes.length - offset);
+                buffer.set(bytes.subarray(offset, offset + take), used);
+                used += take;
+                offset += take;
+                if (used === viewerPartSize) {
+                    pending.push(hexPart(buffer));
+                    if (pending.length === 2) await flush();
+                    used = 0;
+                }
+            }
+        }, async save(done = false) {
+            const tail = used && hexPart(buffer.subarray(0, used));
+            if (done && tail) pending.push(tail);
+            if (pending.length) await flush();
+            if (!done && tail) await write(partKey, tailKind, size, [tail]);
+        } };
+    }
+
+    function decodeHex(text, length) {
+        if (text?.length !== 2 * length || /[^a-f0-9]/.test(text)) throw new Error('Incomplete viewer buffer');
+        const bytes = new Uint8Array(length);
+        for (let i = 0; i < length; i++) bytes[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+        return bytes;
+    }
+
+    async function readTail(key, kind, seq, length) {
+        await check();
+        const [part] = await storage.all(`SELECT content FROM ged_export_part WHERE job_key=:key AND kind=:kind AND seq=:seq`,
+            { ':key': key, ':kind': kind, ':seq': seq });
+        return decodeHex(part?.content, length);
+    }
+
+    function templates(artifact) {
+        return viewerWithChart(undefined, artifact.base, artifact.heroXref, undefined,
+            { chart: artifact.chart, inputs: artifact.inputs, split: true });
+    }
+
+    async function streamEpub() {
+        if (Date.now() >= cutoff) throw noProgress('render');
+        const cursor = { stage: 'before', offset: 0, at: 0, size: 0, raw: 0, crc: 0xffffffff, used: 0, brackets: '', ...viewer.renderCursor };
+        const sink = await blockWriter(key, 'viewer-deflate', 'viewer-deflate-tail', cursor.size, artifactLimit, 'output_bytes');
+        const encoder = new TextEncoder(), buffer = new Uint8Array(epubSlice);
+        if (cursor.used) buffer.set(await readTail(key, 'viewer-xhtml-tail', cursor.raw, cursor.used));
+        const zip = async () => {
+            if (!cursor.used) return;
+            await sink.emit(deflate.deflatePart(buffer.subarray(0, cursor.used)));
+            cursor.used = 0;
+        };
+        const emit = async bytes => {
+            cursor.raw += bytes.length;
+            if (cursor.raw > cloudHtmlLimit) throw limitError(format, 'xhtml_bytes', `bytes=${cursor.raw} limit=${cloudHtmlLimit}`);
+            cursor.crc = zipCrc(bytes, cursor.crc);
+            for (let from = 0; from < bytes.length;) {
+                const take = Math.min(bytes.length - from, epubSlice - cursor.used);
+                buffer.set(bytes.subarray(from, from + take), cursor.used);
+                cursor.used += take;
+                from += take;
+                if (cursor.used === epubSlice) await zip();
+            }
+        };
+        let rendered, worked = false;
+        const sections = async () => {
+            if (!rendered) {
+                const artifact = await loadModel();
+                if (Date.now() >= cutoff) return null;
+                const { before, after, heroXref, fields } = templates(artifact);
+                const tail = escapeViewerJson(JSON.stringify(fields)).slice(1, -1);
+                rendered = { ...epubViewerSections(before, after), middle: '","heroXref":' + escapeViewerJson(JSON.stringify(heroXref)) + ',"annotations":{',
+                    tail: tail ? '},' + tail + '}' : '}}' };
+            }
+            return rendered;
+        };
+        const section = async (name, suffix = '') => {
+            const source = await sections();
+            return source ? chunk(source[name] + suffix) : false;
+        };
+        const chunk = async text => {
+            while (cursor.at < text.length) {
+                if (Date.now() >= cutoff) return false;
+                const end = sliceEnd(text, cursor.at, 4096);
+                let part = text.slice(cursor.at, end);
+                if (cursor.stage !== 'before' && cursor.stage !== 'after') {
+                    // CDATA terminators can straddle a chunk, a stored block, or a handoff.
+                    part = cursor.brackets + part;
+                    cursor.brackets = /\]{1,2}$/.exec(part)?.[0] ?? '';
+                    part = part.slice(0, part.length - cursor.brackets.length).replaceAll(']]>', ']]]]><![CDATA[>');
+                } else if (cursor.brackets) {
+                    part = cursor.brackets + part;
+                    cursor.brackets = '';
+                }
+                await emit(encoder.encode(part));
+                cursor.at = end;
+                worked = true;
+            }
+            cursor.at = 0;
+            return true;
+        };
+        const move = stage => { cursor.stage = stage; cursor.offset = 0; };
+        let done = false;
+        render: while (Date.now() < cutoff) {
+            switch (cursor.stage) {
+            case 'before':
+                if (!await section('before', '{"gedcom":"')) break render;
+                move('gedcom');
+                break;
+            case 'gedcom':
+                for await (const { content, next } of readGedcom(cursor.offset, () => Date.now() < cutoff)) {
+                    if (!await chunk((cursor.offset ? '\\n' : '') + escapeViewerJson(JSON.stringify(content).slice(1, -1)))) break render;
+                    cursor.offset = next;
+                }
+                if (cursor.offset !== viewer.lines) break render;
+                move('middle');
+                break;
+            case 'middle':
+                if (!await section('middle')) break render;
+                move('annotations');
+                break;
+            case 'annotations':
+                for await (const block of readBlocks('viewer-annotation', viewer.annotationBlocks, cursor.offset, () => Date.now() < cutoff)) {
+                    if (!await chunk(escapeViewerJson(block))) break render;
+                    cursor.offset++;
+                }
+                if (cursor.offset !== viewer.annotationBlocks) break render;
+                move('tail');
+                break;
+            case 'tail':
+                if (!await section('tail')) break render;
+                move('after');
+                break;
+            case 'after':
+                if (!await section('after')) break render;
+                move('finish');
+                break;
+            case 'finish':
+                await zip();
+                await sink.emit(deflateEnd);
+                done = true;
+                break render;
+            default: throw new Error('Invalid EPUB render cursor');
+            }
+        }
+        if (!done && !worked) throw noProgress('render');
+        await sink.save(done);
+        if (done) {
+            journal.step(`export.viewer.render.stream blocks=${sink.seq} xhtmlBytes=${cursor.raw} deflateBytes=${sink.size}`);
+            return { epub: { raw: cursor.raw, size: sink.size, crc: cursor.crc ^ 0xffffffff } };
+        }
+        if (cursor.used) await write(key, 'viewer-xhtml-tail', cursor.raw, [hexPart(buffer.subarray(0, cursor.used))]);
+        cursor.size = sink.size;
+        journal.step(`export.viewer.render.yield stage=${cursor.stage} cursor=${cursor.offset}:${cursor.at} bytes=${cursor.raw}`);
+        return { renderCursor: cursor };
+    }
+
+    async function assembleEpub(artifact) {
+        if (Date.now() >= cutoff) throw noProgress('pack');
+        const { raw, size: packed, crc } = viewer.epub;
+        const files = epubFiles(artifact.base, undefined, { heroKey: artifact.publicKey, radius: artifact.radius,
+            creators: artifact.creators, now: new Date(viewer.epubTime), id: viewer.epubId });
+        const entries = files.map(file => zipEntry(file));
+        const name = new TextEncoder().encode('EPUB/' + artifact.base + '.xhtml');
+        const { headers, directory, size } = zipLayout([...entries, { name, packed, size: raw, method: 8, crc }]);
+        if (size > artifactLimit) throw limitError(format, 'output_bytes', `bytes=${size} limit=${artifactLimit}`);
+        const count = Math.ceil(packed / viewerPartSize), from = viewer.packCursor?.offset ?? 0;
+        let offset = from;
+        const sink = await blockWriter(outputKey, 'bytes', 'viewer-zip-tail', viewer.packCursor?.size ?? 0, artifactLimit, 'output_bytes');
+        if (Date.now() >= cutoff) throw noProgress('pack');
+        if (!viewer.packCursor) {
+            for (const [i, entry] of entries.entries()) { await sink.emit(headers[i]); await sink.emit(entry.data); }
+            await sink.emit(headers.at(-1));
+        }
+        for await (const block of readBlocks('viewer-deflate', count, offset, () => Date.now() < cutoff)) {
+            if (Date.now() >= cutoff) break;
+            await sink.emit(decodeHex(block, Math.min(viewerPartSize, packed - offset * viewerPartSize)));
+            offset++;
+        }
+        if (offset < count || Date.now() >= cutoff) {
+            if (viewer.packCursor && offset === from) throw noProgress('pack');
+            await sink.save();
+            journal.step(`export.viewer.pack.yield cursor=${offset} bytes=${sink.size}`);
+            return { packCursor: { offset, size: sink.size } };
+        }
+        await sink.emit(directory);
+        if (sink.size !== size) throw new Error('Incomplete EPUB archive');
+        await sink.save(true);
+        return { size };
+    }
+
+    async function streamHtml(artifact) {
+        const { before, after, heroXref, fields } = templates(artifact);
+        const encoder = new TextEncoder();
+        const resume = viewer.renderCursor;
+        const sink = await blockWriter(outputKey, 'bytes', 'viewer-tail', resume?.size ?? 0, cloudHtmlLimit, 'output_bytes');
         const emit = async text => {
             for (let from = 0; from < text.length;) {
-                let to = Math.min(from + blockSize, text.length);
-                // Keep a UTF-16 pair together before encoding to UTF-8.
-                if (to < text.length && /[\uD800-\uDBFF]/.test(text[to - 1])) to--;
-                const bytes = encoder.encode(text.slice(from, to));
-                size += bytes.length;
-                if (size > cloudHtmlLimit) throw limitError(format, 'output_bytes', `bytes=${size} limit=${cloudHtmlLimit}`);
-                for (let offset = 0; offset < bytes.length;) {
-                    const take = Math.min(viewerPartSize - used, bytes.length - offset);
-                    buffer.set(bytes.subarray(offset, offset + take), used);
-                    used += take;
-                    offset += take;
-                    if (used === viewerPartSize) {
-                        pending.push(hexPart(buffer));
-                        if (pending.length === 2) await flush();
-                        used = 0;
-                    }
-                }
+                const to = sliceEnd(text, from, blockSize);
+                await sink.emit(encoder.encode(text.slice(from, to)));
                 from = to;
             }
         };
         const yieldAt = async (stage, offset) => {
-            if (pending.length) await flush();
-            if (used) await write(outputKey, 'viewer-tail', size, [hexPart(buffer.subarray(0, used))]);
-            journal.step(`export.viewer.render.yield stage=${stage} cursor=${offset} bytes=${size} blocks=${seq}`);
-            return { cursor: { stage, offset, size } };
+            await sink.save();
+            journal.step(`export.viewer.render.yield stage=${stage} cursor=${offset} bytes=${sink.size} blocks=${sink.seq}`);
+            return { cursor: { stage, offset, size: sink.size } };
         };
         if (!resume) {
             await emit(before);
@@ -351,10 +544,9 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const tail = escapeViewerJson(JSON.stringify(fields)).slice(1, -1);
         await emit(tail ? '},' + tail + '}' : '}}');
         await emit(after);
-        if (used) pending.push(hexPart(buffer.subarray(0, used)));
-        if (pending.length) await flush();
-        journal.step(`export.viewer.render.stream blocks=${seq}`);
-        return { size };
+        await sink.save(true);
+        journal.step(`export.viewer.render.stream blocks=${sink.seq}`);
+        return { size: sink.size };
     }
 
     async function saveOutput(artifact, bytes) {

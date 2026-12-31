@@ -104,7 +104,7 @@ test('VK defers document I/O, validates stored references after restart and retr
     assert.deepEqual(pending(), [{ chat, panel: 11, source: 10, from_id: author, file_id: '{"id":null,"url":"https://vk.test/old"}', file_name: 'old.ged' }]);
     assert.equal(read('SELECT * FROM lr_import').length, 0);
 
-    const next = filePost(20, 'next.ged.txt', { owner_id: -9, id: 20, url: 'https://vk.test/expired' });
+    const next = filePost(20, 'next.gedcom', { owner_id: -9, id: 20, url: 'https://vk.test/expired' });
     noReads(drop(next, { panel: 21, sendFailure: true }));
     assert.equal(pending()[0].panel, 11);
     db.exec(`CREATE TRIGGER block_panel BEFORE INSERT ON lr_import_panel BEGIN SELECT RAISE(ABORT,'blocked panel'); END`);
@@ -126,7 +126,7 @@ test('VK defers document I/O, validates stored references after restart and retr
         noReads(reply);
     }
     for (const options of [{}, { sources: [next], lookupFailure: true }, { sources: [{ ...next, from_id: author + 1 }] },
-        { sources: [filePost(20, 'next.ged.txt', { owner_id: -9, id: 777, url: 'https://vk.test/other' })] }]) {
+        { sources: [filePost(20, 'next.gedcom', { owner_id: -9, id: 777, url: 'https://vk.test/other' })] }]) {
         const reply = run([tap(22, yes(20))], options);
         presses(reply, /Начинаю замену древа/);
         assert.ok(!reply.some(row => row.method === 'download' || row.method === 'upload'));
@@ -135,7 +135,7 @@ test('VK defers document I/O, validates stored references after restart and retr
         assert.equal(pending()[0].panel, 22);
     }
 
-    const fresh = filePost(20, 'next.ged.txt', { owner_id: -9, id: 20, url: 'https://vk.test/current' });
+    const fresh = filePost(20, 'next.gedcom', { owner_id: -9, id: 20, url: 'https://vk.test/current' });
     const tree = '-New Parent 1950-01-01\n--New Child 1980-01-01';
     const options = { sources: [fresh], files: { '/current': tree } };
     const cannotShowProgress = run([tap(22, yes(20))], { ...options, deleteFailure: 22, editFailure: true });
@@ -199,6 +199,13 @@ test('VK defers document I/O, validates stored references after restart and retr
     assert.deepEqual(snapshot().map(table => table.length), [2, 1, 1, 1]);
     assert.deepEqual(pending(), []);
 
+    const quoted = filePost(45, 'quoted.ged', { url: 'https://vk.test/ged' },
+        { reply_message: { text: 'New Parent 1950-01-01', from_id: author } });
+    const offeredGedcom = drop(quoted, { panel: 46, files: { '/ged': ged } });
+    assert.ok(offeredGedcom.some(row => row.method === 'messages.send' && /Заменить/.test(row.params.message)));
+    assert.equal(pending()[0].source, 45);
+    noReads(run([tap(46, no(45))]));
+
     const legacy = 'legacy-id';
     db.prepare('INSERT INTO lr_import(chat,id,from_id,name,content,ts,message_id) VALUES (?,?,?,?,?,?,?)')
         .run(chat, legacy, author, 'legacy.ged', ged.replace('New Parent', 'Legacy Parent'), Date.now(), 50);
@@ -209,8 +216,8 @@ test('VK defers document I/O, validates stored references after restart and retr
     assert.deepEqual(read('SELECT name FROM indi ORDER BY name').map(row => row.name), ['Legacy Parent', 'New Child']);
 });
 
-test('VK quoted flat drop grafts directly without creating an import panel', async t => {
-    const dir = await fixture(t), dbPath = join(dir, 'vk.db'), flat = join(dir, 'branch.ged.txt');
+test('VK quoted .gedcom register grafts without an import panel', async t => {
+    const dir = await fixture(t), dbPath = join(dir, 'vk.db'), flat = join(dir, 'branch.gedcom');
     await writeFile(flat, '-Old Parent 1950-01-01\n--Grafted Child 1990-01-01');
     const output = execFileSync(process.execPath, ['dev/vk-repl.mjs', '--fresh'], { cwd: new URL('../', import.meta.url),
         input: `${initial.replaceAll('\n', '\\n')}\nOld Parent 1950-01-01\n!txt ${flat} >4\n/bell\n`, encoding: 'utf8',

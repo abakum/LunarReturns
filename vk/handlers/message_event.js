@@ -1,7 +1,7 @@
 "use strict";
 const { fileBaseOf } = require('../../tgcloud/lib/chart.cjs');
 const { cutLines, treeReport } = require('../../tgcloud/lib/flat.cjs');
-const { trimImport, withGraftMark } = require('../../tgcloud/lib/parse.cjs');
+const { trimImport, withGraftMark, FLAT_FILE_SUFFIX } = require('../../tgcloud/lib/parse.cjs');
 const { REL_DEFS, religiousYear } = require('../../tgcloud/lib/religion.cjs');
 const { helpText } = require('../../tgcloud/lib/text.cjs');
 const { localDbStats, localTreeRowCount, treeRowCount, presentDbStats, deleteQuestion, emptyTree, staleDelete } = require('../../tgcloud/lib/tree-stats.cjs');
@@ -275,6 +275,8 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
             if (removed !== 'deleted' && removed !== 'missing') await editOrigin(o, 'Файл не добавлен: ' + name, emptyKeyboard);
             return;
         }
+        const flat = FLAT_FILE_SUFFIX.test(name);
+        if (!flat && !/\.ged$/i.test(name)) return answer('Нужен файл .ged или .gedcom');
         const { measure, finish } = createImportTiming({ platform: 'vk', chat: peerId, request: deferred ? source : p.id, file: name });
         const retryKeyboard = deferred ? gedImportKeyboard(source) : emptyKeyboard;
         const attempt = deps.startImportAttempt(peerId, panel, o.user_id);
@@ -302,7 +304,6 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
                 'Не удалось обновить панель импорта. Прежнее древо цело.'), Boolean);
             if (!ready) return;
             signal.throwIfAborted();
-            const flat = /\.ged\.txt$/i.test(name);
             let text = pending.text;
             if (deferred) {
                 try { text = await measure('download', () => readGedImport(peerId, source, pending, flat, signal)); }
