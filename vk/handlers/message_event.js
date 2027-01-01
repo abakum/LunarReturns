@@ -127,7 +127,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
             if (head.length + 1 + pack.length <= 4000) { await edit(head + '\n' + pack, kb); return; }
             const preview = head + '\n' + cutLines(pack, 4000, head.length + '\n\n✂️⏳'.length, false) + '\n✂️';
             await edit(preview + '⏳', kb);
-            const att = await vkUploadDoc(peerId, fileBaseOf(panel.name) + '.ged.txt', '\uFEFF' + withGraftMark(pack));
+            const att = await vkUploadDoc(peerId, fileBaseOf(`${radius} ${panel.name}`) + '.ged.txt', '\uFEFF' + withGraftMark(pack));
             if (current()) await edit(preview, kb, att);
         } catch (e) {
             if (deps.isWorkerCancelled?.(e) || !current()) return;

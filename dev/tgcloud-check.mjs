@@ -374,7 +374,7 @@ if (process.argv[2] === '--run-bundle') {
             const msg = { message_id: 1 };
             const [document, caption] = format === 'pdf'
                 ? await sendPdf(chat.id, head, heroKey, selection.radius, msg, xref, null, null, fileExport, isFamily ? selection : undefined)
-                : await sendViewer(format, chat.id, isFamily ? selection : selection.keys, head, heroKey, xref, msg, null, null, fileExport);
+                : await sendViewer(format, chat.id, isFamily ? selection : selection.keys, head, heroKey, xref, msg, null, null, fileExport, selection.radius);
             return { document, caption };
         };
         const decodePdf = bytes => {
@@ -406,7 +406,10 @@ if (process.argv[2] === '--run-bundle') {
                 assert.match(entries['EPUB/package.opf'], new RegExp(`Радиус родства ${radius}:`));
                 entries['EPUB/package.opf'] = entries['EPUB/package.opf'].replace(/(urn:lunarreturns:)[^<]+/, '$1')
                     .replace(/(<meta property="dcterms:modified">)[^<]+/, '$1');
-                html = entries[Object.keys(entries).find(name => name.endsWith('.xhtml') && name !== 'EPUB/nav.xhtml')];
+                const entry = Object.keys(entries).find(name => name.endsWith('.xhtml') && name !== 'EPUB/nav.xhtml');
+                const href = encodeURIComponent(entry.slice('EPUB/'.length));
+                for (const name of ['EPUB/package.opf', 'EPUB/nav.xhtml']) assert.ok(entries[name].includes(`href="${href}"`));
+                html = entries[entry];
             }
             const data = JSON.parse(html.match(/<script id="tree-data" type="application\/json">(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1].replaceAll(']]]]><![CDATA[>', ']]>'));
             assert.equal(data.heroXref, heroXref);
@@ -802,6 +805,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(uploads().length, count + 3);
             const chain = uploads().slice(count);
             assert.deepEqual(chain.map(({ params }) => params.media.media.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
+            assert.deepEqual(chain.map(({ params }) => params.media.media.filename), ['ged', 'html', 'epub'].map(ext => '2 Фёдор 1964-.' + ext));
             assert.ok(chain.every(({ params }) => params.message_id === origin.message_id));
             for (const { params } of chain.slice(0, -1)) {
                 assert.match(params.media.caption, /^2 Фёдор 1964-\n📖⏳\.+$/);
@@ -1559,6 +1563,19 @@ if (process.argv[2] === '--run-bundle') {
             verifyEpubZip(largeEdits[2].bytes);
             for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
             assert.equal(await db.$count(gedExportPart), 0);
+
+            await db.run("UPDATE indi SET deat_d='2020-04-15' WHERE chat_id=1 AND name='Анна'");
+            const focusName = '1 Анна 1970-01-07';
+            for (const [format, suffix] of [['gedcom', '.ged'], ['csv', '.csv']]) {
+                const target = panels.get(await open());
+                Object.assign(target, { text: focusName + ' 2020-04-15', reply_to_message: { message_id: 11, chat },
+                    reply_markup: { inline_keyboard: [[{ text: 'Файл', callback_data: `foc:export:${format}` }]] } });
+                await db.insert(focusView).values({ chatId: chat.id, messageId: target.message_id, pkey: 'Анна 1970-01-07', radius: 1, ts: Date.now() }).run();
+                await click(target, `foc:export:${format}`);
+                await drain();
+                assert.equal(target.document.filename, focusName + suffix);
+                assert.match(target.caption, /2020-04-15/);
+            }
 
             const beforePdf = count('editMessageMedia');
             await command('/pdf');

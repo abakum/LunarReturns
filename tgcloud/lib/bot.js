@@ -1972,13 +1972,14 @@ async function localExportDocument(local, format, chatId, settings, input, signa
     return [caption, new InputFile(bytes, name ?? fileBaseOf(caption) + (format === 'gedcom' ? '.ged' : '.' + format), { type })];
 }
 
-export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local, journal, fileExport) {
+export async function sendGedcom(chatId, keys, head, message, heroKey = null, heroXref = null, local, journal, fileExport, radius = 1,
+    filenameKey = heroKey) {
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
     const trace = journal && (async stage => { journal.step('export.gedcom.' + stage); await journal.flush(); });
     return sendWorkDocument(chatId, message, 'gedcom', async (signal, progress) => {
         await trace?.('settings');
         const s = await getSettings(chatId);
-        if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref }, signal, progress);
+        if (local?.buildExport) return localExportDocument(local, 'gedcom', chatId, s, { keys, head, heroKey, heroXref, radius, filenameKey }, signal, progress);
         const source = keys ? await fileExport?.readFlat() : undefined;
         const snapshot = source ? flatRowsFrom(source) : s.hide ? keys?.snapshot ?? await flatRows(chatId, trace) : null;
         if (s.hide && snapshot) await trace?.('privacy');
@@ -1986,7 +1987,8 @@ export async function sendGedcom(chatId, keys, head, message, heroKey = null, he
         const title = privacy ? privacy.head(head, heroKey, heroXref ?? keys?.heroXref) : head;
         const bytes = new TextEncoder().encode(await gedcomText(chatId, keys, privacy, snapshot, trace, source));
         await trace?.(`built bytes=${bytes.length}`);
-        return [title, file(bytes, fileBaseOf(title) + '.ged', { type: 'text/plain' })];
+        const base = filenameKey ? epubBase(privacy?.key(filenameKey, heroXref ?? keys?.heroXref) ?? filenameKey, radius) : fileBaseOf(title);
+        return [title, file(bytes, base + '.ged', { type: 'text/plain' })];
     }, journal, trace, fileExport);
 }
 
@@ -2003,7 +2005,8 @@ export async function sendPdf(chatId, head, heroKey, radius, message, heroXref =
             { snapshot, privacy, heroXref, selector: keys, pairs: source?.edges.map(l => [l.parent, l.child]) });
         if (chart.error) throw chart.error;
         const pdf = await chart.renderPdf();
-        return [title, file(Uint8Array.from(pdf, c => c.charCodeAt(0)), fileBaseOf(title) + '.pdf', { type: 'application/pdf' })];
+        return [title, file(Uint8Array.from(pdf, c => c.charCodeAt(0)),
+            (heroKey ? epubBase(privacy?.key(heroKey, heroXref) ?? heroKey, radius) : fileBaseOf(title)) + '.pdf', { type: 'application/pdf' })];
     }, journal, undefined, fileExport);
 }
 
@@ -2045,6 +2048,8 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
     const snapshot = flatRowsFrom(source, check);
     const privacy = s.hide ? exportPrivacy(snapshot) : null;
     const title = privacy ? privacy.head(head, heroKey, heroXref) : head;
+    const publicKey = privacy?.key(heroKey, heroXref) ?? heroKey;
+    const fileBase = epubBase(publicKey, radius);
     const selector = Array.isArray(keys?.xrefs) ? keys : null;
     const options = { snapshot, privacy, selector, heroXref, pairs: source.edges.map(l => [l.parent, l.child]), check };
     const isPdf = format === 'pdf';
@@ -2076,10 +2081,9 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
             check(size);
             texts.set(r.xref, text);
         }
-        return { title, name: fileBaseOf(title) + '.pdf', type: 'application/pdf', model, metadata,
+        return { title, name: (heroKey ? fileBase : fileBaseOf(title)) + '.pdf', type: 'application/pdf', model, metadata,
             annotations: Object.fromEntries(texts) };
     }
-    const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
     const base = selector ? fileBaseOf(focusHead(publicKey, radius)) : epubBase(publicKey, radius);
     const anchor = selector?.heroXref ?? heroXref;
     const { pairs, spouses } = options.graph;
@@ -2092,8 +2096,8 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
     const inputs = viewerRenderInputs(gedcom, snapshot, privacy, chartBarXrefs(model));
     const creators = (format === 'epub' || epubMeta) && batchAnnotations && publicKey ? epubCreators(gedcom, anchor) : undefined;
     check();
-    return { title, name: base + '.' + format, type: format === 'html' ? 'text/html' : EPUB_TYPE,
-        base, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs, creators };
+    return { title, name: fileBase + '.' + format, type: format === 'html' ? 'text/html' : EPUB_TYPE,
+        base, fileBase, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs, creators };
 }
 
 export async function focusedViewerAnnotationSource(chatId, artifact, settings, source, deadline, artifactLimit, format = 'html') {
@@ -2132,17 +2136,18 @@ async function exportViewer(chatId, g, heroKey, heroXref, radius, s, chart, { sn
     const annotations = viewerAnnotations(g, snapshot, graph?.pairs ?? await linkPairs(chatId),
         graph?.spouses ?? await focusSpousePairs(chatId, snapshot), s.fynny, chart.model, undefined, privacy);
     const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot, privacy });
+    const base = epubBase(heroKey, radius);
     return format => format === 'html'
-        ? file(new TextEncoder().encode(html), title + '.html', { type: 'text/html' })
+        ? file(new TextEncoder().encode(html), base + '.html', { type: 'text/html' })
         : file(viewerEpub(g, title, heroXref, annotations, { heroKey, radius, html }),
-            title + '.epub', { type: EPUB_TYPE });
+            base + '.epub', { type: EPUB_TYPE });
 }
 
-export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message, local, journal, fileExport) {
+export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, message, local, journal, fileExport, radius = 1) {
     return sendWorkDocument(chatId, message, format, async (signal, progress) => {
         const s = await getSettings(chatId);
         if (local?.buildExport) return localExportDocument(local, format, chatId, s,
-            { keys, head, heroKey, heroXref, radius: parseInt(head, 10) || 1 }, signal, progress);
+            { keys, head, heroKey, heroXref, radius }, signal, progress);
         const source = heroKey && !keys?.snapshot ? await fileExport?.readFlat(true) : undefined;
         const snapshot = keys?.snapshot ?? (source ? flatRowsFrom(source) : await flatRows(chatId));
         const privacy = s.hide ? exportPrivacy(snapshot) : null;
@@ -2152,7 +2157,6 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
         const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
         const g = await gedcomText(chatId, keys, privacy, snapshot, undefined, source);
         checkEpubLimit(g, format.toUpperCase());
-        const radius = parseInt(head, 10) || 1;
         const chart = await exportChart(chatId, title, heroKey, radius, s, options);
         const documentFor = await exportViewer(chatId, g, publicKey, keys?.heroXref ?? heroXref, radius, s, chart, options, fileExport?.file);
         return [title, documentFor(format)];
@@ -2160,7 +2164,7 @@ export async function sendViewer(format, chatId, keys, head, heroKey, heroXref, 
 }
 
 export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, markup,
-    snapshot = keys?.snapshot, heroXref = keys?.heroXref, timing, signal, local, journal, fileExport) {
+    snapshot = keys?.snapshot, heroXref = keys?.heroXref, timing, signal, local, journal, fileExport, radius = 1) {
     const makeFile = fileExport?.file ?? ((bytes, name, opts) => new InputFile(bytes, local ? name : flatExportFilename(name), opts));
     const measure = timing?.measure ?? ((_stage, run) => run());
     const reply_parameters = { message_id: replyTo, allow_sending_without_reply: false };
@@ -2170,7 +2174,6 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
         console.error('DNA notice:', e.message);
     });
     const enc = new TextEncoder();
-    const radius = heroKey ? parseInt(head, 10) || 1 : null;
     const selector = Array.isArray(keys?.xrefs) ? keys : null;
     const max = 4000;
     const suffix = '\n✂️⏳';
@@ -2227,7 +2230,7 @@ export async function sendGedPdf(chatId, keys, head, heroKey, pack, s, replyTo, 
         const options = { snapshot, privacy, selector, heroXref };
         title = privacy ? privacy.head(head, heroKey, heroXref) : head;
         const publicKey = privacy ? privacy.key(heroKey, heroXref) : heroKey;
-        const base = fileBaseOf(title);
+        const base = heroKey ? epubBase(publicKey, radius) : fileBaseOf(title);
         let ged, chart, viewer;
         if (local?.openExport && !local.publishAttachment && (formats.length || s.pdf || s.gedcom)) {
             lease = await local.openExport(chatId, s, { keys: selector ?? keys, head, heroKey: selector ? null : heroKey, heroXref, radius });
@@ -2618,7 +2621,7 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
     }
 }
 
-export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, csv) {
+export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, csv, radius = 1) {
     const format = csv ? 'ged.csv' : 'ged.txt';
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
     const makeFile = ({ content, name, type }) => file(new TextEncoder().encode(content), local || fileExport ? name : flatExportFilename(name), { type });
@@ -2626,10 +2629,12 @@ export function sendFlatDocument(chatId, key, head, message, local, journal, fil
     const empty = key === null ? 'связей пока нет' : prefix + 'ветвь пуста';
     return sendWorkDocument(chatId, message, format, async (signal, progress) => {
         if (key === null && fileExport?.buildFlatDocument) return fileExport.buildFlatDocument(format, empty);
+        const heroKey = key?.heroKey ?? (typeof key === 'string' ? key : null);
+        const heroXref = key?.xref ?? key?.familyXref;
         if (csv) {
             const settings = await getSettings(chatId);
             if (!fileExport && local?.buildCsv) {
-                const artifact = await local.buildCsv(chatId, key, head, settings, signal, progress);
+                const artifact = await local.buildCsv(chatId, key, head, settings, signal, progress, radius);
                 return artifact ? [key === null ? undefined : artifact.title, makeFile(artifact)] : [null, null, empty];
             }
             const source = await fileExport?.readFlat(key !== null);
@@ -2641,10 +2646,11 @@ export function sendFlatDocument(chatId, key, head, message, local, journal, fil
                     ...(source && { kids: await edgeKids(chatId, source.people, source.edges) }) });
             if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) return [null, null, empty];
             const title = privacy ? privacy.head(head, typeof key === 'string' ? key : key?.heroKey, key?.xref ?? key?.familyXref) : head;
-            return [title || undefined, makeFile({ name: fileBaseOf(title || 'Древо чата') + '.ged.csv',
+            return [title || undefined, makeFile({ name: epubBase(privacy?.key(heroKey, heroXref) ?? heroKey, radius) + '.ged.csv',
                 type: 'text/csv', content: '\uFEFF' + packToCsv(pack) })];
         }
-        const pack = fileExport?.buildFlat ? await fileExport.buildFlat(chatId, key)
+        let exportSnapshot;
+        const pack = fileExport?.buildFlat ? await fileExport.buildFlat(chatId, key, snapshot => { exportSnapshot = snapshot; })
             : local?.buildFlat ? await local.buildFlat(chatId, key, key !== null, false, signal, progress)
                 : key === null ? await chatFlatText(chatId) : await branchFlatText(chatId, key);
         if (!pack.trim() || pack.trim() === NOT_FOR_GRAFT) return [null, null, empty];
@@ -2652,8 +2658,9 @@ export function sendFlatDocument(chatId, key, head, message, local, journal, fil
         if (prefix.length + pack.length <= 4000) return [null, null, prefix + pack];
         const mark = pack.trimStart().toLowerCase().startsWith(NOT_FOR_GRAFT.toLowerCase()) ? '' : NOT_FOR_GRAFT + '\n';
         const preview = cutLines(pack, 1024, prefix.length + mark.length + '\n✂️'.length, false);
+        const privacy = (await getSettings(chatId)).hide ? exportPrivacy(exportSnapshot ?? key?.snapshot ?? await flatRows(chatId)) : null;
         return [prefix + mark + preview + '\n✂️', makeFile({ content: '\uFEFF' + pack,
-            name: fileBaseOf(head) + '.ged.txt', type: 'text/plain' })];
+            name: epubBase(privacy?.key(heroKey, heroXref) ?? heroKey, radius) + '.ged.txt', type: 'text/plain' })];
     }, journal, undefined, fileExport);
 }
 
@@ -2720,8 +2727,14 @@ export async function sendFlatPack(chatId, key, head, message, origin, local, jo
         await edit(prefix + pack);
         return;
     }
-    const base = fileBaseOf(origin?.name || head || "Древо чата") + ".ged.txt";
+    let base = fileBaseOf(origin?.name || head || "Древо чата") + ".ged.txt";
     try {
+        if (origin?.heroKey) {
+            const snapshot = (await getSettings(chatId)).hide ? key?.snapshot ??
+                (fileExport?.readFlat ? flatRowsFrom(await fileExport.readFlat()) : await flatRows(chatId)) : null;
+            const publicKey = snapshot ? exportPrivacy(snapshot).key(origin.heroKey, origin.heroXref) : origin.heroKey;
+            base = epubBase(publicKey, origin.radius) + '.ged.txt';
+        }
         // не влезает: голова + метка + ✂️⏳ первым сообщением (порядок строк —
         // герой/голова, метка; полное — в файле; у ромба метка и так первая
         // строка росписи в файле), файл — ответом на него же, потом ⏳ снят

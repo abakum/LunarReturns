@@ -1236,13 +1236,14 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                         console.log('bell chat:', (list ? list.split('\n').length : 0) + '->' + (shown ? shown.split('\n').length : 0), 'строк, chat', peerId);
                     }
                 } else if (links) {
-                    const pack = await runExportStep(peerId, hero ? 'branch' : 'flat', {}, branch, signal, progress);
+                    const { file: pack, base } = await runExportStep(peerId, hero ? 'branch' : 'flat',
+                        { head, heroKey, heroXref, radius, publicExport: true }, branch, signal, progress);
                     if (!pack) text = empty;
                     else if (hero && head.length + 1 + pack.length <= 4000) text = head + '\n' + pack;
                     else {
                         const prefix = head + '\n' + NOT_FOR_GRAFT;
                         text = hero ? prefix + '\n' + cutLines(pack, 4000, prefix.length + '\n\n✂️'.length, false) + '\n✂️' : head;
-                        file = [fileBaseOf(head) + '.ged.txt', '\uFEFF' + (hero ? pack : withGraftMark(pack))];
+                        file = [base + '.ged.txt', '\uFEFF' + (hero ? pack : withGraftMark(pack))];
                     }
                 } else if (!flat && !hero && !hasTree(peerId)) text = empty;
                 else {
@@ -1250,14 +1251,14 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                     if (keys === null) { text = REPLY_TARGET_ERROR; return; }
                     const titleHead = keys ? focusHead(heroKey, keys.radius, hero.dd, hero.dabt) : head;
                     const scoped = !!heroKey && !keys && ['gedcom', 'html', 'epub'].includes(format);
-                    const { title, file: content } = await runExportStep(peerId, format,
+                    const { title, file: content, base } = await runExportStep(peerId, format,
                         { head: titleHead, heroKey, heroXref, radius: keys?.radius ?? radius, keys, scoped, publicExport: true }, branch, signal, progress);
                     text = title;
                     if (format === 'csv') {
-                        if (content) file = [fileBaseOf(title) + '.ged.csv', '\uFEFF' + content];
+                        if (content) file = [base + '.ged.csv', '\uFEFF' + content];
                         else text = empty;
                     } else if (format === 'html' || format === 'epub') file = content;
-                    else file = [fileBaseOf(title) + (format === 'pdf' ? '.pdf' : '.ged'), content];
+                    else file = [base + (format === 'pdf' ? '.pdf' : '.ged'), content];
                 }
             });
             signal?.throwIfAborted();
@@ -1370,7 +1371,9 @@ async function runExportStep(peerId, op, input, payload, signal, progress) {
         if (input.scoped) await lease.step('focus_keys');
         if (input.publicExport) {
             const title = await lease.step('public_head');
-            return { title, file: await lease.step(op, payload) };
+            const file = await lease.step(op, payload);
+            const base = ['html', 'epub'].includes(op) ? undefined : await lease.step('filename_base');
+            return { title, file, base };
         }
         return await lease.step(op, payload);
     } finally { lease.release(); }
@@ -1647,7 +1650,7 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
         if (dateless && !pack.trim()) throw new Error('Пустая роспись радиуса');
         if (LOG_VK_TIMINGS && heroKey) vkTiming('focus_prepare', { ...trace, status: 'ok', ms: elapsedMs(started) });
         handingOff = true;
-        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, exportTiming: timing, onRetry: () => onProgress(true),
+        await sendGedArtifacts(o, undefined, head, heroKey, pack, s, kb, { lease, control, dateless, radius, exportTiming: timing, onRetry: () => onProgress(true),
             progress: (text, attachments) => {
                 progressLabel = text;
                 showProgress = dotOnly => {
@@ -1666,7 +1669,7 @@ async function exportDna(o, head, heroKey, radius, kb, dateless, heroXref) {
 async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
     const peerId = o.peer_id;
     const title = offload?.dateless?.title ?? head;
-    const radius = heroKey ? parseInt(head, 10) || 1 : null;
+    const radius = offload?.radius ?? (heroKey ? parseInt(head, 10) || 1 : null);
     const max = 4000;
     const suffix = '\n✂️⏳' + (offload ? '........' : '');
     const maxHead = max - suffix.length - NOT_FOR_GRAFT.length - 1;
@@ -1736,8 +1739,9 @@ async function sendGedArtifacts(o, keys, head, heroKey, pack, s, kb, offload) {
                 if (heroKey) heroXref = data.personsOf().find(r => pkey(r) === heroKey)?.xref
                     ?? weddingRows(peerId).find(r => pkey(r) === heroKey)?.fx;
             }
-            if (busy && s.hide) publicHead = offload ? await offload.lease.step('public_head') : data.publicHead(title, heroKey, heroXref);
-            const base = fileBaseOf(publicHead);
+            if (!busy) return;
+            if (s.hide) publicHead = offload ? await offload.lease.step('public_head') : data.publicHead(title, heroKey, heroXref);
+            const base = offload ? await offload.lease.step('filename_base') : data.filenameBase(title, heroKey, heroXref, radius);
             if (overflow) await publish('роспись', async () => [base + '.ged.txt', '\uFEFF' + (s.hide
                 ? offload ? await offload.lease.step('export_flat') : data.exportFlatText(keys) : pack)]);
             if (s.gedcom) await publish('GEDCOM', async () => [base + '.ged', offload ? await offload.lease.step('gedcom') : getGed()]);

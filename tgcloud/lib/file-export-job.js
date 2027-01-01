@@ -732,11 +732,12 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             }
             return;
         }
-        const buildFlat = async (_chat, branch) => {
+        const buildFlat = async (_chat, branch, onSnapshot) => {
             const needsEdges = branch !== null && !branch?.pairs;
             const rows = !branch?.snapshot || needsEdges
                 ? await readGedcom(chatId, deadline, journal, 'export.flat', needsEdges) : null;
             const snapshot = branch?.snapshot ?? flatRowsFrom(rows);
+            onSnapshot?.(snapshot);
             await journal.checkpoint('export.flat.render');
             const xref = branch.xref ?? snapshot[0].find(p => p.name + ' ' + (p.d ?? '') === branch)?.key;
             if (xref == null && branch.familyXref == null) return '';

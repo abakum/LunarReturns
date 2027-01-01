@@ -685,10 +685,11 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
             const sex = new Map(rows.map(p => [p.n + ' ' + p.d, p.sex ?? null]));
             const keys = family ? selection : selection?.keys ?? focusListKeys(pairs, spouses, skey, r, k => sex.get(k) ?? null);
             if (format === 'epub' || format === 'html') {
-                await sendViewer(format, chatId, keys, head, skey, family ? resolved.fx : hero.xref, message, local, journal, fileExport);
+                await sendViewer(format, chatId, keys, head, skey, family ? resolved.fx : hero.xref, message, local, journal, fileExport, r);
                 return;
             }
-            await sendGedcom(chatId, keys, head, message, skey, resolved.xref ?? resolved.fx, local, journal, fileExport);
+            await sendGedcom(chatId, keys, head, message, skey, resolved.fx ?? resolved.xref, local, journal, fileExport, r,
+                resolved.d == null ? resolved.n : skey);
             if (!focus?.addressedEvents) console.log("focus text:", skey, "радиус", r, "chat", chatId);
             return;
         }
@@ -726,9 +727,9 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
     const head = key ? focusHead(key, radius, resolved.dd, resolved.dabt) : '';
     try {
         const branch = resolved?.fx && focus?.addressedEvents ? { familyXref: resolved.fx, heroKey: key }
-            : resolved?.xref ? { xref: resolved.xref } : key;
+            : resolved?.xref ? { xref: resolved.xref, heroKey: resolved.d ? key : resolved.n } : key;
         await sendFlatDocument(chatId, branch, head,
-            { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format === 'csv');
+            { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format === 'csv', radius);
     } catch (error) {
         if (missingWorkMessage(error)) return;
         journal?.error('export.' + format, error);

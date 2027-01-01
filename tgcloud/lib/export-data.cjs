@@ -51,6 +51,11 @@ function createExportData({ people, families, children, pairs, settings }, publi
         const privacy = privacyOf();
         return privacy ? privacy.head(head, heroKey, heroXref) : head;
     }
+    function filenameBase(head, heroKey, heroXref, radius) {
+        const person = indiOf(heroXref);
+        const key = heroKey ?? (person?.birt_d ? keyOfXref(heroXref) : person?.name);
+        return key ? require('./epub.cjs').epubBase(privacyOf()?.key(key, heroXref) ?? key, radius) : fileBaseOf(head);
+    }
     function familyView(f) {
         return {
             xref: f.xref, adhoc: !!f.adhoc,
@@ -444,13 +449,14 @@ function createExportData({ people, families, children, pairs, settings }, publi
         const privacy = privacyOf();
         const publicKey = privacy ? privacy.key(heroKey, heroTargetXref) : heroKey;
         const title = heroName ? fileBaseOf((radius || 1) + ' ' + heroName) : epubBase(publicKey, radius || 1);
+        const base = epubBase(heroName || publicKey, radius || 1);
         const annotations = viewerAnnotations(g, snapshot, pairsOf(), spousesOf(), s.fynny, chart.model,
             (done, total) => progress?.('annotations', done, total), privacy);
         const html = viewerWithChart(g, title, heroXref, annotations, { chart, snapshot, privacy });
         progress?.('markup', 1, 1);
-        return format => format === 'html' ? (rawHtml ? [title + '.html', new TextEncoder().encode(html)]
-            : [title + '.zip', zipFiles([[title + '.html', html]], new Date())])
-            : [title + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || publicKey, radius: radius || 1, html })];
+        return format => format === 'html' ? (rawHtml ? [base + '.html', new TextEncoder().encode(html)]
+            : [base + '.zip', zipFiles([[base + '.html', html]], new Date())])
+            : [base + '.epub', viewerEpub(g, title, heroXref, annotations, { heroKey: heroName || publicKey, radius: radius || 1, html })];
     }
     function branchFlatText(key, privacy) {
         const [rows, fams] = flatRows();
@@ -471,7 +477,7 @@ function createExportData({ people, families, children, pairs, settings }, publi
         return flatTreeText(...(privacy ? privacy.rows([ordered, branch]) : [ordered, branch]));
     }
 
-    return { gedcomText, gedcomRecords, flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, exportFlatText,
+    return { gedcomText, gedcomRecords, flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, filenameBase, exportFlatText,
         exportBranchText: key => branchFlatText(key, privacyOf()),
         exportChart, exportViewer, personsOf, spousesOf, pairsOf };
 }

@@ -548,6 +548,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     } });
     calls = sourceCalls(start, refusedFocus);
     assert.deepEqual(calls.map(([method]) => method), ['editMessageText', 'editMessageReplyMarkup', 'sendDocument', 'editMessageReplyMarkup']);
+    assert.equal(calls[2][1].document.name, '1 Юбиляр & 1980-12-28.ged');
     assert.equal(calls.at(-1)[1].message_id, replyId);
     assert.deepEqual(calls.at(-1)[1].reply_markup, focusedMarkup);
     const retryOnReply = focusedTap(focusedExport);

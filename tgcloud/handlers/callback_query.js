@@ -685,12 +685,12 @@ export async function handleCallback(cq, ctx, journal) {
                 if (!pack) { status = 'empty'; await answer('древо пусто'); return; }
                 await answer(exportToast('gedcom'));
                 status = await sendGedPdf(chatId, keys, head, person.name, pack, await getSettings(chatId), messageId, kb, snapshot, person.key,
-                     timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
+                      timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport, radius);
                 } finally { timing?.finish(status); }
             } else {
                 await answer(exportToast('links'));
                 await sendFlatPack(chatId, { xref: person.key, snapshot, pairs: scope.pairs }, label, null,
-                      { edit: { message_id: messageId, markup: kb }, name: head }, ctx?.local, journal, fileExport);
+                       { edit: { message_id: messageId, markup: kb }, heroKey: person.name, heroXref: person.key, radius }, ctx?.local, journal, fileExport);
             }
         } catch (e) {
             journal?.error('dateless.focus', e);
@@ -943,7 +943,7 @@ export async function handleCallback(cq, ctx, journal) {
                 await answer(exportToast('gedcom'));
                 const s = await getSettings(chatId);
                 status = await sendGedPdf(chatId, keys, head, row.pkey, pack, s, cq.message.message_id,
-                    (card ? null : kb) ?? legacyMarkup(s), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport);
+                    (card ? null : kb) ?? legacyMarkup(s), snapshot, fxref, timing, ctx?.local?.exportSignal, ctx?.local, journal, fileExport, radius);
             } catch (e) {
                 journal?.error('export.dna', e);
                 console.error("DNA export:", e);
@@ -958,7 +958,7 @@ export async function handleCallback(cq, ctx, journal) {
             try {
             const fKb0 = legacyMarkup(await getSettings(chatId));
             await sendFlatPack(chatId, row.pkey, head, null,
-                  { edit: { message_id: cq.message.message_id, markup: fKb0 } }, ctx?.local, journal, fileExport);
+                  { edit: { message_id: cq.message.message_id, markup: fKb0 }, heroKey: row.pkey, heroXref: fxref, radius }, ctx?.local, journal, fileExport);
             } catch (e) {
                 journal?.error('export.flat', e);
                 console.error("flat export:", e);

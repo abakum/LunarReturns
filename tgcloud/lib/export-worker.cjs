@@ -11,8 +11,8 @@ let job;
 parentPort.on('message', async ({ op, input }) => {
     if (op === 'clear') { job = undefined; return; }
     if (op === 'open') {
-        const { snapshot, head, heroKey, radius, heroXref, fullPack, manualCancel } = input;
-        job = { data: snapshot && createExportData(snapshot, input.publicExport), settings: snapshot?.settings, head, heroKey, radius, heroXref,
+        const { snapshot, head, heroKey, radius, heroXref, fullPack, manualCancel, filenameKey = heroKey } = input;
+        job = { data: snapshot && createExportData(snapshot, input.publicExport), settings: snapshot?.settings, head, heroKey, radius, heroXref, filenameKey,
             keys: input.keys, fullPack, rawHtml: input.rawHtml,
             progress: manualCancel ? (phase, done, total) => parentPort.postMessage({ progress: { phase, done, total } }) : undefined };
         return parentPort.postMessage({ result: null });
@@ -86,6 +86,7 @@ parentPort.on('message', async ({ op, input }) => {
             break;
         }
         case 'public_head': result = data.publicHead(head, heroKey, heroXref); break;
+        case 'filename_base': result = data.filenameBase(head, job.filenameKey, heroXref, radius ?? 1); break;
         case 'pdf': {
             const chart = await getChart();
             if (chart.error) throw chart.error;

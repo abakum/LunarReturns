@@ -1,7 +1,7 @@
 import { db } from 'sdk';
 import { flatRowsFrom, focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, prepareFocusedViewer, renderFocusedViewer } from './bot.js';
 import { appendExportRecords, guardGedcom, readTreePages, treeExportSources } from './gedcom-job.js';
-import { epubFiles, epubViewerSections, viewerWithChart, zipCrc, zipEntry, zipLayout } from './epub.cjs';
+import { epubBase, epubFiles, epubViewerSections, viewerWithChart, zipCrc, zipEntry, zipLayout } from './epub.cjs';
 import deflate from './epub-deflate.cjs';
 import { CHART_MAX, checkChartLimit, fileBaseOf } from './chart.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
@@ -201,16 +201,17 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
     if (viewer.stage === 'publish-gedcom') {
         const bytes = new TextEncoder().encode(await restoreGedcom());
         if (bytes.length > cloudHtmlLimit) throw limitError(format, 'gedcom_units');
-        return { viewer: { ...viewer, stage: viewer.model ? 'annotations' : 'model' }, intermediate: { bytes, name: fileBaseOf(viewer.publicHead) + '.ged',
+        return { viewer: { ...viewer, stage: viewer.model ? 'annotations' : 'model' }, intermediate: { bytes, name: (viewer.publicBase ?? fileBaseOf(viewer.publicHead)) + '.ged',
             type: 'text/plain', caption: viewer.publicHead } };
     }
     if (viewer.stage === 'select' || viewer.stage === 'model' && !viewer.selection) {
         const source = await snapshot();
         const input = await checkpoint('model.selection', () => selection(source, viewer.input, format, deadline - 1200));
-        const publicHead = viewer.postRelay && (viewer.settings.hide ? exportPrivacy(flatRowsFrom(source, () => guardGedcom(deadline)))
-            .head(input.head, input.heroKey, input.heroXref) : input.head);
+        const privacy = viewer.postRelay && viewer.settings.hide ? exportPrivacy(flatRowsFrom(source, () => guardGedcom(deadline))) : null;
+        const publicHead = privacy?.head(input.head, input.heroKey, input.heroXref) ?? input.head;
+        const publicBase = epubBase(privacy?.key(input.heroKey, input.heroXref) ?? input.heroKey, input.radius);
         return { viewer: { ...viewer, stage: format === 'pdf' ? 'model' : 'gedcom', selection: await store('viewer-selection', JSON.stringify(input)),
-            lines: 0, gedcomUnits: 0, ...(viewer.postRelay && { publicHead }) } };
+            lines: 0, gedcomUnits: 0, ...(viewer.postRelay && { publicHead, publicBase }) } };
     }
     if (viewer.stage === 'gedcom') {
         const source = await snapshot();
@@ -248,9 +249,9 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 + ` chartUnits=${chart ? JSON.stringify(chart).length : 0} gedcomUnits=${gedcom?.length ?? 0}`
                 + ` annotationUnits=${result.annotations ? JSON.stringify(result.annotations).length : 0} inputUnits=${result.inputs ? JSON.stringify(result.inputs).length : 0}`
                 + ` modelUnits=${model.length} limitUnits=${artifactLimit}`);
-            const { base, title, publicKey, radius, creators } = result;
+            const { base, fileBase, title, publicKey, radius, creators } = result;
             return { model, epubMeta: epub || viewer.postRelay === 'epub' ? JSON.stringify({ base, title,
-                name: base + '.epub', type: 'application/epub+zip', publicKey, radius, creators }) : undefined };
+                name: fileBase + '.epub', type: 'application/epub+zip', publicKey, radius, creators }) : undefined };
         });
         const next = { format, stage: 'render', lines: viewer.lines, model: await store('viewer-model', model.model),
             ...(model.epubMeta && { epubMeta: await store('viewer-epub-meta', model.epubMeta), epubTime: Date.now(), epubId: Math.random().toString(36).slice(2) }) };

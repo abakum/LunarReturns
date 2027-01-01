@@ -501,7 +501,7 @@ for (const platform of Object.keys(platforms)) {
     test(`${platform}: focused bell uses the selected radius without changing subscriptions`, async t => {
         const { trace, dbPath } = await run(t, platform,
             '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\nАнна 1950-01-07\n'
-                 + (platform === 'wb' ? '/6 5\n/6 10\n' : platform === 'vk' ? '/6 2\n/6 6\n' : '/6 1\n/6 10\n'));
+                  + (platform === 'wb' ? '/6 5\n/6 10\n' : platform === 'vk' ? '/6 2\n/6 6\n' : '/6 1\n/6 10\n'));
         const toasts = trace.filter(row => ['messages.sendMessageEventAnswer', 'answerCallbackQuery'].includes(row.method))
             .map(({ params }) => params.event_data ? JSON.parse(params.event_data).text : params.text);
         assert.deepEqual(toasts, ['2: деды-внуки', '🔔 Экспорт списка событий']);
@@ -547,12 +547,28 @@ for (const platform of Object.keys(platforms)) {
     test(`${platform}: standalone exports distinguish chat scope, focus and full branch`, async t => {
         const focus = platform === 'vk' ? 9 : 8;
         const { trace, dbPath } = await run(t, platform,
-            `-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/gedcom\n/Анна\n>${focus} /gedcom1\n>${focus} /csv\n>${focus} /links\n`);
+            `-Анна 1950-01-07 2020-04-15\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/gedcom\n/Анна\n>${focus} /gedcom1\n>${focus} /csv\n>${focus} /links\n`
+            + '/html2 Анна 1950-01-07\n/pdf2 Анна 1950-01-07\n/epub2 Анна 1950-01-07\n');
+        const filename = row => row.file ?? /filename="([^"]+)"/.exec(row.body ?? '')?.[1];
+        assert.deepEqual(trace.filter(row => row.base64).map(filename).filter(Boolean), [
+            'Древо чата.ged', '1 Анна 1950-01-07.ged', '1 Анна 1950-01-07.csv',
+            `2 Анна 1950-01-07.${platform === 'vk' ? 'zip' : 'html'}`, '2 Анна 1950-01-07.pdf', '2 Анна 1950-01-07.epub',
+        ]);
+        if (platform === 'vk') {
+            const bytes = Buffer.from(trace.find(row => filename(row)?.endsWith('.zip')).base64, 'base64');
+            const from = bytes.indexOf(Buffer.from([80, 75, 3, 4]));
+            const end = bytes.lastIndexOf(Buffer.from([80, 75, 5, 6]));
+            assert.ok(from >= 0 && end > from);
+            const entries = unzipSync(bytes.subarray(from, end + 22));
+            assert.deepEqual(Object.keys(entries), ['2 Анна 1950-01-07.html']);
+            assert.match(Buffer.from(Object.values(entries)[0]).toString(), /<title>2 Анна 1950-01-07<\/title>/);
+        }
         const ged = trace.filter(row => row.base64 && /\.ged(?:"|$)/.test(row.file ?? row.body ?? ''))
             .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
         assert.equal(ged.length, 2);
         assert.match(ged[0], /1 NAME Посторонний/);
         assert.match(ged[1], /1 NAME Анна/);
+        assert.match(ged[1], /1 DEAT\n2 DATE 15 APR 2020/);
         assert.doesNotMatch(ged[1], /1 NAME (?:Посторонний|Вера)/);
         const branch = trace.filter(row => row.base64 && /\.csv(?:"|$)/.test(row.file ?? row.body ?? ''))
             .map(row => Buffer.from(row.base64, 'base64').toString('utf8'));
@@ -632,7 +648,7 @@ for (const platform of Object.keys(platforms)) {
 
     if (platform === 'tg') test('tg: slash by reply keeps every focused export on its card', async t => {
         const { trace } = await run(t, platform,
-            '-Анна 1950-01-07\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/Анна\n>6 /\n'
+            '-Анна 1950-01-07 2020-04-15\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/Анна\n>6 /\n'
             + '/8 1\n/8 1\n/8 6\n/8 2\n/8 3\n/8 7\n/8 8\n/8 9\n/8 10\n/8 1\n/8 1\n/8 5\n/8 6\n/8 10\n');
         const opened = trace.findIndex(row => row.method === 'editMessageText' && row.params.message_id === 8);
         assert.ok(opened >= 0);
@@ -641,6 +657,8 @@ for (const platform of Object.keys(platforms)) {
         const files = taps.filter(row => row.method === 'editMessageMedia');
         const extensions = files.map(row => /\.(?:csv|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
         assert.deepEqual(extensions, ['.ged', '.csv', '.html', '.epub', '.pdf', '.ged']);
+        assert.deepEqual(files.map(row => row.file), extensions.map((ext, i) => `${i === 5 ? 2 : 1} Анна 1950-01-07${ext}`));
+        assert.match(files[0].caption, /2020-04-15/);
         const edits = taps.filter(row => row.method.startsWith('editMessage'));
         assert.ok(edits.every(row => row.params.message_id === 8));
         const [detail, summary] = edits.map(row => row.params.text);
@@ -672,7 +690,7 @@ for (const platform of Object.keys(platforms)) {
     if (platform === 'tg') test('tg: focused long Links attaches the full branch to the card', async t => {
         const root = 'Анна Иванова 1950-01-07';
         const { trace, sent } = await run(t, platform, '/\n/2 2\n/Анна\n/4 2\n', {}, undefined, db => {
-            db.exec("INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0); INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,'P1','Анна Иванова','1950-01-07')");
+            db.exec("INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0); INSERT INTO indi(chat,xref,name,birt_d,deat_d) VALUES(1,'P1','Анна Иванова','1950-01-07','2020-04-15')");
             const person = db.prepare("INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,?,?,'1970-01-07')");
             const link = db.prepare('INSERT INTO links(chat,p,c) VALUES(1,?,?)');
             for (let i = 0; i < 70; i++) {
@@ -688,6 +706,7 @@ for (const platform of Object.keys(platforms)) {
         assert.equal(files.length, 1);
         assert.equal(files[0].params.message_id, sent('1 Анна').message_id);
         assert.equal(files[0].file, `1 ${root}.gedcom`);
+        assert.match(files[0].caption, /2020-04-15/);
         assert.match(files[0].caption, /✂️$/);
         assert.ok(files[0].caption.length <= 1024);
         assert.match(Buffer.from(files[0].base64, 'base64').toString(), /Ребёнок 69/);

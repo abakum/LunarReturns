@@ -997,7 +997,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             try {
                 const caption = await lease.step('public_head');
                 const result = await lease.step(format);
-                const [name, bytes] = Array.isArray(result) ? result : [undefined, result];
+                const [name, bytes] = Array.isArray(result) ? result
+                    : [await lease.step('filename_base') + (format === 'gedcom' ? '.ged' : '.pdf'), result];
                 return { caption, name, bytes: typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes, type: mime[format] };
             } catch (err) {
                 if (signal.aborted) throw new BotApiError('message to edit not found', 400);
@@ -1052,16 +1053,16 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
             finally { lease.release(); }
         };
-        const buildCsv = async (chat, key, head, settings, fileSignal, progress) => {
+        const buildCsv = async (chat, key, head, settings, fileSignal, progress, radius) => {
             const signal = fileSignal || exportWork?.signal || state.pollSignal || new AbortController().signal;
             const heroKey = typeof key === 'string' ? key : key?.heroKey ?? null, heroXref = key?.xref ?? key?.familyXref;
-            const lease = await openExport(chat, settings, { head, heroKey, heroXref, publicExport: true }, signal,
+            const lease = await openExport(chat, settings, { head: key ? head : 'Древо чата', heroKey, heroXref, radius, publicExport: true }, signal,
                 progress ?? (() => exportWork?.progress.show()));
             try {
                 const csv = await lease.step('csv', key?.familyXref ? { familyXref: key.familyXref } : heroXref ? { xref: heroXref } : heroKey || undefined);
                 if (!csv) return null;
                 const title = key ? await lease.step('public_head') : 'Древо чата';
-                return { content: '\uFEFF' + csv, name: fileBaseOf(title) + '.ged.csv', type: 'text/csv', title };
+                return { content: '\uFEFF' + csv, name: await lease.step('filename_base') + '.ged.csv', type: 'text/csv', title };
             } finally { lease.release(); }
         };
         const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv,
