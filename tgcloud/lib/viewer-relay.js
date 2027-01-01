@@ -201,7 +201,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
     if (viewer.stage === 'publish-gedcom') {
         const bytes = new TextEncoder().encode(await restoreGedcom());
         if (bytes.length > cloudHtmlLimit) throw limitError(format, 'gedcom_units');
-        return { viewer: { ...viewer, stage: 'annotations' }, intermediate: { bytes, name: fileBaseOf(viewer.publicHead) + '.ged',
+        return { viewer: { ...viewer, stage: viewer.model ? 'annotations' : 'model' }, intermediate: { bytes, name: fileBaseOf(viewer.publicHead) + '.ged',
             type: 'text/plain', caption: viewer.publicHead } };
     }
     if (viewer.stage === 'select' || viewer.stage === 'model' && !viewer.selection) {
@@ -219,14 +219,15 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const position = viewer.gedcomPosition ?? (viewer.lines === 0 ? { record: 0, line: 0 } : undefined);
         const result = await checkpoint('gedcom', () => appendExportRecords({ key, cursor: viewer.lines,
             records: focusedViewerGedcomRecords(chatId, input, viewer.settings, source, deadline - 500, format, undefined, position?.record),
-            deadline, stage: 'export.viewer.gedcom', beforeWrite: check, owner, journal, maxLines: 2048, position,
+            deadline, stage: 'export.viewer.gedcom', beforeWrite: check, owner, journal, maxLines: viewer.postRelay ? 4096 : 2048, position,
             writePart: async ({ seq, content }) => {
                 units += content.length + 1;
                 if (units > artifactLimit) throw limitError(format, 'gedcom_units');
                 await write(key, 'viewer-gedcom', seq, [content]);
                 return { rowsAffected: 1 };
             } }));
-        return { viewer: { ...viewer, stage: result.done ? 'model' : 'gedcom', lines: result.cursor, gedcomUnits: units,
+        const stage = result.done ? (viewer.postRelay ? 'publish-gedcom' : 'model') : 'gedcom';
+        return { viewer: { ...viewer, stage, lines: result.cursor, gedcomUnits: units,
             gedcomPosition: result.done ? undefined : result.position } };
     }
     if (viewer.stage === 'model') {
@@ -253,7 +254,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         });
         const next = { format, stage: 'render', lines: viewer.lines, model: await store('viewer-model', model.model),
             ...(model.epubMeta && { epubMeta: await store('viewer-epub-meta', model.epubMeta), epubTime: Date.now(), epubId: Math.random().toString(36).slice(2) }) };
-        return { viewer: batches ? { ...viewer, ...next, stage: viewer.postRelay ? 'publish-gedcom' : 'annotations',
+        return { viewer: batches ? { ...viewer, ...next, stage: viewer.postRelay && !viewer.gedFile ? 'publish-gedcom' : 'annotations',
             annotationCursor: 0, annotationBlocks: 0, annotationUnits: 0 } : next };
     }
     if (viewer.stage === 'annotations') {

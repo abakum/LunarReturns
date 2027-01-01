@@ -699,6 +699,9 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         assert.deepEqual(panel.reply_parameters, { message_id: update.message.message_id, allow_sending_without_reply: true });
         assert.equal(panel.message_thread_id, 42);
         assert.deepEqual(fetches, expected.includes('epub') || ['download', 'cancel'].includes(fail) ? ['ged', 'html'] : ['ged']);
+        const stages = logs.slice(logStart).filter(line => /^Telegram local: c(?:html|epub) /.test(line)).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+        const gedSent = stages.findIndex(entry => entry.stage === 'sent' && entry.phase === 'publish-gedcom');
+        assert.ok(gedSent >= 0 && stages.findIndex(entry => entry.stage === 'start' && entry.phase === 'model') > gedSent);
         const data = text => JSON.parse(text.match(/<script id="tree-data"[^>]*>(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]);
         const html = data(strFromU8(uploaded.get('html')));
         assert.equal(html.gedcom, strFromU8(uploaded.get('ged')));
@@ -708,7 +711,6 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
             assert.equal(strFromU8(epub.mimetype), 'application/epub+zip');
             const xhtml = strFromU8(epub[Object.keys(epub).find(key => key.endsWith('.xhtml') && key !== 'EPUB/nav.xhtml')]);
             assert.deepEqual(data(xhtml), html);
-            const stages = logs.slice(logStart).filter(line => line.startsWith('Telegram local: cepub ')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
             const htmlSent = stages.findIndex(entry => entry.stage === 'sent' && entry.phase === 'publish');
             assert.ok(htmlSent >= 0);
             assert.ok(!stages.slice(htmlSent + 1).some(entry => /^export\.viewer\.(snapshot|read\.|annotations)/.test(entry.stage)));

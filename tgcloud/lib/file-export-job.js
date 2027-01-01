@@ -232,9 +232,12 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     const dotsLimit = 30;
     const head = state.focus?.head ?? (state.focus && focusHead(state.focus.pkey, state.focus.radius));
     const sourceMedia = Boolean(message.document || message.photo);
-    const headLimit = (sourceMedia ? captionLimit : 4096) - icon.length - dotsLimit - 1;
-    const progressHead = head?.length > headLimit ? head.slice(0, headLimit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : head;
-    const label = progressHead ? `${progressHead}\n${icon}` : icon;
+    const progressLabel = (title, limit) => {
+        const room = limit - icon.length - dotsLimit - 1;
+        const shown = title?.length > room ? title.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : title;
+        return shown ? `${shown}\n${icon}` : icon;
+    };
+    const label = progressLabel(head, sourceMedia ? captionLimit : 4096);
     const check = async () => {
         guardGedcom(deadline);
         await refresh();
@@ -246,8 +249,8 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         try {
             const args = { ...target(source), reply_markup: sourceMarkup };
             const sent = probe ? await api.editMessageReplyMarkup(args)
-                : sourceMedia ? await api.editMessageCaption({ ...args, caption: text,
-                    caption_entities: entities, ...(message.photo && { show_caption_above_media: true }) })
+                : sourceMedia || state.relayAttachment ? await api.editMessageCaption({ ...args, caption: text,
+                    caption_entities: entities, ...(message.photo && !state.relayAttachment && { show_caption_above_media: true }) })
                 : await api.editMessageText({ ...args, text, entities });
             if (sent !== true && sent?.message_id !== source) throw new Error('Unconfirmed source edit');
             return sent;
@@ -257,11 +260,13 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     };
     const showOrigin = async () => {
         const now = Date.now();
-        if (state.relayAttachment || state.separate || now - (state.lastDot ?? -Infinity) < 5000 || deadline - now < 500) return;
+        if (state.separate || state.relayAttachment && state.dots >= dotsLimit || now - (state.lastDot ?? -Infinity) < 5000
+            || deadline - now < (state.relayAttachment ? 1800 : 500)) return;
         const dots = Math.min(dotsLimit, (state.dots ?? -1) + 1);
         if (!await save(s => !s.stopping && { ...s, dots, lastDot: now })) return;
-        try { await editSource(label + '.'.repeat(dots)); }
+        try { await editSource((state.relayAttachment ? state.relayLabel ?? icon : label) + '.'.repeat(dots)); }
         catch (error) {
+            if (state.relayAttachment) { journal.error('export.viewer.relay.progress', error); return; }
             if (!editUnavailable(error) || !await save(s => !s.stopping && { ...s, separate: true })) throw error;
         }
     };
@@ -356,14 +361,14 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             ? { text: prefix + command, entities: [{ type: 'bot_command', offset: prefix.length, length: command.length }] }
             : { text }) }).catch(() => api.editMessageReplyMarkup({ ...target(panel), reply_markup: emptyButtons }).catch(() => {}));
     };
-    const enqueue = async (phase, delay, retryIndex, viewer, relayAttachment) => {
+    const enqueue = async (phase, delay, retryIndex, viewer, relayTransition) => {
         const retryAt = delay ? Date.now() + delay * 1000 : undefined;
         const started = Date.now();
         for (;;) {
             await refresh();
             if (state.stopping) return;
             if (viewer || state.postRelay) guardGedcom(deadline);
-            const transition = relayAttachment && { relayAttachment, files: { '0': { panel: source, phase: 'panel' } } };
+            const transition = relayTransition && { ...relayTransition, files: { '0': { panel: source, phase: 'panel' } } };
             if (!await nextExport(row, { ...state, phase, retryIndex, ...(viewer && { viewer }), ...transition }, retryAt)) continue;
             handedOff = true;
             await tasks.enqueue(task, { chatId, id, step: step + 1, attempt }, delay ? { delay } : undefined);
@@ -384,8 +389,10 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     };
     const publishRelay = async ({ name, type, caption, bytes }, continuation, stage) => {
         await check();
+        const relayLabel = continuation && progressLabel(state.focus ? caption : undefined, captionLimit);
         const prepared = { type: 'document', media: new InputFile(bytes, name, { type }),
-            ...(caption !== undefined && { caption: telegramCaption(caption) }) };
+            ...(continuation ? { caption: relayLabel + '.'.repeat(state.dots ?? 0) }
+                : caption !== undefined && { caption: telegramCaption(caption) }) };
         const started = Date.now();
         await journal.checkpoint(`export.viewer.relay.upload stage=${stage} bytes=${bytes.length}`);
         await check();
@@ -414,7 +421,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         }
         const attachment = { id: sent.document.file_id, size: bytes.length };
         const next = { ...continuation, ...(stage === 'gedcom' ? { gedFile: attachment } : { htmlFile: attachment }) };
-        await enqueue('viewer', undefined, undefined, next, stage);
+        await enqueue('viewer', undefined, undefined, next, { relayAttachment: stage, relayLabel });
     };
     const dropRelayBuffers = async (stage) => {
         await check();
@@ -681,7 +688,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             if (!viewer || state.files['0']?.phase !== 'panel') return;
             const progress = async () => { await check(); await point('0', state.files['0']); await check(); };
             try {
-                if (state.relayAttachment || viewer.format === 'epub' && ['annotations', 'render', 'pack'].includes(viewer.stage)) await check();
+                if (viewer.format === 'epub' && ['annotations', 'render', 'pack'].includes(viewer.stage) && !state.relayAttachment) await check();
                 else await progress();
                 if (viewer.gedFile && viewer.stage === 'annotations' && !viewer.annotationCursor) await dropRelayBuffers('gedcom');
                 if (viewer.htmlFile && viewer.stage === 'render' && !viewer.renderCursor) await dropRelayBuffers('html');

@@ -178,7 +178,7 @@ if (process.argv[2] === '--run-bundle') {
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
         let pageCap = 16;
         let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, yieldRender = false, clockOffset = 0, beforePart, lateRows;
-        let epubBudget, budgetClock, downloadDelay = 0;
+        let epubBudget, budgetClock, downloadDelay = 0, failModel = false;
         const publishedIds = new Map();
         const submit = async (text, reply) => {
             const id = ++serial;
@@ -226,6 +226,7 @@ if (process.argv[2] === '--run-bundle') {
             return rows;
         };
         db.run = async (sql, args) => {
+            if (failModel && args?.[':partKind'] === 'viewer-model') throw new Error('Model write failed');
             if (/^INSERT INTO ged_export_part\b/.test(sql))
                 assert.ok(new TextEncoder().encode(JSON.stringify(args)).length <= 480 * 1024);
             const hook = /^INSERT INTO ged_export_part\b/.test(sql) && beforePart;
@@ -288,7 +289,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(report.unexpectedReads, [], 'The viewer phase only reads the tree through its snapshot cursor');
             report.ms = performance.now() - started;
             report.next = await stateOf(input);
-            if (state.viewer?.stage === 'model' && ['publish-gedcom', 'annotations', 'render'].includes(report.next.viewer?.stage)) {
+            if (state.viewer?.stage === 'model' && ['annotations', 'render'].includes(report.next.viewer?.stage)) {
                 const parts = await partsOf(input);
                 const model = JSON.parse(parts.filter(part => part.kind === 'viewer-model').sort((a, b) => a.seq - b.seq).map(p => p.content).join(''));
                 assert.ok(!Object.hasOwn(model, 'gedcom'), 'The model stores no copy of the GEDCOM');
@@ -297,6 +298,10 @@ if (process.argv[2] === '--run-bundle') {
                     assert.ok(!parts.some(part => part.kind === 'viewer-gedcom'));
                     assert.match(report.log, /gedcomUnits=0 /);
                 } else {
+                    if (state.postRelay) {
+                        assert.equal(state.relayAttachment, 'gedcom');
+                        assert.ok(attachments.has(state.viewer.gedFile.id), 'The GEDCOM is already published when model starts');
+                    }
                     assert.ok(parts.some(part => part.kind === 'viewer-gedcom'));
                     assert.equal(report.next.viewer.lines, state.viewer.lines);
                     assert.match(report.log, /gedcomUnits=[1-9]\d* /);
@@ -798,6 +803,11 @@ if (process.argv[2] === '--run-bundle') {
             const chain = uploads().slice(count);
             assert.deepEqual(chain.map(({ params }) => params.media.media.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
             assert.ok(chain.every(({ params }) => params.message_id === origin.message_id));
+            for (const { params } of chain.slice(0, -1)) {
+                assert.match(params.media.caption, /^2 Фёдор 1964-\n📖⏳\.+$/);
+                assert.doesNotMatch(params.media.caption, /PrivateBirthday|1964-04-12/);
+            }
+            assert.doesNotMatch(chain.at(-1).params.media.caption, /⏳/);
             const downloaded = apiCalls('getFileContent').slice(downloadStart).map(call => call.params);
             assert.deepEqual([...new Set(downloaded)], chain.slice(0, 2).map(({ params }) => publishedIds.get(params)));
             const downloadSteps = reports.filter(report => report.log.includes('export.viewer.relay.download.done'));
@@ -901,6 +911,24 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(panels.get(target.message_id).document.filename.split('.').at(-1), stage === 'render' ? 'ged' : 'html');
                 await assertClean();
             }
+
+            const failed = await card(person);
+            await tap(failed, '📖');
+            const publishing = await reach(report => report.next.viewer?.stage === 'publish-gedcom');
+            assert.equal(panels.get(failed.message_id).document, undefined);
+            const published = await next();
+            assert.equal(published.next.viewer.stage, 'model');
+            const gedcom = panels.get(failed.message_id).document;
+            assert.match(gedcom.filename, /\.ged$/);
+            const downloadsBefore = apiCalls('getFileContent').length;
+            failModel = true;
+            try { await drain(); }
+            finally { failModel = false; }
+            assert.equal(await settle(publishing.input), 'failed');
+            assert.equal(panels.get(failed.message_id).document, gedcom);
+            assert.equal(apiCalls('getFileContent').length, downloadsBefore);
+            assert.match(apiCalls('sendMessage').at(-1).params.text, /Этап: model/);
+            await assertClean();
         });
         console.log('viewer-relay-ms ' + JSON.stringify(snapshots));
     } else if (jubileeCards) {
@@ -1153,6 +1181,16 @@ if (process.argv[2] === '--run-bundle') {
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
         let serial = 100, hook, corruptDownload, loseAck;
+        let gedcomStepInBudget;
+        const runSql = db.run.bind(db);
+        db.run = async (sql, args) => {
+            if (args?.[':partKind'] !== 'viewer-gedcom') return runSql(sql, args);
+            assert.ok(new TextEncoder().encode(args[':partContent']).length <= 65536);
+            assert.ok(new TextEncoder().encode(JSON.stringify(args)).length <= 480 * 1024);
+            const result = await runSql(sql, args);
+            gedcomStepInBudget?.();
+            return result;
+        };
         const attachments = new Map();
         const open = async () => {
             await post({ text: '/', message_thread_id: 42 });
@@ -1243,7 +1281,20 @@ if (process.argv[2] === '--run-bundle') {
                 const start = count('sendMessage');
                 const fromCall = calls.length;
                 await click(sourcePanel, 'export:' + format);
-                await drain();
+                if (format === 'html' || format === 'epub') {
+                    const now = Date.now;
+                    let waitMs = 0, mediaCount = count('editMessageMedia');
+                    Date.now = () => now() + waitMs;
+                    try {
+                        while (pendingTasks.length) {
+                            await next();
+                            if (count('editMessageMedia') !== mediaCount) {
+                                mediaCount = count('editMessageMedia');
+                                waitMs += 5100;
+                            }
+                        }
+                    } finally { Date.now = now; }
+                } else await drain();
                 assert.equal(last('editMessageMedia').message_id, source);
                 assert.equal(sourcePanel.document.filename, 'Древо чата' + ext, `${format}: ${sourcePanel.caption ?? sourcePanel.text}`);
                 assert.ok(sourcePanel.document.bytes.length);
@@ -1251,9 +1302,23 @@ if (process.argv[2] === '--run-bundle') {
                 assert.equal(count('sendMessage'), start);
                 assert.equal(count('sendDocument'), 0);
                 if (format === 'html' || format === 'epub') {
-                    const edits = calls.slice(fromCall).filter(call => call.method === 'editMessageMedia');
+                    const trace = calls.slice(fromCall);
+                    const edits = trace.filter(call => call.method === 'editMessageMedia');
                     assert.deepEqual(edits.map(call => call.params.media.media.filename.split('.').at(-1)),
                         format === 'html' ? ['ged', 'html'] : ['ged', 'html', 'epub']);
+                    const icon = format === 'html' ? '🌐' : '📖';
+                    for (const [i, edit] of edits.slice(0, -1).entries()) {
+                        const at = trace.indexOf(edit);
+                        const previous = trace.slice(0, at).findLast(call => call.method === 'editMessageCaption' || call.method === 'editMessageText');
+                        const caption = edit.params.media.caption;
+                        assert.equal(caption, previous.params.caption ?? previous.params.text, 'Keep the same progress when swapping the attachment');
+                        assert.ok(caption.startsWith(icon + '⏳.'));
+                        const tick = trace.slice(at + 1, trace.indexOf(edits[i + 1])).find(call => call.method === 'editMessageCaption');
+                        assert.equal(tick?.params.caption, caption + '.', 'Advance dots on the intermediate attachment');
+                        assert.equal(tick.params.message_id, source);
+                        assert.deepEqual(tick.params.reply_markup, originalMarkup);
+                    }
+                    assert.equal(edits.at(-1).params.media.caption, 'Древо чата');
                     for (const { params } of edits) {
                         assert.equal(params.message_id, source);
                         assert.deepEqual(params.reply_markup, originalMarkup);
@@ -1460,7 +1525,9 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(tree.gedcom, /Персона 1800 /);
             assert.match(tree.gedcom, /annotation text/);
             assert.match(tree.gedcom, /1 CHIL @L94@/);
-            assert.match((await db.select().from(runtimeJournal).get()).content, /export\.viewer\.render\.stream/);
+            const largeLog = (await db.select().from(runtimeJournal).get()).content;
+            assert.match(largeLog, /export\.viewer\.gedcom\.yield from=0 cursor=4096\b/);
+            assert.match(largeLog, /export\.viewer\.render\.stream/);
             const uploadsAfterHtml = count('editMessageMedia');
             for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
             assert.equal(await db.$count(gedExportPart), 0);
@@ -1469,7 +1536,22 @@ if (process.argv[2] === '--run-bundle') {
             const largeEpub = panels.get(await open());
             const largeStart = calls.length;
             await click(largeEpub, 'export:epub');
-            await drain();
+            let cutoffForced = false;
+            while (pendingTasks.length) {
+                const started = clock();
+                gedcomStepInBudget = () => {
+                    if (cutoffForced) return;
+                    cutoffForced = true;
+                    Date.now = () => started + 8550;
+                };
+                try { await next(); }
+                finally { Date.now = clock; gedcomStepInBudget = undefined; }
+            }
+            assert.ok(cutoffForced);
+            const relayLog = (await db.select().from(runtimeJournal).get()).content.split('format=epub').at(-1);
+            const earlyCursor = Number(/export\.viewer\.gedcom\.yield from=0 cursor=(\d+)/.exec(relayLog)?.[1]);
+            assert.ok(earlyCursor > 0 && earlyCursor < 4096);
+            assert.match(relayLog, new RegExp(`export\\.viewer\\.gedcom\\.yield from=${earlyCursor} cursor=${earlyCursor + 4096}\\b`));
             const largeEdits = calls.slice(largeStart).filter(call => call.method === 'editMessageMedia').map(({ params }) => params.media.media);
             assert.deepEqual(largeEdits.map(file => file.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
             assert.ok(largeEdits[1].bytes.length > 4 * 1024 * 1024);

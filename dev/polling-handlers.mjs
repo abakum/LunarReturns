@@ -548,8 +548,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     if (result.intermediate) {
                         viewer.gedFile = await upload(result.intermediate, stepSignal, true);
                         record('sent', { step, phase, bytes: viewer.gedFile.size, ms: Math.round(performance.now() - start) });
-                        await state.isolated(() => state.connection.prepare("DELETE FROM lr_chtml_block WHERE job_key=? AND kind='viewer-gedcom'").run(key));
                     }
+                    if (viewer.gedFile && viewer.stage === 'annotations' && (phase === 'model' || phase === 'publish-gedcom'))
+                        await state.isolated(() => state.connection.prepare("DELETE FROM lr_chtml_block WHERE job_key=? AND kind='viewer-gedcom'").run(key));
                     await persist(step + 1, postRelay ? deadline : undefined);
                 }
             });
