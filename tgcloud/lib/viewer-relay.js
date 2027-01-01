@@ -219,7 +219,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const position = viewer.gedcomPosition ?? (viewer.lines === 0 ? { record: 0, line: 0 } : undefined);
         const result = await checkpoint('gedcom', () => appendExportRecords({ key, cursor: viewer.lines,
             records: focusedViewerGedcomRecords(chatId, input, viewer.settings, source, deadline - 500, format, undefined, position?.record),
-            deadline, stage: 'export.viewer.gedcom', beforeWrite: check, owner, journal, maxLines: viewer.postRelay ? 4096 : 2048, position,
+            deadline, stage: 'export.viewer.gedcom', beforeWrite: check, owner, journal, maxLines: viewer.postRelay ? 8192 : 2048, position,
             writePart: async ({ seq, content }) => {
                 units += content.length + 1;
                 if (units > artifactLimit) throw limitError(format, 'gedcom_units');

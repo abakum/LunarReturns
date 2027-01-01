@@ -1526,7 +1526,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.match(tree.gedcom, /annotation text/);
             assert.match(tree.gedcom, /1 CHIL @L94@/);
             const largeLog = (await db.select().from(runtimeJournal).get()).content;
-            assert.match(largeLog, /export\.viewer\.gedcom\.yield from=0 cursor=4096\b/);
+            assert.match(largeLog, /export\.viewer\.gedcom\.yield from=0 cursor=8192\b/);
             assert.match(largeLog, /export\.viewer\.render\.stream/);
             const uploadsAfterHtml = count('editMessageMedia');
             for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
@@ -1550,8 +1550,8 @@ if (process.argv[2] === '--run-bundle') {
             assert.ok(cutoffForced);
             const relayLog = (await db.select().from(runtimeJournal).get()).content.split('format=epub').at(-1);
             const earlyCursor = Number(/export\.viewer\.gedcom\.yield from=0 cursor=(\d+)/.exec(relayLog)?.[1]);
-            assert.ok(earlyCursor > 0 && earlyCursor < 4096);
-            assert.match(relayLog, new RegExp(`export\\.viewer\\.gedcom\\.yield from=${earlyCursor} cursor=${earlyCursor + 4096}\\b`));
+            assert.ok(earlyCursor > 0 && earlyCursor < 8192);
+            assert.match(relayLog, new RegExp(`export\\.viewer\\.gedcom\\.yield from=${earlyCursor} cursor=${earlyCursor + 8192}\\b`));
             const largeEdits = calls.slice(largeStart).filter(call => call.method === 'editMessageMedia').map(({ params }) => params.media.media);
             assert.deepEqual(largeEdits.map(file => file.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
             assert.ok(largeEdits[1].bytes.length > 4 * 1024 * 1024);
