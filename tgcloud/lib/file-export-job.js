@@ -17,7 +17,7 @@ import { streamBell } from './event-stream.js';
 import { addressedEvents, eventAt, eventForFocusCard, familyFocusSelection, focusBell, focusSelection } from './cloud-focus.js';
 import { importBlocksEdit } from './import-task-state.js';
 import { telegramCaption } from './text.cjs';
-import { advanceViewer } from './viewer-relay.js';
+import { advanceViewer, viewerRelayInput } from './viewer-relay.js';
 
 const busy = 'Древо чата занято. Повторите после завершения операции.';
 const exportLimitMessage = error => error.message === CHART_LIMIT_MESSAGE || /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) ? error.message
@@ -60,8 +60,9 @@ export async function queueFileExport(kind, source, format, journal, answer, { o
     const onBusy = () => answer ? answer(busy) : api.sendMessage({ ...target, text: busy });
     const id = kind === 'callback' ? 'c' + (source.id.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-32) || Date.now().toString(36))
         : 'm' + message.message_id.toString(36);
+    const postRelay = origin && /^(?:foc:)?export:(?:html|epub)$/.test(source.data) ? format : undefined;
     let row = await createExport(chatId, id, { status: 'files', user: source.from?.id, threadId: message.message_thread_id,
-        source: message.message_id, kind, format, payload: payloadOf(kind, source, format, origin), files: {}, ...(origin && { origin }) });
+        source: message.message_id, kind, format, postRelay, payload: payloadOf(kind, source, format, origin), files: {}, ...(origin && { origin }) });
     if (!row) { journal.step('export.files.busy gate'); return onBusy(); }
     const state = exportState(row);
     journal.step(`tree.RO.set operation=export-files id=${id}`);
@@ -116,6 +117,11 @@ async function closeOrigin(cq, answer, journal, verified) {
             if ((row = await changeExport(row, { ...state, stopping: true }))) break;
         }
         await answer(row ? 'Экспорт отменён' : 'Закрываю');
+        if (row && state.postRelay && (state.relayAttachment || state.payload.message.document || state.payload.message.photo
+            || state.files['0']?.phase === 'publishing')) {
+            if (state.lifecycle === 'queued') await finishExport(row, journal, 'cancelled');
+            return true;
+        }
         if (row && state.replacement) {
             // Fence the replacement too if the worker releases its lease during close.
             const replacement = await acquireSourcePanel(chat.id, state.replacement, cq.id, true, panel);
@@ -251,7 +257,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
     };
     const showOrigin = async () => {
         const now = Date.now();
-        if (state.separate || now - (state.lastDot ?? -Infinity) < 5000 || deadline - now < 500) return;
+        if (state.relayAttachment || state.separate || now - (state.lastDot ?? -Infinity) < 5000 || deadline - now < 500) return;
         const dots = Math.min(dotsLimit, (state.dots ?? -1) + 1);
         if (!await save(s => !s.stopping && { ...s, dots, lastDot: now })) return;
         try { await editSource(label + '.'.repeat(dots)); }
@@ -350,19 +356,73 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             ? { text: prefix + command, entities: [{ type: 'bot_command', offset: prefix.length, length: command.length }] }
             : { text }) }).catch(() => api.editMessageReplyMarkup({ ...target(panel), reply_markup: emptyButtons }).catch(() => {}));
     };
-    const enqueue = async (phase, delay, retryIndex, viewer) => {
+    const enqueue = async (phase, delay, retryIndex, viewer, relayAttachment) => {
         const retryAt = delay ? Date.now() + delay * 1000 : undefined;
         const started = Date.now();
         for (;;) {
             await refresh();
             if (state.stopping) return;
-            if (viewer) guardGedcom(deadline);
-            if (!await nextExport(row, { ...state, phase, retryIndex, ...(viewer && { viewer }) }, retryAt)) continue;
+            if (viewer || state.postRelay) guardGedcom(deadline);
+            const transition = relayAttachment && { relayAttachment, files: { '0': { panel: source, phase: 'panel' } } };
+            if (!await nextExport(row, { ...state, phase, retryIndex, ...(viewer && { viewer }), ...transition }, retryAt)) continue;
             handedOff = true;
             await tasks.enqueue(task, { chatId, id, step: step + 1, attempt }, delay ? { delay } : undefined);
             if (viewer) journal.step(`export.viewer.handoff stage=${viewer.stage} ms=${Date.now() - started} remainingMs=${deadline - Date.now()}`);
             return;
         }
+    };
+    const failRelay = async (error, stage) => {
+        journal.error(`export.viewer.relay.${stage}`, error);
+        if (handedOff) return;
+        await save(s => {
+            if (s.stopping) return null;
+            const uncertain = s.files['0']?.phase === 'publishing' && ambiguousExportPublication(error);
+            return { ...s, relayError: missingWorkMessage(error) ? 'Пост выгрузки недоступен.'
+                : exportLimitMessage(error) ?? (error instanceof GedcomDeadline ? 'Истёк бюджет шага выгрузки.' : 'Не удалось завершить выгрузку.'),
+                relayStage: stage, files: { '0': { panel: source, phase: uncertain ? 'unconfirmed' : 'failed' } } };
+        });
+    };
+    const publishRelay = async ({ name, type, caption, bytes }, continuation, stage) => {
+        await check();
+        const prepared = { type: 'document', media: new InputFile(bytes, name, { type }),
+            ...(caption !== undefined && { caption: telegramCaption(caption) }) };
+        const started = Date.now();
+        await journal.checkpoint(`export.viewer.relay.upload stage=${stage} bytes=${bytes.length}`);
+        await check();
+        if (!await patchFile('0', { phase: 'publishing' }, stage === 'gedcom' ? 'panel' : 'ready')) return;
+        let sent;
+        try {
+            await check();
+            sent = await api.editMessageMedia({ ...target(source), reply_markup: sourceMarkup, media: prepared });
+            const document = sent?.document;
+            if (sent?.message_id !== source || typeof document?.file_id !== 'string' || !document.file_id.trim()
+                || document.file_size != null && document.file_size !== bytes.length) throw new Error('Unconfirmed relay document edit');
+            checkFilename('editMessageMedia', name, sent);
+        } catch (error) {
+            const retry = (state.files['0'].relayTries ?? 0) < 2 && exportPublicationRetryAt(error);
+            if (retry && await patchFile('0', { phase: stage === 'gedcom' ? 'panel' : 'ready',
+                relayTries: (state.files['0'].relayTries ?? 0) + 1 }, 'publishing')) {
+                await enqueue(state.phase, Math.ceil((retry - Date.now()) / 1000));
+                return;
+            }
+            throw error;
+        }
+        journal.step(`export.viewer.relay.sent stage=${stage} bytes=${bytes.length} ms=${Date.now() - started}`);
+        if (!continuation) {
+            await save(s => !s.stopping && { ...s, files: { '0': { ...s.files['0'], phase: 'done', confirmed: true } } });
+            return;
+        }
+        const attachment = { id: sent.document.file_id, size: bytes.length };
+        const next = { ...continuation, ...(stage === 'gedcom' ? { gedFile: attachment } : { htmlFile: attachment }) };
+        await enqueue('viewer', undefined, undefined, next, stage);
+    };
+    const dropRelayBuffers = async (stage) => {
+        await check();
+        const ownership = exportSqlOwner(row);
+        await db.run(`DELETE FROM ged_export_part WHERE ${stage === 'gedcom' ? "job_key=:input AND kind='viewer-gedcom'"
+            : "(job_key=:input AND kind<>'viewer-epub-meta' OR job_key=:output)"} AND ${ownership.sql}`,
+        { ':input': key(state, 'viewer-input'), ...(stage === 'html' && { ':output': key(state, '0') }), ...ownership.args });
+        await check();
     };
     const point = async (index, file) => {
         if (origin) return showOrigin();
@@ -389,7 +449,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             const current = await readExportGate(chatId, id);
             const last = exportState(current);
             if (!ownsExport(last, id, step, attempt, 'running') || current.expires <= Date.now()) return;
-            const status = last.stopping || last.phase === 'viewer' && last.files['0']?.phase === 'cancelled' ? 'cancelled' : failed || origin && (last.textPublication === 'failed'
+            const status = last.stopping || last.phase === 'viewer' && last.files['0']?.phase === 'cancelled' ? 'cancelled' : failed || last.relayError || origin && (last.textPublication === 'failed'
                 || Object.values(last.files).some(file => file.phase === 'failed')) ? 'failed' : 'done';
             if (await finishExport(current, journal, status, { deadline, text: failed && !last.stopping ? 'Не удалось завершить выгрузку.' : undefined })) return;
         }
@@ -400,6 +460,16 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         await journal.checkpoint(`export.files id=${id} step=${step} phase=${state.phase ?? 'build'}`);
         if (state.stopping) return;
         if (state.phase === 'publish') {
+            if (state.postRelay) {
+                const file = state.files['0'];
+                if (file?.phase !== 'ready') return;
+                const stage = state.viewer.format;
+                try {
+                    const bytes = await viewerOutput(db, key(state, stage === 'epub' ? 'relay-epub' : '0'), file.size, check);
+                    await publishRelay({ ...file, bytes }, state.viewer.continuation, stage);
+                } catch (error) { await failRelay(error, stage); }
+                return;
+            }
             const index = state.retryIndex ?? Object.keys(state.files).find(i => state.files[i].phase === 'ready');
             const file = state.files[index];
             if (!file || file.phase !== 'ready') {
@@ -601,7 +671,7 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         const startViewer = async (format, input) => {
             await publishAttachment(chatId, { message_id: message.message_id, allow_sending_without_reply: true }, format, async () => {
                 const settings = await getSettings(chatId);
-                if (await save(s => !s.stopping && { ...s, viewer: { format, input, settings, stage: 'read' } }))
+                if (await save(s => !s.stopping && { ...s, viewer: { format: s.postRelay ? 'html' : format, input, settings, stage: 'read', postRelay: s.postRelay } }))
                     await enqueue('viewer');
                 return [];
             });
@@ -611,19 +681,38 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
             if (!viewer || state.files['0']?.phase !== 'panel') return;
             const progress = async () => { await check(); await point('0', state.files['0']); await check(); };
             try {
-                if (viewer.format === 'epub' && ['annotations', 'render', 'pack'].includes(viewer.stage)) await check();
+                if (state.relayAttachment || viewer.format === 'epub' && ['annotations', 'render', 'pack'].includes(viewer.stage)) await check();
                 else await progress();
-                const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'), outputKey: key(state, '0'),
-                    check, progress, owner: () => exportSqlOwner(row) });
-                if (result.viewer) {
-                    if (viewer.format === 'epub') await enqueue('viewer', undefined, undefined, result.viewer);
+                if (viewer.gedFile && viewer.stage === 'annotations' && !viewer.annotationCursor) await dropRelayBuffers('gedcom');
+                if (viewer.htmlFile && viewer.stage === 'render' && !viewer.renderCursor) await dropRelayBuffers('html');
+                const input = state.postRelay && viewerRelayInput(viewer);
+                let inputBytes;
+                if (input) {
+                    const started = Date.now();
+                    await journal.checkpoint(`export.viewer.relay.download stage=${viewer.format} bytes=${input.size}`);
+                    await check();
+                    inputBytes = await api.getFileContent(input.id);
+                    await check();
+                    if (!(inputBytes instanceof Uint8Array) || inputBytes.length !== input.size) throw new Error('Invalid relay attachment size');
+                    journal.step(`export.viewer.relay.download.done stage=${viewer.format} bytes=${inputBytes.length} ms=${Date.now() - started}`);
+                }
+                const result = await advanceViewer(chatId, viewer, { deadline, journal, key: key(state, 'viewer-input'),
+                    outputKey: key(state, state.postRelay && viewer.format === 'epub' ? 'relay-epub' : '0'),
+                    check, progress, owner: () => exportSqlOwner(row), inputBytes });
+                if (result.intermediate) await publishRelay(result.intermediate, result.viewer, 'gedcom');
+                else if (result.viewer) {
+                    if (state.postRelay || viewer.format === 'epub') await enqueue('viewer', undefined, undefined, result.viewer);
                     else if (await save(s => !s.stopping && { ...s, viewer: result.viewer })) await enqueue('viewer');
                 } else {
                     const { name, type, size, caption } = result.document;
-                    if (await patchFile('0', { name, type, size, caption: telegramCaption(caption), phase: 'ready' }, 'panel'))
+                    if (state.postRelay) {
+                        if (await save(s => !s.stopping && { ...s, viewer: { format: viewer.format, continuation: result.continuation },
+                            files: { '0': { panel: source, name, type, size, caption, phase: 'ready' } } })) await enqueue('publish');
+                    } else if (await patchFile('0', { name, type, size, caption: telegramCaption(caption), phase: 'ready' }, 'panel'))
                         await schedulePublish();
                 }
             } catch (error) {
+                if (state.postRelay) { await failRelay(error, viewer.stage); return; }
                 if (error.code === 'VIEWER_DB_WRITE') journal.step(`export.viewer.limit code=${error.code} ${error.detail}`);
                 journal.error('export.viewer', error);
                 if (!handedOff && await patchFile('0', { phase: 'failed' }, 'panel')) {
@@ -683,7 +772,14 @@ export async function runFileExport({ chatId, id, step, attempt }, journal, hand
         };
         const bellCheck = () => guardGedcom(deadline);
         const bounds = { deadline, journal };
-        if (origin) await showOrigin();
+        if (origin) {
+            try { await showOrigin(); }
+            catch (error) {
+                if (!state.postRelay) throw error;
+                await failRelay(error, 'build');
+                return;
+            }
+        }
         if (origin && state.format === 'gedcom' && !state.focus) {
             if (step === 0) {
                 const { hide } = await getSettings(chatId);

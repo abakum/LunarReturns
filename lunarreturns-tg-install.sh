@@ -57,6 +57,7 @@ install -d -o root -g root -m 755 "$app" "$app/dev" "$app/tgcloud" "$app/node_mo
 install -o root -g root -m 644 dev/poll.mjs dev/polling-handlers.mjs "$app/dev/"
 install -d -o root -g root -m 755 "$app/runtime"
 install -o root -g root -m 644 runtime/*.cjs "$app/runtime/"
+install -o root -g root -m 644 runtime/wb-chtml.mjs "$app/runtime/"
 install -o root -g root -m 644 tgcloud/package.json tgcloud/schema.js "$app/tgcloud/"
 cp -R -- tgcloud/handlers tgcloud/lib tgcloud/tasks "$app/tgcloud/"
 install -o root -g root -m 644 dev/sdk-mock/index.js dev/sdk-mock/package.json "$app/node_modules/sdk/"

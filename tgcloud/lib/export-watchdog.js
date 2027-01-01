@@ -72,13 +72,16 @@ export async function finishExport(row, journal, finalStatus, { text, expired = 
         ...files.filter(file => file.phase !== 'done' || !file.confirmed).map(file => file.panel)].filter(Number.isSafeInteger))];
     const { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource } = state;
     const started = expired || deadline <= Date.now() ? 0 : Date.now() + runningMs;
+    const stage = state.postRelay && (state.relayStage ?? (state.phase === 'publish' ? state.viewer?.format : state.viewer?.stage) ?? 'build');
+    const relayNotice = stage && `Этап: ${stage}.`;
     const fallback = state.text === interrupted && state.format ? `Выгрузка ${state.format.toUpperCase()} прервана. Повторите команду.` : state.text ?? interrupted;
+    const notice = expired ? text ?? fallback : state.postRelay && finalStatus !== 'cancelled' ? state.relayError && (text ?? state.relayError) : state.origin ? undefined : text;
     const claimed = await changeExport(row, { chatId, id, step, attempt, threadId, status, exportWatchdog, retiredSource,
         lifecycle: 'cleanup_pending', finalStatus, panels,
         // Reply without editing the source; it can already belong to a newer attempt.
         replyTo: state.origin ? state.source : panels[0] ?? panelIds[0] ?? state.resultPanel ?? state.source,
-        text: expired ? text ?? fallback : state.origin ? undefined : text,
-        ...(expired && { expiredNotice: true }),
+        text: notice && relayNotice ? `${notice} ${relayNotice}` : notice,
+        ...((expired || state.postRelay && notice) && { expiredNotice: true }),
         ...(started && { cleanupLease: started }) }, 0, !expired);
     if (!claimed) return null;
     const line = `tree.RO.clear operation=${status === 'export' ? 'gedcom' : status === 'today' ? 'today' : 'export-files'} id=${id}${expired ? ` watchdog=${state.lifecycle} step=${step}` : ''}`;

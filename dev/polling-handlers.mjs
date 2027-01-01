@@ -17,6 +17,7 @@ import { telegramCaption } from '../tgcloud/lib/text.cjs';
 import { flatExportFilename } from '../tgcloud/lib/parse.cjs';
 import { callbackToast, exportProgress } from '../tgcloud/lib/menu-layout.cjs';
 import { gedcomBudget, guardGedcom } from '../tgcloud/lib/gedcom-job.js';
+import { viewerRelayInput } from '../tgcloud/lib/viewer-relay.js';
 
 const exportPool = createExportPool();
 const router = createEventRouter({ message, callback_query: callback });
@@ -82,7 +83,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             if (valid) {
                 const chat_id = query.message.chat.id;
                 try {
-                    if (await call('deleteMessage', { chat_id, message_id: query.message.message_id }, undefined, true) !== true)
+                    const target = { chat_id, message_id: query.message.message_id };
+                    if (work?.keepPanel?.()) await call('editMessageReplyMarkup', { ...target, reply_markup: { inline_keyboard: [] } }, undefined, true);
+                    else if (await call('deleteMessage', target, undefined, true) !== true)
                         throw new Error('deleteMessage not confirmed');
                 } catch (err) {
                     if (!missingWorkMessage(err)) await call('sendMessage', { chat_id, text: 'Не удалось удалить сообщение.' }).catch(() => {});
@@ -401,18 +404,20 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
         }
     }
-    async function cloudHtmlStand(incoming, command, radius) {
+    async function cloudHtmlStand(incoming, command, radius, postRelay) {
         const budgetMs = gedcomBudget;
+        const commandName = postRelay === 'epub' ? 'cepub' : 'chtml';
         const chatId = incoming.chat.id, user = incoming.from?.id, key = randomBytes(12).toString('hex');
         const reply = { chat_id: chatId, ...(incoming.message_thread_id > 0 && { message_thread_id: incoming.message_thread_id }),
             reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } };
         const controller = new AbortController(), signal = AbortSignal.any([controller.signal, ...(state.pollSignal ? [state.pollSignal] : [])]);
         const button = `work:cancel:${user}:${key}`, markup = { inline_keyboard: [[{ text: '❌', callback_data: button }]] };
         const empty = { inline_keyboard: [] };
-        const record = (stage, fields = {}) => log.log('WB Chat: chtml ' + JSON.stringify({ operation: key, radius, budgetMs, stage, ...fields }));
-        let target, stop, dots, gate, created = false, lastStage, lastStep;
+        const record = (stage, fields = {}) => log.log(`${postRelay ? 'Telegram local' : 'WB Chat'}: ${commandName} `
+            + JSON.stringify({ operation: key, radius, budgetMs, stage, ...fields }));
+        let target, stop, dots, gate, created = false, lastStage, lastStep, lastFile, publishing = false;
         try {
-            if (!file || file === ':memory:') return await call('sendMessage', { ...reply, text: 'Для /chtml нужна SQLite-база на диске.' }, signal, true);
+            if (!file || file === ':memory:') return await call('sendMessage', { ...reply, text: `Для /${commandName} нужна SQLite-база на диске.` }, signal, true);
             const { wbViewerSchema, readWbViewerOutput } = await import('../runtime/wb-chtml.mjs');
             const quoted = incoming.reply_to_message;
             const whole = !command && !quoted;
@@ -428,7 +433,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             });
             const rec = matches[0];
             if (!whole && (matches.length !== 1 || rec?.d == null)) return await call('sendMessage', { ...reply, text: matches.length > 1
-                ? eventConflicts.report(matches) : 'Для /chtml укажите однозначное имя и дату или ответьте на карточку.' }, signal, true);
+                ? eventConflicts.report(matches) : `Для /${commandName} укажите однозначное имя и дату или ответьте на карточку.` }, signal, true);
             await state.isolated(() => state.connection.exec(`CREATE TABLE IF NOT EXISTS ged_export_job (
                 job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL); ${wbViewerSchema}`));
             gate = await acquireGate(chatId, { status: 'export', operation: key, user });
@@ -438,12 +443,13 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return await call('sendMessage', { ...reply, text: 'связей пока нет' }, signal, true);
             const settings = await getSettings(chatId);
             let viewer = { format: 'html', stage: 'read', settings, input: whole ? { head: 'Древо чата', radius: 1 } : { heroKey: `${rec.n} ${rec.d}`,
-                heroXref: rec.fx ?? rec.xref, family: !!rec.fx, radius, dd: rec.dd, dabt: rec.dabt } };
-            const label = `${whole ? viewer.input.head : `${radius} ${viewer.input.heroKey}`}\n${exportProgress('html')}`;
+                heroXref: rec.fx ?? rec.xref, family: !!rec.fx, radius, dd: rec.dd, dabt: rec.dabt }, ...(postRelay && { postRelay }) };
+            const label = `${whole ? viewer.input.head : postRelay && settings.hide ? 'Фрагмент древа' : `${radius} ${viewer.input.heroKey}`}\n${exportProgress(postRelay ?? 'html')}`;
             const panel = await call('sendMessage', { ...reply, text: label, reply_markup: markup }, signal, true);
             if (!(Number.isSafeInteger(panel?.message_id) && panel.message_id > 0)) throw new Error('HTML panel not confirmed');
             target = { chat_id: chatId, message_id: panel.message_id };
-            standalone.set(`${chatId}:${panel.message_id}`, { controller, user, button });
+            standalone.set(`${chatId}:${panel.message_id}`, { controller, user, button,
+                ...(postRelay && { keepPanel: () => Boolean(lastFile || publishing) }) });
             stop = state.watchWork?.();
             dots = indicator(target, label, markup, signal);
             const renew = async (step, phase) => {
@@ -454,15 +460,32 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 gate = next;
             };
             const queue = [];
+            const upload = async ({ bytes, name, type, caption }, stepSignal, next) => {
+                await dots.flush();
+                stepSignal.throwIfAborted();
+                const file = new InputFile(bytes, name, { type });
+                publishing = true;
+                const result = await call('editMessageMedia', multipart({ ...target, reply_markup: next ? markup : empty,
+                    media: { type: 'document', media: file, caption: telegramCaption(caption) } }, file), stepSignal, true);
+                stepSignal.throwIfAborted();
+                const id = result?.document?.file_id;
+                if (result?.message_id !== panel.message_id || postRelay && (typeof id !== 'string' || !id))
+                    throw new Error('Viewer publication not confirmed');
+                publishing = false;
+                lastFile = name.slice(name.lastIndexOf('.'));
+                return { id, size: bytes.length };
+            };
             await withTaskQueue((name, data) => {
-                if (name !== 'chtml' || data.operation !== key || queue.length) throw new Error('Invalid HTML stand handoff');
+                if (name !== commandName || data.operation !== key || queue.length) throw new Error('Invalid viewer stand handoff');
                 queue.push(data.step);
                 record('enqueue', { step: data.step });
             }, async () => {
-                const persist = async step => {
+                const persist = async (step, deadline) => {
+                    if (deadline) guardGedcom(deadline);
                     await renew(step, viewer.stage);
                     await state.isolated(() => {
                         signal.throwIfAborted();
+                        if (deadline) guardGedcom(deadline);
                         if (!created) {
                             state.connection.prepare(`DELETE FROM lr_chtml_block WHERE expires<=? AND NOT EXISTS (
                                 SELECT 1 FROM lr_chtml_job WHERE lr_chtml_job.job_key=lr_chtml_block.job_key AND lr_chtml_job.expires>?)`).run(Date.now(), Date.now());
@@ -473,7 +496,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                             JSON.stringify(viewer), Date.now() + budgetMs + 60000);
                         created = true;
                     });
-                    await tasks.enqueue('chtml', { operation: key, step });
+                    if (deadline) guardGedcom(deadline);
+                    await tasks.enqueue(commandName, { operation: key, step });
+                    if (deadline) record('handoff', { step, phase: viewer.stage, remainingMs: deadline - Date.now() });
                 };
                 await persist(0);
                 while (queue.length) {
@@ -483,43 +508,64 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                     lastStage = phase;
                     await renew(step, phase);
                     record('start', { step, phase, cursor: viewer.cursor ?? 0 });
+                    const stepSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]);
                     if (phase === 'publish') {
                         const { name, type, size, caption } = viewer.document;
                         const check = () => { signal.throwIfAborted(); guardGedcom(deadline); };
                         const bytes = await state.isolated(() => readWbViewerOutput(state.connection, key, size, check));
-                        await dots.flush();
                         check();
-                        const file = new InputFile(bytes, name, { type });
-                        const result = await call('editMessageMedia', multipart({ ...target, reply_markup: empty,
-                            media: { type: 'document', media: file, caption: telegramCaption(caption) } }, file),
-                             AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - Date.now()))]), true);
-                        signal.throwIfAborted();
-                        if (result?.message_id !== panel.message_id) throw new Error('HTML publication not confirmed');
+                        const published = await upload({ bytes, name, type, caption }, stepSignal, viewer.continuation);
                         record('sent', { step, phase, bytes: size, ms: Math.round(performance.now() - start) });
+                        if (viewer.continuation) {
+                            await state.isolated(() => state.connection.prepare("DELETE FROM lr_chtml_block WHERE job_key=? AND kind<>'viewer-epub-meta'").run(key));
+                            viewer = { ...viewer.continuation, htmlFile: published };
+                            await persist(step + 1, deadline);
+                        }
                         continue;
                     }
-                    const stepSignal = AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]);
-                    const lease = await pool.open({ manualCancel: true }, { platform, chat: chatId }, stepSignal, 0, ({ stage }) => {
-                        if (stage) { lastStage = stage.split(' ', 1)[0]; record(stage, { step, phase }); void dots.show(); }
+                    const source = viewerRelayInput(viewer);
+                    let inputBytes;
+                    if (source) {
+                        const started = performance.now();
+                        const info = await call('getFile', { file_id: source.id }, stepSignal, true);
+                        if (!info?.file_path || info.file_size != null && info.file_size !== source.size) throw new Error('Viewer input metadata mismatch');
+                        inputBytes = await download(info.file_path, stepSignal);
+                        stepSignal.throwIfAborted();
+                        if (inputBytes?.length !== source.size) throw new Error('Viewer input size mismatch');
+                        record('download', { step, phase, bytes: inputBytes.length, ms: Math.round(performance.now() - started) });
+                    }
+                    const workerSignal = postRelay ? stepSignal : AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]);
+                    const lease = await pool.open({ manualCancel: true }, { platform, chat: chatId }, workerSignal, inputBytes?.length ?? 0, ({ stage }) => {
+                        if (stage) { lastStage = stage.split(' ', 1)[0]; record(stage, { step, phase }); if (!lastFile) void dots.show(); }
                     });
                     let result;
-                    try { result = await lease.step('wb_viewer_step', { file, chatId, step, key, gate }); }
+                    try { result = await lease.step('wb_viewer_step', { file, chatId, step, key, gate, ...(postRelay && { deadline, inputBytes }) }); }
                     finally { lease.release(); }
                     signal.throwIfAborted();
-                    stepSignal.throwIfAborted();
+                    workerSignal.throwIfAborted();
                     record('done', { step, phase, ms: Math.round(performance.now() - start), cursor: result.viewer?.cursor });
-                    viewer = result.viewer ?? { stage: 'publish', document: result.document };
-                    await persist(step + 1);
+                    viewer = result.viewer ?? { stage: 'publish', document: result.document, continuation: result.continuation };
+                    if (result.intermediate) {
+                        viewer.gedFile = await upload(result.intermediate, stepSignal, true);
+                        record('sent', { step, phase, bytes: viewer.gedFile.size, ms: Math.round(performance.now() - start) });
+                        await state.isolated(() => state.connection.prepare("DELETE FROM lr_chtml_block WHERE job_key=? AND kind='viewer-gedcom'").run(key));
+                    }
+                    await persist(step + 1, postRelay ? deadline : undefined);
                 }
             });
         } catch (error) {
             record(signal.aborted ? 'cancelled' : 'failed', { step: lastStep, at: lastStage,
-                 code: error.code ?? (/^HTML: лимит /.test(error.message) ? 'VIEWER_LIMIT' : error.name), detail: error.detail });
+                 code: error.code ?? (/^HTML: лимит /.test(error.message) ? 'VIEWER_LIMIT' : error.name), detail: error.detail,
+                 reason: postRelay && /^(?:Viewer (?:input (?:size|metadata) mismatch|publication not confirmed)|Invalid relay (?:GEDCOM|HTML)|GEDCOM step deadline)$/.test(error.message) ? error.message : undefined });
             if (target && !signal.aborted) {
                 await dots.flush();
-                const text = /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) || /^HTML: лимит /.test(error.message) ? error.message
-                    : 'Не удалось завершить шаг HTML за заданный бюджет или подтвердить отправку.';
-                await call('editMessageText', { ...target, text, reply_markup: empty }, signal, true).catch(() => {});
+                const text = publishing && postRelay ? `Стенд /${commandName}: не удалось подтвердить публикацию. Проверьте вложение перед повтором.`
+                    : /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) || /^(?:HTML|EPUB): лимит /.test(error.message) ? error.message
+                        : `Не удалось завершить шаг ${postRelay?.toUpperCase() ?? 'HTML'} за заданный бюджет или подтвердить отправку.`;
+                if (postRelay && (lastFile || publishing)) {
+                    await call('sendMessage', { ...reply, text, reply_parameters: { message_id: target.message_id, allow_sending_without_reply: true } }, signal, true).catch(() => {});
+                    await call('editMessageReplyMarkup', { ...target, reply_markup: empty }, signal, true).catch(() => {});
+                } else await call('editMessageText', { ...target, text, reply_markup: empty }, signal, true).catch(() => {});
             }
         } finally {
             if (target) standalone.delete(`${chatId}:${target.message_id}`);
@@ -557,14 +603,15 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
         }
         if (state && (cq?.data?.startsWith?.('backup:cancel:') || /^work:cancel:\d+:[a-f0-9]{24}$/.test(cq?.data ?? '') || exportToClose(cq)
             || cq?.data?.startsWith?.('work:cancel:') && standalone.has(panelKey(cq)))) return state.cancelWork(cq);
-        const htmlStand = platform === 'wb' && state && update.message && !incoming.from?.is_bot
-            && /^\/chtml([1-9])?(?:@(\w+))?(?:[ \t]+(.*))?$/i.exec(incoming.text?.trim() ?? '');
-        if (htmlStand) {
-            if (htmlStand[2] && htmlStand[2].toLowerCase() !== bot.username?.toLowerCase()) return;
-            const arg = htmlStand[3] ?? '';
+        const htmlStand = state && update.message && !incoming.from?.is_bot
+            && /^\/c(html|epub)([1-9])?(?:@(\w+))?(?:[ \t]+(.*))?$/i.exec(incoming.text?.trim() ?? '');
+        if (htmlStand && (platform === 'tg' || platform === 'wb' && htmlStand[1].toLowerCase() === 'html')) {
+            const format = htmlStand[1].toLowerCase();
+            if (htmlStand[3] && htmlStand[3].toLowerCase() !== bot.username?.toLowerCase()) return;
+            const arg = htmlStand[4] ?? '';
             if (/(?:^|\s)--(?:budget|profile)(?:=\S*)?(?:\s|$)/.test(arg)) return call('sendMessage', { chat_id: incoming.chat.id,
-                text: 'Стенд /chtml использует только облачный профиль и бюджет.', ...(thread > 0 && { message_thread_id: thread }) });
-            return cloudHtmlStand(incoming, arg, +(htmlStand[1] ?? 1));
+                text: `Стенд /c${format} использует только облачный профиль и бюджет.`, ...(thread > 0 && { message_thread_id: thread }) });
+            return cloudHtmlStand(incoming, arg, +(htmlStand[2] ?? 1), platform === 'tg' ? format : undefined);
         }
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
             const today = /^\/ctoday(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');

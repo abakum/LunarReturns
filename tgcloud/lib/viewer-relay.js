@@ -1,9 +1,10 @@
 import { db } from 'sdk';
-import { focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, prepareFocusedViewer, renderFocusedViewer } from './bot.js';
+import { flatRowsFrom, focusedViewerAnnotationSource, focusedViewerGedcomRecords, focusHead, prepareFocusedViewer, renderFocusedViewer } from './bot.js';
 import { appendExportRecords, guardGedcom, readTreePages, treeExportSources } from './gedcom-job.js';
 import { epubFiles, epubViewerSections, viewerWithChart, zipCrc, zipEntry, zipLayout } from './epub.cjs';
 import deflate from './epub-deflate.cjs';
-import { CHART_MAX, checkChartLimit } from './chart.cjs';
+import { CHART_MAX, checkChartLimit, fileBaseOf } from './chart.cjs';
+import { exportPrivacy } from './export-privacy.cjs';
 import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, normalizeFocusRadius } from './tree.cjs';
 import { escapeViewerJson } from './viewer.cjs';
 import { readViewerPage, viewerPageRows, viewerPartSize, viewerParts, viewerReadBytes, writeViewerBlocks } from './viewer-io.js';
@@ -17,6 +18,10 @@ const blockSize = 16384;
 const blockBatch = 4;
 const epubSlice = 32768;
 const deflateEnd = Uint8Array.of(1, 0, 0, 255, 255);
+export function viewerRelayInput(viewer) {
+    if (viewer.stage !== 'render' || viewer.renderCursor?.stage === 'finish') return;
+    return viewer.htmlFile ?? (!['middle', 'annotations', 'after'].includes(viewer.renderCursor?.stage) ? viewer.gedFile : undefined);
+}
 function sliceEnd(text, from, length) {
     const end = Math.min(from + length, text.length);
     return end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
@@ -72,7 +77,7 @@ function selection(source, input, format, deadline) {
 }
 
 export async function advanceViewer(chatId, viewer, { deadline, journal, key, outputKey, check, progress, owner,
-    storage = db, readPages = readTreePages }) {
+    storage = db, readPages = readTreePages, inputBytes, now = Date.now }) {
     const format = viewer.format;
     const epub = format === 'epub';
     const cutoff = deadline - 1800;
@@ -189,11 +194,23 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         return parts.join('\n');
     });
     const loadModel = async () => JSON.parse((await load('viewer-model', viewer.model)).join(''));
+    const inputText = limit => {
+        if (!inputBytes?.length || inputBytes.length > limit) throw limitError(format, 'output_bytes');
+        return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(inputBytes);
+    };
+    if (viewer.stage === 'publish-gedcom') {
+        const bytes = new TextEncoder().encode(await restoreGedcom());
+        if (bytes.length > cloudHtmlLimit) throw limitError(format, 'gedcom_units');
+        return { viewer: { ...viewer, stage: 'annotations' }, intermediate: { bytes, name: fileBaseOf(viewer.publicHead) + '.ged',
+            type: 'text/plain', caption: viewer.publicHead } };
+    }
     if (viewer.stage === 'select' || viewer.stage === 'model' && !viewer.selection) {
         const source = await snapshot();
         const input = await checkpoint('model.selection', () => selection(source, viewer.input, format, deadline - 1200));
+        const publicHead = viewer.postRelay && (viewer.settings.hide ? exportPrivacy(flatRowsFrom(source, () => guardGedcom(deadline)))
+            .head(input.head, input.heroKey, input.heroXref) : input.head);
         return { viewer: { ...viewer, stage: format === 'pdf' ? 'model' : 'gedcom', selection: await store('viewer-selection', JSON.stringify(input)),
-            lines: 0, gedcomUnits: 0 } };
+            lines: 0, gedcomUnits: 0, ...(viewer.postRelay && { publicHead }) } };
     }
     if (viewer.stage === 'gedcom') {
         const source = await snapshot();
@@ -218,7 +235,8 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         const gedcom = format === 'pdf' ? undefined : await restoreGedcom();
         const batches = format !== 'pdf';
         const model = await checkpoint('model', async () => {
-            const result = await prepareFocusedViewer(chatId, format, input, viewer.settings, source, deadline - 1200,
+            const result = await prepareFocusedViewer(chatId, format, viewer.postRelay === 'epub' ? { ...input, epubMeta: true } : input,
+                viewer.settings, source, deadline - 1200,
                 stage => journal.checkpoint(`export.viewer.model.${stage}`), gedcom,
                 (done, total) => {
                     if (done % 256 === 0 || done === total) journal.step(`export.viewer.model.annotations.progress done=${done} total=${total}`);
@@ -229,12 +247,14 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 + ` chartUnits=${chart ? JSON.stringify(chart).length : 0} gedcomUnits=${gedcom?.length ?? 0}`
                 + ` annotationUnits=${result.annotations ? JSON.stringify(result.annotations).length : 0} inputUnits=${result.inputs ? JSON.stringify(result.inputs).length : 0}`
                 + ` modelUnits=${model.length} limitUnits=${artifactLimit}`);
-            const { base, title, name, type, publicKey, radius, creators } = result;
-            return { model, epubMeta: epub ? JSON.stringify({ base, title, name, type, publicKey, radius, creators }) : undefined };
+            const { base, title, publicKey, radius, creators } = result;
+            return { model, epubMeta: epub || viewer.postRelay === 'epub' ? JSON.stringify({ base, title,
+                name: base + '.epub', type: 'application/epub+zip', publicKey, radius, creators }) : undefined };
         });
         const next = { format, stage: 'render', lines: viewer.lines, model: await store('viewer-model', model.model),
-            ...(epub && { epubMeta: await store('viewer-epub-meta', model.epubMeta), epubTime: Date.now(), epubId: Math.random().toString(36).slice(2) }) };
-        return { viewer: batches ? { ...viewer, ...next, stage: 'annotations', annotationCursor: 0, annotationBlocks: 0, annotationUnits: 0 } : next };
+            ...(model.epubMeta && { epubMeta: await store('viewer-epub-meta', model.epubMeta), epubTime: Date.now(), epubId: Math.random().toString(36).slice(2) }) };
+        return { viewer: batches ? { ...viewer, ...next, stage: viewer.postRelay ? 'publish-gedcom' : 'annotations',
+            annotationCursor: 0, annotationBlocks: 0, annotationUnits: 0 } : next };
     }
     if (viewer.stage === 'annotations') {
         const artifact = await loadModel(), source = await snapshot();
@@ -266,10 +286,11 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         journal.step(`export.viewer.annotations.saved from=${from} cursor=${batch.cursor} total=${batch.total} blocks=${annotationBlocks} units=${annotationUnits}`);
         return { viewer: batch.cursor < batch.total ? { ...viewer, annotationCursor: batch.cursor, annotationBlocks, annotationUnits }
             : { format, stage: 'render', lines: viewer.lines, model: viewer.model, annotationBlocks,
-                ...(epub && { epubTime: viewer.epubTime, epubId: viewer.epubId, epubMeta: viewer.epubMeta }) } };
+                ...(viewer.epubMeta && { epubTime: viewer.epubTime, epubId: viewer.epubId, epubMeta: viewer.epubMeta }),
+                ...(viewer.gedFile && { gedFile: viewer.gedFile, postRelay: viewer.postRelay }) } };
     }
     if (viewer.stage === 'render') {
-        if (epub && viewer.annotationBlocks == null) throw noProgress('outdated-render');
+        if (epub && viewer.annotationBlocks == null && !viewer.htmlFile) throw noProgress('outdated-render');
         if (epub) {
             const result = await checkpoint('render', streamEpub);
             if (result.renderCursor) return { viewer: { ...viewer, ...result } };
@@ -280,7 +301,10 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
             const { size, cursor } = await checkpoint('render', () => streamHtml(artifact));
             if (cursor) return { viewer: { ...viewer, renderCursor: cursor } };
             await journal.checkpoint(`export.viewer.output.size bytes=${size} limitBytes=${cloudHtmlLimit}`);
-            return document(artifact, size);
+            const result = document(artifact, size);
+            if (viewer.postRelay === 'epub') result.continuation = { format: 'epub', stage: 'render', epubMeta: viewer.epubMeta,
+                epubTime: viewer.epubTime, epubId: viewer.epubId };
+            return result;
         }
         const artifact = await loadModel();
         if (format === 'html' && artifact.gedcom == null) artifact.gedcom = await restoreGedcom();
@@ -356,7 +380,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
     }
 
     async function streamEpub() {
-        if (Date.now() >= cutoff) throw noProgress('render');
+        if (now() >= cutoff) throw noProgress('render');
         const cursor = { stage: 'before', offset: 0, at: 0, size: 0, raw: 0, crc: 0xffffffff, used: 0, brackets: '', ...viewer.renderCursor };
         const sink = await blockWriter(key, 'viewer-deflate', 'viewer-deflate-tail', cursor.size, artifactLimit, 'output_bytes');
         const encoder = new TextEncoder(), buffer = new Uint8Array(epubSlice);
@@ -379,10 +403,19 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
             }
         };
         let rendered, worked = false;
+        if (viewer.htmlFile && cursor.stage !== 'finish') {
+            const html = inputText(cloudHtmlLimit);
+            const tag = '<script id="tree-data" type="application/json">';
+            const begin = html.indexOf(tag) + tag.length;
+            const end = html.indexOf('</script>', begin);
+            if (!html.startsWith('<!doctype html>') || !html.endsWith('</body></html>') || begin < tag.length
+                || end <= begin || html[begin] !== '{' || html[end - 1] !== '}') throw new Error('Invalid relay HTML');
+            rendered = { ...epubViewerSections(html.slice(0, begin), html.slice(end)), payload: html.slice(begin, end) };
+        }
         const sections = async () => {
             if (!rendered) {
                 const artifact = await loadModel();
-                if (Date.now() >= cutoff) return null;
+                if (now() >= cutoff) return null;
                 const { before, after, heroXref, fields } = templates(artifact);
                 const tail = escapeViewerJson(JSON.stringify(fields)).slice(1, -1);
                 rendered = { ...epubViewerSections(before, after), middle: '","heroXref":' + escapeViewerJson(JSON.stringify(heroXref)) + ',"annotations":{',
@@ -396,7 +429,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         };
         const chunk = async text => {
             while (cursor.at < text.length) {
-                if (Date.now() >= cutoff) return false;
+                if (now() >= cutoff) return false;
                 const end = sliceEnd(text, cursor.at, 4096);
                 let part = text.slice(cursor.at, end);
                 if (cursor.stage !== 'before' && cursor.stage !== 'after') {
@@ -417,11 +450,15 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
         };
         const move = stage => { cursor.stage = stage; cursor.offset = 0; };
         let done = false;
-        render: while (Date.now() < cutoff) {
+        render: while (now() < cutoff) {
             switch (cursor.stage) {
             case 'before':
-                if (!await section('before', '{"gedcom":"')) break render;
-                move('gedcom');
+                if (!await section('before', viewer.htmlFile ? '' : '{"gedcom":"')) break render;
+                move(viewer.htmlFile ? 'payload' : 'gedcom');
+                break;
+            case 'payload':
+                if (!await section('payload')) break render;
+                move('after');
                 break;
             case 'gedcom':
                 for await (const { content, next } of readGedcom(cursor.offset, () => Date.now() < cutoff)) {
@@ -517,6 +554,68 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 from = to;
             }
         };
+        const middle = '","heroXref":' + escapeViewerJson(JSON.stringify(heroXref)) + ',"annotations":{';
+        const fieldsJson = () => {
+            const tail = escapeViewerJson(JSON.stringify(fields)).slice(1, -1);
+            return tail ? '},' + tail + '}' : '}}';
+        };
+        if (viewer.gedFile) {
+            const cursor = { stage: 'before', offset: 0, at: 0, ...resume };
+            let worked = false;
+            const chunk = async (text, quoted = false) => {
+                while (cursor.at < text.length) {
+                    if (now() >= cutoff) return false;
+                    const end = sliceEnd(text, cursor.at, blockSize);
+                    const piece = text.slice(cursor.at, end);
+                    await sink.emit(encoder.encode(quoted ? escapeViewerJson(JSON.stringify(piece).slice(1, -1)) : piece));
+                    cursor.at = end;
+                    worked = true;
+                }
+                cursor.at = 0;
+                return true;
+            };
+            let done = false;
+            render: while (now() < cutoff) {
+                switch (cursor.stage) {
+                case 'before':
+                    if (!await chunk(before + '{"gedcom":"')) break render;
+                    cursor.stage = 'gedcom';
+                    break;
+                case 'gedcom': {
+                    const text = inputText(cloudHtmlLimit);
+                    if (!text.startsWith('0 HEAD\n') || !text.endsWith('\n0 TRLR')) throw new Error('Invalid relay GEDCOM');
+                    if (!await chunk(text, true)) break render;
+                    cursor.stage = 'middle';
+                    break;
+                }
+                case 'middle':
+                    if (!await chunk(middle)) break render;
+                    cursor.stage = 'annotations';
+                    break;
+                case 'annotations':
+                    for await (const block of readBlocks('viewer-annotation', viewer.annotationBlocks, cursor.offset, () => now() < cutoff)) {
+                        if (!await chunk(escapeViewerJson(block))) break render;
+                        cursor.offset++;
+                    }
+                    if (cursor.offset !== viewer.annotationBlocks) break render;
+                    cursor.stage = 'after';
+                    break;
+                case 'after':
+                    if (!await chunk(fieldsJson() + after)) break render;
+                    done = true;
+                    break render;
+                default: throw new Error('Invalid relay HTML cursor');
+                }
+            }
+            if (!done && !worked) throw noProgress('render');
+            await sink.save(done);
+            if (done) {
+                journal.step(`export.viewer.render.stream blocks=${sink.seq}`);
+                return { size: sink.size };
+            }
+            journal.step(`export.viewer.render.yield stage=${cursor.stage} cursor=${cursor.offset}:${cursor.at} bytes=${sink.size}`);
+            return { cursor: { ...cursor, size: sink.size } };
+        }
         const yieldAt = async (stage, offset) => {
             await sink.save();
             journal.step(`export.viewer.render.yield stage=${stage} cursor=${offset} bytes=${sink.size} blocks=${sink.seq}`);
@@ -533,7 +632,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
                 offset = next;
                 if (Date.now() >= cutoff) return yieldAt('gedcom', offset);
             }
-            await emit('","heroXref":' + escapeViewerJson(JSON.stringify(heroXref)) + ',"annotations":{');
+            await emit(middle);
         }
         let annotation = resume?.stage === 'annotations' ? resume.offset : 0;
         for await (const block of readBlocks('viewer-annotation', viewer.annotationBlocks, annotation)) {
@@ -541,8 +640,7 @@ export async function advanceViewer(chatId, viewer, { deadline, journal, key, ou
             annotation++;
             if (Date.now() >= cutoff && annotation < viewer.annotationBlocks) return yieldAt('annotations', annotation);
         }
-        const tail = escapeViewerJson(JSON.stringify(fields)).slice(1, -1);
-        await emit(tail ? '},' + tail + '}' : '}}');
+        await emit(fieldsJson());
         await emit(after);
         await sink.save(true);
         journal.step(`export.viewer.render.stream blocks=${sink.seq}`);

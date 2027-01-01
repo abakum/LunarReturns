@@ -30,8 +30,7 @@ export function readWbViewerOutput(db, key, size, check) {
     return viewerOutput(storageFor(db), key, size, check);
 }
 
-export async function runWbViewerStep(db, { chatId, key, step, gate }, trace) {
-    const deadline = Date.now() + gedcomBudget;
+export async function runWbViewerStep(db, { chatId, key, step, gate, deadline = Date.now() + gedcomBudget, inputBytes }, trace) {
     const owns = 'EXISTS(SELECT 1 FROM lr_chtml_job WHERE job_key=:stand AND step=:step AND expires>:now)'
         + ' AND EXISTS(SELECT 1 FROM ged_export_job WHERE job_key=:gate AND progress=:owner AND expires>:now)';
     const owner = () => ({ ':stand': key, ':step': step, ':now': Date.now(), ':gate': gate.key, ':owner': gate.progress });
@@ -67,6 +66,6 @@ export async function runWbViewerStep(db, { chatId, key, step, gate }, trace) {
         }
     };
     return advanceViewer(chatId, JSON.parse(progress), { deadline, journal, key, outputKey: key, check, progress: check,
-        storage: storageFor(db), readPages,
+        storage: storageFor(db), readPages, inputBytes,
         owner: () => ({ sql: owns, args: owner() }) });
 }

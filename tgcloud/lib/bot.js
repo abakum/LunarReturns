@@ -2034,7 +2034,7 @@ export function focusedViewerGedcomRecords(chatId, { keys }, settings, source, d
     return gedcomRecords(chatId, keys, settings.hide ? exportPrivacy(snapshot) : null, snapshot, undefined, source, check, startRecord);
 }
 
-export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey, heroXref,
+export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey, heroXref, epubMeta,
     radius = parseInt(head, 10) || 1 }, settings, source, deadline, stage, gedcom, onAnnotations, artifactLimit, batchAnnotations = false) {
     const check = focusedViewerCheck(format, deadline, artifactLimit);
     check();
@@ -2090,7 +2090,7 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
         check(gedcom.length + JSON.stringify(annotations).length);
     }
     const inputs = viewerRenderInputs(gedcom, snapshot, privacy, chartBarXrefs(model));
-    const creators = format === 'epub' && batchAnnotations && publicKey ? epubCreators(gedcom, anchor) : undefined;
+    const creators = (format === 'epub' || epubMeta) && batchAnnotations && publicKey ? epubCreators(gedcom, anchor) : undefined;
     check();
     return { title, name: base + '.' + format, type: format === 'html' ? 'text/html' : EPUB_TYPE,
         base, heroXref: anchor, publicKey, radius, chart: { model, notice }, annotations, inputs, creators };

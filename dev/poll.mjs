@@ -74,12 +74,12 @@ export async function poll({ token, signal, fetchApi = fetch, sleep = wait, log 
         signal.throwIfAborted();
         handlers = await loadHandlers(bot.id);
         const { state } = handlers;
-        const dispatchLocal = state && (await import('./polling-handlers.mjs')).createPollingDispatch({ bot, state, call, wait: sleep,
-            async download(path) {
+        const dispatchLocal = state && (await import('./polling-handlers.mjs')).createPollingDispatch({ bot, state, call, log, wait: sleep,
+            file: state.connection.location(), async download(path, downloadSignal = signal) {
                 const parts = typeof path === 'string' ? path.split('/') : [];
                 if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Invalid Telegram file path');
                 return downloadDocument(`https://api.telegram.org/file/bot${token}/${parts.map(encodeURIComponent).join('/')}`,
-                    { fetchApi, signal, wait: sleep });
+                    { fetchApi, signal: downloadSignal, wait: sleep });
             },
         });
         let offset = state?.offset ?? 0;

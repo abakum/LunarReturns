@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
+import { unzipSync, strFromU8 } from 'fflate';
 
 test('installed Telegram handlers persist chat data and cursor in SQLite', { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
@@ -33,16 +34,20 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false }, text } });
     const button = { update_id: 3, callback_query: { id: 'press', from: { id: 11 }, data: 'rel:orth',
         message: { message_id: 8, chat: { id: 11, type: 'private' } } } };
-    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, daily = false, rejectPanel, sleep } = {}) => {
+    const run = async ({ updates = [], botId = 123, webhook = '', database = file, next, onReply, document, documents, daily = false, rejectPanel, sleep } = {}) => {
         const stop = new AbortController();
         let batch = updates;
         const mock = async (url, options) => {
+            if (documents && url.includes('/file/')) {
+                const part = documents.get(url.split('/').at(-1));
+                return part ? new Response(part) : new Response(null, { status: 403 });
+            }
             if (document && url.includes('/file/')) { fileReads++; return new Response(document); }
             const method = url.split('/').at(-1);
             const body = options.body instanceof FormData ? Object.fromEntries(options.body) : JSON.parse(options.body);
             if (method === 'getMe') return ok({ id: botId, username: 'test_bot' });
             if (method === 'getWebhookInfo') return ok({ url: webhook });
-            if (method === 'getFile') return ok({ file_path: 'import.ged' });
+            if (method === 'getFile' && !documents) return ok({ file_path: 'import.ged' });
             if (method === 'getUpdates') {
                 offsets.push(body.offset);
                 if (!batch.length && next) {
@@ -636,4 +641,135 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         document: '-Якорь 1971-04-03\n--Не импортировать 2021-01-01' });
     assert.equal(fileReads, reads);
     assert.equal(replies.length, rejected);
+
+    t.mock.timers.reset(); // The stand runs in a worker with a real clock.
+    const standChat = 135;
+    await run({ updates: [message(21000, standChat, '-Анна 1950-01-07\n--Борис 1970-01-07\n---Вера 2000-01-07')] });
+    for (const [i, cmd, expected, fail] of [
+        [1, '/chtml', ['ged', 'html']], [2, '/chtml1 Анна 1950-01-07', ['ged', 'html']],
+        [3, '/cepub', ['ged', 'html', 'epub']], [4, '/cepub1 Анна 1950-01-07', ['ged', 'html', 'epub']],
+        [5, '/cepub', ['ged', 'html'], 'download'], [6, '/cepub', ['ged', 'html'], 'unconfirmed'],
+        [7, '/cepub', ['ged', 'html'], 'cancel'],
+    ]) {
+        const update = message(21000 + i, standChat, cmd);
+        update.message.message_thread_id = 42;
+        const begin = replies.length, logStart = logs.length, documents = new Map(), uploaded = new Map();
+        const fetches = [];
+        const entered = Promise.withResolvers();
+        let htmlUpload;
+        await run({ updates: [update], documents, ...(fail === 'cancel' && { async next(offset) {
+            if (offset !== 21000 + i + 1) return;
+            await entered.promise;
+            return [{ update_id: offset, callback_query: { id: 'stand-cancel',
+                data: JSON.parse(htmlUpload.reply_markup).inline_keyboard[0][0].callback_data,
+                from: { id: standChat }, message: { chat: update.message.chat, message_id: Number(htmlUpload.message_id) } } }];
+        } }), async onReply(method, args, signal) {
+            if (method === 'getFile') {
+                assert.ok(uploaded.has(args.file_id));
+                fetches.push(args.file_id);
+                const reader = new DatabaseSync(file, { readOnly: true });
+                try {
+                    const kinds = reader.prepare('SELECT DISTINCT kind FROM lr_chtml_block').all().map(row => row.kind);
+                    assert.ok(!kinds.includes('viewer-gedcom'));
+                    if (args.file_id === 'html') assert.deepEqual(kinds, ['viewer-epub-meta']);
+                } finally { reader.close(); }
+                if (fail === 'download' && args.file_id === 'html') return ok({ file_path: 'missing' });
+                if (fail === 'cancel' && args.file_id === 'html') {
+                    entered.resolve();
+                    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+                }
+                return ok({ file_path: args.file_id, file_size: uploaded.get(args.file_id).byteLength });
+            }
+            if (method !== 'editMessageMedia') return;
+            const ext = args.file.name.split('.').at(-1);
+            if (ext === 'html') htmlUpload = args;
+            const bytes = new Uint8Array(await args.file.arrayBuffer());
+            documents.set(ext, bytes);
+            uploaded.set(ext, bytes);
+            return ok({ message_id: Number(args.message_id), ...(fail === 'unconfirmed' && ext === 'html' ? {} : { document: { file_id: ext } }) });
+        } });
+        const calls = replies.slice(begin);
+        const media = calls.filter(([method]) => method === 'editMessageMedia').map(([, args]) => args);
+        assert.deepEqual([...uploaded.keys()], expected, JSON.stringify({ cmd, calls, logs: logs.slice(logStart), warnings: warnings.slice(-2) }));
+        assert.equal(media.length, expected.length, 'No upload replay');
+        const id = media[0].message_id;
+        assert.ok(media.every(args => args.message_id === id));
+        assert.ok(!calls.some(([method]) => method === 'deleteMessage' || method === 'sendDocument'));
+        const [panel, notice] = calls.filter(([method]) => method === 'sendMessage').map(([, args]) => args);
+        assert.deepEqual(panel.reply_parameters, { message_id: update.message.message_id, allow_sending_without_reply: true });
+        assert.equal(panel.message_thread_id, 42);
+        assert.deepEqual(fetches, expected.includes('epub') || ['download', 'cancel'].includes(fail) ? ['ged', 'html'] : ['ged']);
+        const data = text => JSON.parse(text.match(/<script id="tree-data"[^>]*>(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]);
+        const html = data(strFromU8(uploaded.get('html')));
+        assert.equal(html.gedcom, strFromU8(uploaded.get('ged')));
+        assert.equal(html.gedcom.includes('Вера'), !cmd.includes('Анна'));
+        if (uploaded.has('epub')) {
+            const epub = unzipSync(uploaded.get('epub'));
+            assert.equal(strFromU8(epub.mimetype), 'application/epub+zip');
+            const xhtml = strFromU8(epub[Object.keys(epub).find(key => key.endsWith('.xhtml') && key !== 'EPUB/nav.xhtml')]);
+            assert.deepEqual(data(xhtml), html);
+            const stages = logs.slice(logStart).filter(line => line.startsWith('Telegram local: cepub ')).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+            const htmlSent = stages.findIndex(entry => entry.stage === 'sent' && entry.phase === 'publish');
+            assert.ok(htmlSent >= 0);
+            assert.ok(!stages.slice(htmlSent + 1).some(entry => /^export\.viewer\.(snapshot|read\.|annotations)/.test(entry.stage)));
+        }
+        if (fail === 'cancel') {
+            assert.equal(notice, undefined);
+            assert.ok(calls.some(([method, args]) => method === 'answerCallbackQuery' && /Экспорт отменён/.test(args.text)));
+            assert.ok(calls.some(([method, args]) => method === 'editMessageReplyMarkup' && args.message_id === Number(id)));
+        } else if (fail) {
+            assert.equal(notice.reply_parameters.message_id, Number(id));
+            assert.equal(notice.message_thread_id, 42);
+        } else assert.equal(notice, undefined);
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+            for (const table of ['lr_chtml_job', 'lr_chtml_block']) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
+        } finally { db.close(); }
+    }
+});
+
+test('local attachment render resumes inside the saved GEDCOM and HTML byte streams', async () => {
+    const { advanceViewer } = await import('../tgcloud/lib/viewer-relay.js');
+    const { viewerOutput } = await import('../tgcloud/lib/viewer-io.js');
+    const sql = new DatabaseSync(':memory:');
+    try {
+        sql.exec(`CREATE TABLE ged_export_part (job_key TEXT, kind TEXT, seq INTEGER, content TEXT, expires INTEGER,
+            PRIMARY KEY(job_key,kind,seq));`);
+        const storage = { all: (stmt, args) => sql.prepare(stmt).all(args),
+            run: (stmt, args) => ({ rowsAffected: sql.prepare(stmt).run(args).changes }) };
+        const key = 'stand', outputKey = 'output';
+        const base = 'Древо чата', artifact = { base, title: base, name: base + '.html', type: 'text/html',
+            heroXref: 'P1', chart: { model: null }, inputs: { births: {}, undatedDeaths: [], keys: {}, treeXrefs: ['P1'] } };
+        const insert = sql.prepare('INSERT INTO ged_export_part VALUES (?,?,?,?,?)');
+        insert.run(key, 'viewer-model', 0, JSON.stringify(artifact), Date.now() + 60000);
+        insert.run(key, 'viewer-epub-meta', 0, JSON.stringify({ ...artifact, name: base + '.epub', type: 'application/epub+zip' }), Date.now() + 60000);
+        const journal = { step() {}, checkpoint() {} }, options = { storage, key, outputKey, journal, check() {}, progress() {},
+            owner: () => ({ sql: '1', args: {} }), readPages() { assert.fail('Rendering from an attachment must not read tree tables'); } };
+        const gedcom = '0 HEAD\n0 @P1@ INDI\n1 NAME Анна\n1 NOTE ' + ('🙂 ]]> </script> Анна\n2 CONT '.repeat(2800)) + 'конец\n0 TRLR';
+        const bytes = new TextEncoder().encode(gedcom);
+        const render = async (initial, input, pauseStage) => {
+            let viewer = initial, paused = false, steps = 0;
+            for (; steps < 100; steps++) {
+                // Force a yield inside the payload, never depending on the machine's speed.
+                const deadline = Date.now() + 9000;
+                let calls = 0;
+                const now = () => !paused && ++calls > 9 ? deadline - 1800 : deadline - 9000;
+                const result = await advanceViewer(1, viewer, { ...options, deadline, inputBytes: input, now });
+                if (!result.viewer) { assert.ok(paused); return result.document; }
+                viewer = result.viewer;
+                if (viewer.renderCursor?.stage === pauseStage && viewer.renderCursor.at > 0) paused = true;
+            }
+            assert.fail(`Relay did not finish: ${JSON.stringify(viewer)}`);
+        };
+        const html = await render({ format: 'html', stage: 'render', annotationBlocks: 0, model: 1, gedFile: { id: 'ged' } }, bytes, 'gedcom');
+        const htmlBytes = await viewerOutput(storage, outputKey, html.size, options.check);
+        const data = text => JSON.parse(text.match(/<script id="tree-data"[^>]*>(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]
+            .replaceAll(']]]]><![CDATA[>', ']]>'));
+        assert.equal(data(strFromU8(htmlBytes)).gedcom, gedcom);
+        sql.prepare("DELETE FROM ged_export_part WHERE kind <> 'viewer-epub-meta'").run();
+        const epub = await render({ format: 'epub', stage: 'render', htmlFile: { id: 'html' }, epubMeta: 1, epubTime: 0, epubId: 'stand' },
+            htmlBytes, 'payload');
+        const zip = unzipSync(await viewerOutput(storage, outputKey, epub.size, options.check));
+        assert.equal(data(strFromU8(zip['EPUB/' + base + '.xhtml'])).gedcom, gedcom);
+    } finally { sql.close(); }
 });

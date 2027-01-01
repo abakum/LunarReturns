@@ -172,13 +172,14 @@ if (process.argv[2] === '--run-bundle') {
         await db.insert(indi).values({ ...unrelated, name: 'OtherChat', chatId: 2 }).run();
         await db.insert(settings).values({ chatId: chat.id, config: '{"hide":true,"fynny":false}' }).run();
 
-        const calls = [], panels = new Map(), snapshots = [];
+        const calls = [], panels = new Map(), snapshots = [], attachments = new Map();
         const apiCalls = method => calls.filter(entry => entry.method === method);
         const uploads = () => apiCalls('editMessageMedia');
         const lastToast = () => apiCalls('answerCallbackQuery').at(-1)?.params.text;
         let pageCap = 16;
         let serial = 1000, uploadError, pageDelay = 0, crowdAnnotations = false, yieldRender = false, clockOffset = 0, beforePart, lateRows;
-        let epubBudget, budgetClock;
+        let epubBudget, budgetClock, downloadDelay = 0;
+        const publishedIds = new Map();
         const submit = async (text, reply) => {
             const id = ++serial;
             await deliver(message, 'message', { chat, from, message_id: id, message_thread_id: thread, text, reply_to_message: reply }, false);
@@ -239,7 +240,7 @@ if (process.argv[2] === '--run-bundle') {
                 if (args[':partKind'] === 'viewer-deflate' && epubBudget.render) {
                     epubBudget.render = false;
                     clock.ms = 7380;
-                } else if (args[':partKind'] === 'bytes' && epubBudget.pack) {
+                } else if (args[':partKind'] === 'bytes' && delivery?.state.viewer?.stage === 'pack' && epubBudget.pack) {
                     epubBudget.pack = false;
                     clock.ms = 7350;
                 }
@@ -270,7 +271,7 @@ if (process.argv[2] === '--run-bundle') {
             const started = performance.now();
             if (clockOffset) Date.now = () => realNow() + clockOffset;
             const stage = state.viewer?.stage;
-            if (epubBudget && state.viewer?.format === 'epub' && ['annotations', 'render', 'pack'].includes(stage)) {
+            if (epubBudget && state.format === 'epub' && ['annotations', 'render', 'pack'].includes(stage)) {
                 const clock = budgetClock = { start: realNow(), ms: 0, afterReads: Infinity };
                 Date.now = () => {
                     if (--clock.afterReads === 0) clock.ms = 4850;
@@ -287,7 +288,7 @@ if (process.argv[2] === '--run-bundle') {
             assert.deepEqual(report.unexpectedReads, [], 'The viewer phase only reads the tree through its snapshot cursor');
             report.ms = performance.now() - started;
             report.next = await stateOf(input);
-            if (state.viewer?.stage === 'model' && ['annotations', 'render'].includes(report.next.viewer?.stage)) {
+            if (state.viewer?.stage === 'model' && ['publish-gedcom', 'annotations', 'render'].includes(report.next.viewer?.stage)) {
                 const parts = await partsOf(input);
                 const model = JSON.parse(parts.filter(part => part.kind === 'viewer-model').sort((a, b) => a.seq - b.seq).map(p => p.content).join(''));
                 assert.ok(!Object.hasOwn(model, 'gedcom'), 'The model stores no copy of the GEDCOM');
@@ -353,7 +354,7 @@ if (process.argv[2] === '--run-bundle') {
             return state.lifecycle;
         };
         const stageOf = line => /\b(export\.viewer\.(?:read\.(?:indi|fam|chil|edges)|gedcom|model|annotations|render|pack))$/m.exec(line.trim())?.[1]
-            ?? (/\bexport\.files\b.*\bupload bytes=/.test(line) ? 'upload' : undefined);
+            ?? (/\bexport\.files\b.*\bupload bytes=|export\.viewer\.relay\.upload stage=(?:html|epub) /.test(line) ? 'upload' : undefined);
         const stagesOf = report => [...new Set(report.log.split('\n').map(stageOf).filter(Boolean))];
         const legacy = async (format, xref, radius) => {
             const isFamily = xref.startsWith('F');
@@ -415,6 +416,15 @@ if (process.argv[2] === '--run-bundle') {
         };
         await withBotApi(async (method, params) => {
             calls.push({ method, params });
+            if (method === 'getFileContent') {
+                assert.ok(attachments.has(params), 'Only a confirmed file may be downloaded');
+                const partKinds = (await partsOf(delivery.input)).map(part => part.kind);
+                assert.ok(!partKinds.includes('viewer-gedcom'), 'No second copy of the published GEDCOM');
+                if (delivery.state.viewer.htmlFile) assert.ok(partKinds.every(kind => ['viewer-epub-meta', 'viewer-xhtml-tail', 'viewer-deflate',
+                    'viewer-deflate-tail'].includes(kind)), 'No HTML or snapshot blocks needed for EPUB render');
+                if (budgetClock) budgetClock.ms += downloadDelay;
+                return attachments.get(params);
+            }
             if (method === 'getMe') return bot;
             if (method === 'answerCallbackQuery') return true;
             if (method === 'getChatMember') return { status: 'administrator' };
@@ -433,6 +443,12 @@ if (process.argv[2] === '--run-bundle') {
                 if (error?.code === 429) throw error;
                 delete panel.text;
                 panel.document = params.media.media;
+                if (delivery?.state.postRelay) {
+                    const file_id = `viewer-${calls.length}`;
+                    attachments.set(file_id, panel.document.bytes);
+                    publishedIds.set(params, file_id);
+                    panel.document = { ...panel.document, file_id, file_size: panel.document.bytes.length };
+                }
                 panel.caption = params.media.caption;
                 if (error) throw error;
             }
@@ -514,7 +530,9 @@ if (process.argv[2] === '--run-bundle') {
                 if (route === 'address' || format === 'pdf' && route === 'button') snapshots.push({ format, xref, stages: Object.fromEntries(stages.map(stage => [stage,
                     Math.round(Math.max(...steps.filter(step => stagesOf(step).includes(stage)).map(step => step.ms)))])) });
 
-                assert.equal(uploads().length, before[0] + 1);
+                const sent = uploads().slice(before[0]);
+                assert.deepEqual(sent.map(({ params }) => params.media.media.filename.split('.').at(-1)),
+                    origin && format === 'html' ? ['ged', 'html'] : [format]);
                 assert.equal(apiCalls('sendMessage').length, before[1] + (origin ? 0 : 1));
                 assert.equal(apiCalls('sendDocument').length, 0);
                 const { params } = uploads().at(-1);
@@ -547,6 +565,7 @@ if (process.argv[2] === '--run-bundle') {
                     const heroXref = xref === 'F1' ? root.xref : xref;
                     assert.deepEqual(decodeViewer(document.bytes, format, radius, heroXref), decodeViewer(old.document.bytes, format, radius, heroXref));
                     if (format === 'html') assert.ok(NodeBuffer.from(document.bytes).equals(NodeBuffer.from(old.document.bytes)), 'Streamed HTML matches byte for byte');
+                    if (origin) assert.equal(decodeViewer(document.bytes, format, radius, heroXref).data.gedcom, strFromU8(sent[0].params.media.media.bytes));
                 }
                 await assertClean();
             }
@@ -567,7 +586,7 @@ if (process.argv[2] === '--run-bundle') {
                 assert.ok(reports.some(report => report.log.includes('export.viewer.annotations.saved')));
                 assert.ok(reports.some(report => report.log.includes('export.viewer.render.stream')));
                 assert.equal(await settle(reports.at(-1).input), 'done');
-                assert.equal(uploads().length, count + 1);
+                assert.equal(uploads().length, count + (origin ? 2 : 1));
                 const { params } = uploads().at(-1);
                 const { media: document, caption } = params.media;
                 assert.equal(caption, 'Древо чата');
@@ -752,6 +771,7 @@ if (process.argv[2] === '--run-bundle') {
             const markup = origin.reply_markup;
             pageCap = 512;
             const count = uploads().length;
+            const downloadStart = apiCalls('getFileContent').length;
             let lostEpub = false;
             const reports = await withTaskQueue((name, input, opts) => {
                 assert.equal(name, 'exportFiles');
@@ -761,7 +781,7 @@ if (process.argv[2] === '--run-bundle') {
                 }
                 pendingTasks.push(input);
                 if (opts?.delay) delayed.push(opts.delay);
-                if (!lostEpub && budgetClock && delivery?.state.viewer?.stage === 'render') {
+                if (!lostEpub && budgetClock && delivery?.state.viewer?.format === 'epub' && delivery.state.viewer.stage === 'render') {
                     lostEpub = true;
                     throw new Error('EPUB continuation accepted but response lost');
                 }
@@ -774,12 +794,22 @@ if (process.argv[2] === '--run-bundle') {
                 reports.find(report => report.log.includes('export.viewer.limit'))?.log);
             assert.equal(await settle(reports.at(-1).input), 'done');
             assert.ok(lostEpub);
-            assert.equal(uploads().length, count + 1);
+            assert.equal(uploads().length, count + 3);
+            const chain = uploads().slice(count);
+            assert.deepEqual(chain.map(({ params }) => params.media.media.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
+            assert.ok(chain.every(({ params }) => params.message_id === origin.message_id));
+            const downloaded = apiCalls('getFileContent').slice(downloadStart).map(call => call.params);
+            assert.deepEqual([...new Set(downloaded)], chain.slice(0, 2).map(({ params }) => publishedIds.get(params)));
+            const downloadSteps = reports.filter(report => report.log.includes('export.viewer.relay.download.done'));
+            assert.ok(downloadSteps.some(report => report.state.viewer.gedFile));
+            assert.ok(downloadSteps.some(report => report.state.viewer.htmlFile));
+            const afterHtml = reports.filter(report => report.state.relayAttachment === 'html');
+            assert.ok(afterHtml.length && afterHtml.every(report => !report.pages.length && !report.log.includes('export.viewer.snapshot')));
             const { params } = uploads().at(-1);
             assert.equal(params.message_id, origin.message_id);
             assert.deepEqual(params.reply_markup, markup);
             for (const stage of ['annotations', 'render', 'pack']) {
-                const steps = reports.filter(report => report.state.viewer?.stage === stage);
+                const steps = reports.filter(report => report.state.viewer?.stage === stage && (stage !== 'render' || report.state.viewer.format === 'epub'));
                 assert.ok(steps.length >= 2, `Expected a continuation during EPUB ${stage}`);
                 assert.ok(steps.every(step => step.budgetMs < 9000));
                 for (let i = 1; i < steps.length; i++) assert.deepEqual(steps[i].state.viewer, steps[i - 1].next.viewer);
@@ -808,7 +838,7 @@ if (process.argv[2] === '--run-bundle') {
             const largeReports = await drain();
             assert.equal(await settle(large.input), 'done');
             const largeFile = uploads().at(-1).params.media.media;
-            assert.equal(uploads().length, count + 2);
+            assert.equal(uploads().length, count + 4);
             assert.equal(uploads().at(-1).params.message_id, holdPanel);
             verifyEpubZip(largeFile.bytes);
             const entries = unzipSync(largeFile.bytes);
@@ -824,40 +854,34 @@ if (process.argv[2] === '--run-bundle') {
             await assertClean();
 
             const existingMedia = await card(person);
-            const previous = existingMedia.document = { file_id: 'old-epub' };
+            existingMedia.document = { file_id: 'old-epub' };
             existingMedia.caption = existingMedia.text;
             delete existingMedia.text;
             await tap(existingMedia, '📖');
             const capped = await reach(step => step.next.viewer?.stage === 'pack');
+            const previous = existingMedia.document;
             const cappedRow = await rowOf(capped.input), cappedState = JSON.parse(cappedRow.progress);
             // A compressed XHTML of exactly 4 MiB still needs the ZIP headers and directory.
             cappedState.viewer.epub.size = 4 * 1024 * 1024;
             await db.update(gedExportJob).set({ progress: JSON.stringify(cappedState) }).where(eq(gedExportJob.key, cappedRow.key)).run();
             await drain();
             assert.equal(await settle(capped.input), 'failed');
-            assert.match(existingMedia.caption, /EPUB: лимит размера готового файла/);
+            assert.match(apiCalls('sendMessage').at(-1).params.text, /EPUB: лимит размера готового файла/);
             assert.equal(existingMedia.document, previous);
-            assert.equal(uploads().length, count + 2);
+            assert.equal(uploads().length, count + 6);
             await assertClean();
 
             const slow = await card(person);
             await tap(slow, '📖');
-            const noProgress = await reach(step => step.next.viewer?.stage === 'render');
+            const noProgress = await reach(step => step.next.viewer?.stage === 'render' && step.next.viewer.format === 'epub');
             const queued = pendingTasks.shift();
-            const slowAll = db.all;
-            try {
-                db.all = async (sql, args) => {
-                    const rows = await slowAll(sql, args);
-                    if (args?.[':kind'] === 'viewer-model') budgetClock.ms = 7250;
-                    return rows;
-                };
-                epubBudget = {};
-                await invoke(queued);
-            } finally { epubBudget = undefined; db.all = slowAll; }
+            downloadDelay = 7250;
+            try { epubBudget = {}; await invoke(queued); }
+            finally { epubBudget = undefined; downloadDelay = 0; }
             assert.equal(pendingTasks.length, 0);
             assert.equal(await settle(noProgress.input), 'failed');
-            assert.match(slow.text, /EPUB: лимит времени этапа/);
-            assert.equal(uploads().length, count + 2);
+            assert.match(apiCalls('sendMessage').at(-1).params.text, /EPUB: лимит времени этапа/);
+            assert.equal(uploads().length, count + 8);
             await assertClean();
 
             for (const stage of ['render', 'pack']) {
@@ -874,9 +898,8 @@ if (process.argv[2] === '--run-bundle') {
                 await drain();
                 assert.equal(await settle(ready.input), 'cancelled');
                 assert.equal(lateRows, 0, `An EPUB ${stage} write cannot outlive cancellation`);
-                assert.equal(uploads().length, count + 2);
-                assert.ok(!panels.has(target.message_id));
-                await assertClean({ retired: true });
+                assert.equal(panels.get(target.message_id).document.filename.split('.').at(-1), stage === 'render' ? 'ged' : 'html');
+                await assertClean();
             }
         });
         console.log('viewer-relay-ms ' + JSON.stringify(snapshots));
@@ -1129,7 +1152,8 @@ if (process.argv[2] === '--run-bundle') {
         const { eq } = await import('./sdk-mock/db.js');
         const watchdog = await load('tasks/treeWatchdog.js');
         const calls = [], panels = new Map();
-        let serial = 100, hook;
+        let serial = 100, hook, corruptDownload, loseAck;
+        const attachments = new Map();
         const open = async () => {
             await post({ text: '/', message_thread_id: 42 });
             return serial;
@@ -1150,6 +1174,11 @@ if (process.argv[2] === '--run-bundle') {
         await withBotApi(async (method, params) => {
             calls.push({ method, params });
             await hook?.(method, params);
+            if (method === 'getFileContent') {
+                assert.ok(attachments.has(params));
+                const bytes = attachments.get(params);
+                return corruptDownload ? bytes.subarray(1) : bytes;
+            }
             if (method === 'getChatMember') return { status: 'administrator' };
             if (method === 'answerCallbackQuery') { assert.ok(params.text); return true; }
             if (method === 'sendMessage' || method === 'sendDocument') {
@@ -1163,9 +1192,12 @@ if (process.argv[2] === '--run-bundle') {
             if (method === 'editMessageText' && panel.document) throw new BotApiError('there is no text in the message to edit', 400);
             if (method === 'editMessageCaption' && !panel.document) throw new BotApiError('there is no caption in the message to edit', 400);
             if (method === 'editMessageMedia') {
-                panel.document = params.media.media;
+                const file_id = `attachment-${calls.length}`;
+                panel.document = { ...params.media.media, file_id, file_size: params.media.media.bytes.length };
+                attachments.set(file_id, panel.document.bytes);
                 panel.caption = params.media.caption;
                 delete panel.text;
+                if (loseAck && panel.document.filename.endsWith(loseAck)) throw new Error('Lost relay edit response');
             }
             Object.assign(panel, params);
             if (method === 'editMessageMedia' && params.media.media.filename.endsWith('.csv'))
@@ -1209,6 +1241,7 @@ if (process.argv[2] === '--run-bundle') {
             const files = [['gedcom', '.ged'], ['links', '.gedcom'], ['csv', '.csv'], ['html', '.html'], ['epub', '.epub'], ['pdf', '.pdf']];
             for (const [format, ext] of files) {
                 const start = count('sendMessage');
+                const fromCall = calls.length;
                 await click(sourcePanel, 'export:' + format);
                 await drain();
                 assert.equal(last('editMessageMedia').message_id, source);
@@ -1217,6 +1250,16 @@ if (process.argv[2] === '--run-bundle') {
                 assert.deepEqual(sourcePanel.reply_markup, originalMarkup);
                 assert.equal(count('sendMessage'), start);
                 assert.equal(count('sendDocument'), 0);
+                if (format === 'html' || format === 'epub') {
+                    const edits = calls.slice(fromCall).filter(call => call.method === 'editMessageMedia');
+                    assert.deepEqual(edits.map(call => call.params.media.media.filename.split('.').at(-1)),
+                        format === 'html' ? ['ged', 'html'] : ['ged', 'html', 'epub']);
+                    for (const { params } of edits) {
+                        assert.equal(params.message_id, source);
+                        assert.deepEqual(params.reply_markup, originalMarkup);
+                    }
+                    assert.equal(sourcePanel.message_thread_id, 42);
+                }
                 if (format === 'gedcom') assert.match(new TextDecoder().decode(sourcePanel.document.bytes), /^0 HEAD\n[\s\S]+Анна[\s\S]+0 TRLR$/);
                 if (format === 'csv') {
                     const log = (await db.select().from(runtimeJournal).where(eq(runtimeJournal.chatId, chat.id)).get()).content;
@@ -1238,6 +1281,57 @@ if (process.argv[2] === '--run-bundle') {
             assert.equal(count('sendMessage'), sentBeforeBell);
             assert.equal(count('editMessageMedia'), mediaBeforeBell);
             assert.equal(count('deleteMessage'), 0);
+
+            for (const [extension, sequence, downloaded] of [['.ged', ['ged'], 0], ['.html', ['ged', 'html'], 1], ['.epub', ['ged', 'html', 'epub'], 2]]) {
+                const panel = panels.get(await open());
+                const start = calls.length;
+                loseAck = extension;
+                await click(panel, 'export:epub');
+                await drain();
+                loseAck = undefined;
+                const attempted = calls.slice(start);
+                assert.deepEqual(attempted.filter(call => call.method === 'editMessageMedia')
+                    .map(({ params }) => params.media.media.filename.split('.').at(-1)), sequence);
+                assert.equal(attempted.filter(call => call.method === 'getFileContent').length, downloaded);
+                assert.ok(!attempted.some(call => call.method === 'sendDocument' || call.method === 'deleteMessage'));
+                const [{ params: notice }] = attempted.filter(call => call.method === 'sendMessage');
+                assert.match(notice.text, /Не удалось подтвердить публикацию/);
+                assert.equal(notice.message_thread_id, 42);
+                assert.equal(notice.reply_parameters.message_id, panel.message_id);
+            }
+
+            const badInput = panels.get(await open());
+            corruptDownload = true;
+            await click(badInput, 'export:epub');
+            await drain();
+            corruptDownload = false;
+            assert.equal(badInput.document.filename, 'Древо чата.ged');
+            assert.match(last('sendMessage').text, /Этап: render/);
+
+            const vanished = panels.get(await open());
+            await click(vanished, 'export:epub');
+            while (!vanished.document) await next();
+            const beforeMissingMedia = count('sendDocument');
+            panels.delete(vanished.message_id);
+            await drain();
+            assert.equal(count('sendDocument'), beforeMissingMedia);
+            assert.match(last('sendMessage').text, /Пост выгрузки недоступен/);
+
+            const stalled = panels.get(await open());
+            await click(stalled, 'export:epub');
+            while (!stalled.document?.filename.endsWith('.html')) await next();
+            const abandoned = pendingTasks.shift();
+            const abandonedClock = Date.now;
+            Date.now = () => abandonedClock() + 61000;
+            try {
+                const beforeWatchdog = count('sendMessage');
+                await watchdog({}, { task: { name: 'treeWatchdog' } });
+                await runTask(abandoned);
+                await watchdog({}, { task: { name: 'treeWatchdog' } });
+                assert.equal(count('sendMessage'), beforeWatchdog + 1);
+                assert.match(last('sendMessage').text, /Выгрузка EPUB прервана.*Этап: render/);
+                assert.equal(stalled.document.filename, 'Древо чата.html');
+            } finally { Date.now = abandonedClock; }
 
             const failedClose = panels.get(await open());
             const alternativeClose = { ...failedClose, text: 'Карточка',
@@ -1371,6 +1465,18 @@ if (process.argv[2] === '--run-bundle') {
             for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
             assert.equal(await db.$count(gedExportPart), 0);
             assert.equal(count('editMessageMedia'), uploadsAfterHtml);
+
+            const largeEpub = panels.get(await open());
+            const largeStart = calls.length;
+            await click(largeEpub, 'export:epub');
+            await drain();
+            const largeEdits = calls.slice(largeStart).filter(call => call.method === 'editMessageMedia').map(({ params }) => params.media.media);
+            assert.deepEqual(largeEdits.map(file => file.filename.split('.').at(-1)), ['ged', 'html', 'epub']);
+            assert.ok(largeEdits[1].bytes.length > 4 * 1024 * 1024);
+            assert.deepEqual(largeEdits[1].bytes, largeMenu.document.bytes);
+            verifyEpubZip(largeEdits[2].bytes);
+            for (let i = 0; i < 32 && await db.$count(gedExportPart); i++) await watchdog({}, { task: { name: 'treeWatchdog' } });
+            assert.equal(await db.$count(gedExportPart), 0);
 
             const beforePdf = count('editMessageMedia');
             await command('/pdf');
@@ -2777,7 +2883,7 @@ if (process.argv[2] === '--run-bundle') {
         const dir = mkdtempSync(join(tmpdir(), 'lr-tgcloud-viewer-relay-'));
         t.after(() => rmSync(dir, { recursive: true, force: true }));
         const out = execFileSync(process.execPath, ['dev/tgcloud-check.mjs', '--run-bundle', '--viewer-relay'], {
-            cwd: repo, encoding: 'utf8', timeout: 180000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
+            cwd: repo, encoding: 'utf8', timeout: 240000, env: { ...process.env, LR_DEV_DB: join(dir, 'cloud.json') },
         });
         t.diagnostic(out.split('\n').find(line => line.startsWith('viewer-relay-ms ')));
     });

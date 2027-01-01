@@ -50,6 +50,7 @@ if (fresh && fs.existsSync(dbAbs)) fs.unlinkSync(dbAbs);
 
 // ---- шина api-вызовов мока → консоль ----
 let counter = 0;   // номер сообщения [N]
+let fileSeq = 0;
 let updSeq = 0;    // update_id
 const messages = []; // { n, text, markup, flat }
 let docDir = '';   // каталог сохранённых документов — лениво, один на процесс
@@ -218,7 +219,13 @@ globalThis.__tgdev = {
                 console.log(`    → ${p}`);
             }
             if (caption) console.log('    caption: ' + caption);
-            return { message_id: n, chat: { id: CHAT, type: CHAT_TYPE } };
+            let document;
+            if (doc.bytes && localSQLite && !WB) {
+                const file_id = `export-${++fileSeq}`;
+                (globalThis.__tgdev.files ??= {})[file_id] = doc.bytes;
+                document = { file_id, file_name: doc.filename, file_size: size };
+            }
+            return { message_id: n, chat: { id: CHAT, type: CHAT_TYPE }, document };
         } else if (method === 'sendMediaGroup') {
             const result = [];
             for (const item of params.media || []) {
