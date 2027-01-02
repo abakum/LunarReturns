@@ -67,7 +67,14 @@ parentPort.on('message', async ({ op, input }) => {
             result = job.keys = focusListKeys(data.pairsOf(), data.spousesOf(), heroKey, radius, k => sex.get(k) ?? null);
             break;
         }
-        case 'gedcom': result = getGed(); break;
+        case 'gedcom': {
+            if (radius === 0) {
+                job.keys = data.unlimitedGedcomSelection(heroXref, job.keys?.familyXref);
+                if (!job.keys) { result = null; break; }
+            }
+            result = getGed();
+            break;
+        }
         case 'gedcom_slice': {
             const { cursor, deadline, maxLines = Infinity } = input;
             let seen = 0, count = 0, bytes = 0, done = true, block = [];

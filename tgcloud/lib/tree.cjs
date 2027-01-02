@@ -58,6 +58,45 @@ function focusKeys(pairs, key, radius, spousePairs = [], check) {
     return makeFocusWalk(pairs, spousePairs, check)(key, radius);
 }
 
+function unlimitedFocusKeys(pairs, spouses, roots) {
+    const parents = new Map(), children = new Map();
+    const add = (map, key, value) => {
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(value);
+    };
+    for (const [p, c] of pairs) {
+        add(parents, c, p);
+        add(children, p, c);
+    }
+    const blood = new Set(roots);
+    // Set iteration visits newly added entries, so each pass also handles cycles.
+    for (const key of blood) for (const parent of parents.get(key) ?? []) blood.add(parent);
+    for (const key of blood) for (const child of children.get(key) ?? []) blood.add(child);
+    const selected = new Set(blood);
+    for (const [a, b] of spouses) {
+        if (blood.has(a)) selected.add(b);
+        if (blood.has(b)) selected.add(a);
+    }
+    return [...selected];
+}
+
+function unlimitedGedcomSelection(people, families, children, heroXref, family = false) {
+    const byId = new Map(people.map(p => [p.xref, p]));
+    const target = family && families.find(f => f.xref === heroXref);
+    const roots = (family ? [target?.husb, target?.wife] : [heroXref]).filter(x => byId.has(x));
+    if (!roots.length) return null;
+    const links = [], spouses = [], parents = new Map();
+    for (const { xref, husb, wife } of families) {
+        const pair = [husb, wife].filter(x => byId.has(x));
+        parents.set(xref, pair);
+        if (pair.length === 2 && husb !== wife) spouses.push(pair);
+    }
+    for (const { fam, indi } of children) if (byId.has(indi))
+        for (const parent of parents.get(fam) ?? []) links.push([parent, indi]);
+    return { xrefs: unlimitedFocusKeys(links, spouses, roots),
+        heroXref: roots.find(x => (byId.get(x).birtD ?? byId.get(x).birt_d) != null) ?? roots[0] };
+}
+
 function walkFocus(kidsOf, parentsOf, spousesOf, key, radius, check) {
     // обход состояний (узел, вверх, вниз); на узле — недоминируемые вектора
     const best = new Map([[key, [[0, 0, 0]]]]);
@@ -547,4 +586,4 @@ function gedcomBacklinks(fams, adoptedOf) {
     return { personLinks, stubLinks };
 }
 
-module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, prepareFocusList, focusListText, focusEventPrefix, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };
+module.exports = { COMMAND_MAX_RADIUS, isExactEvent, isAnniversary, normalizeFocusRadius, focusListMessage, familyXref, focusDepth, focusKeys, unlimitedFocusKeys, unlimitedGedcomSelection, focusGraphDist, focusGraphKeys, focusHasPair, focusWithSpouses, focusListKeys, prepareFocusList, focusListText, focusEventPrefix, prepareReplySearch, searchKinshipPossible, searchProgressHead, searchChain, searchRadius, focusSearch, eventListText, eventListPrefix, famsByGenerations, gedcomBacklinks };

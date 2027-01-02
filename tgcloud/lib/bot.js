@@ -1968,7 +1968,9 @@ async function sendWorkDocument(chatId, message, format, make, journal, trace, f
 }
 
 async function localExportDocument(local, format, chatId, settings, input, signal, progress) {
-    const { caption, name, bytes, type } = await local.buildExport(chatId, format, settings, input, signal, progress);
+    const artifact = await local.buildExport(chatId, format, settings, input, signal, progress);
+    if (!artifact) return [null, null, REPLY_TARGET_ERROR];
+    const { caption, name, bytes, type } = artifact;
     return [caption, new InputFile(bytes, name ?? fileBaseOf(caption) + (format === 'gedcom' ? '.ged' : '.' + format), { type })];
 }
 
@@ -2084,7 +2086,7 @@ export async function prepareFocusedViewer(chatId, format, { keys, head, heroKey
         return { title, name: (heroKey ? fileBase : fileBaseOf(title)) + '.pdf', type: 'application/pdf', model, metadata,
             annotations: Object.fromEntries(texts) };
     }
-    const base = selector ? fileBaseOf(focusHead(publicKey, radius)) : epubBase(publicKey, radius);
+    const base = selector && radius !== 0 ? fileBaseOf(focusHead(publicKey, radius)) : fileBase;
     const anchor = selector?.heroXref ?? heroXref;
     const { pairs, spouses } = options.graph;
     let annotations;

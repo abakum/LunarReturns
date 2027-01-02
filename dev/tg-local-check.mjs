@@ -10,6 +10,15 @@ import cards from '../tgcloud/lib/card-buttons.cjs';
 import { unzipSync, strFromU8 } from 'fflate';
 import { packTableRows, packToCsv } from '../tgcloud/lib/parse.cjs';
 import { tableXlsx } from '../tgcloud/lib/xlsx.cjs';
+import { unlimitedFocusKeys } from '../tgcloud/lib/tree.cjs';
+
+test('unlimited GEDCOM selection stops at cycles and does not expand spouses or other parents', () => {
+    const pairs = [['ancestor', 'hero'], ['hero', 'ancestor'], ['hero', 'child'], ['otherParent', 'child'], ['hero', 'sibling'],
+        ['sibling', 'nephew'], ['inLaw', 'spouse'], ['outsider', 'stranger']];
+    const spouses = [['sibling', 'spouse'], ['spouse', 'secondSpouse']];
+    assert.deepEqual(new Set(unlimitedFocusKeys(pairs, spouses, ['hero'])), new Set(['hero', 'ancestor', 'child', 'sibling', 'nephew', 'spouse']));
+    assert.deepEqual(unlimitedFocusKeys(pairs, spouses, []), []);
+});
 
 test('installed Telegram handlers persist chat data and cursor in SQLite', { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
@@ -714,20 +723,37 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     }
     const standChat = 135;
     await run({ updates: [message(21000, standChat, '-Анна 1950-01-07\n--Борис 1970-01-07\n---Вера 2000-01-07')] });
+    const full = message(21001, standChat, '/gedcom0@test_bot Анна 1950-01-07');
+    full.message.message_thread_id = 42;
+    const malformed = message(21002, standChat, '/gedcom0');
+    malformed.message.reply_to_message = message(20900, standChat + 1, 'Анна 1950-01-07').message;
+    const focusStart = replies.length;
+    await run({ updates: [full, malformed] });
+    const focusReplies = replies.slice(focusStart);
+    const work = focusReplies.find(([method, args]) => method === 'sendMessage' && args.reply_parameters?.message_id === 21001);
+    assert.equal(work[1].message_thread_id, 42);
+    assert.match(work[1].text, /🧬⏳/);
+    const uploadedFocus = focusReplies.filter(([method]) => method === 'editMessageMedia');
+    assert.equal(uploadedFocus.length, 1);
+    assert.equal(uploadedFocus[0][1].file.name, 'Анна 1950-01-07.ged');
+    assert.match(await uploadedFocus[0][1].file.text(), /1 NAME Вера/);
+    assert.ok(focusReplies.some(([method, args]) => method === 'sendMessage' && args.reply_parameters?.message_id === 21002));
     for (const [i, cmd, expected, fail] of [
         [1, '/chtml', ['ged', 'html']], [2, '/chtml1 Анна 1950-01-07', ['ged', 'html']],
         [3, '/cepub', ['ged', 'html', 'epub']], [4, '/cepub1 Анна 1950-01-07', ['ged', 'html', 'epub']],
         [5, '/cepub', ['ged', 'html'], 'download'], [6, '/cepub', ['ged', 'html'], 'unconfirmed'],
         [7, '/cepub', ['ged', 'html'], 'cancel'],
+        [9, '/html0@test_bot Анна 1950-01-07', ['ged', 'html']],
+        [10, '/html0 Анна 1950-01-07', ['ged'], 'ged-download'],
     ]) {
-        const update = message(21000 + i, standChat, cmd);
+        const update = message(21002 + i, standChat, cmd);
         update.message.message_thread_id = 42;
         const begin = replies.length, logStart = logs.length, documents = new Map(), uploaded = new Map();
         const fetches = [];
         const entered = Promise.withResolvers();
         let htmlUpload;
         await run({ updates: [update], documents, ...(fail === 'cancel' && { async next(offset) {
-            if (offset !== 21000 + i + 1) return;
+            if (offset !== update.update_id + 1) return;
             await entered.promise;
             return [{ update_id: offset, callback_query: { id: 'stand-cancel',
                 data: JSON.parse(htmlUpload.reply_markup).inline_keyboard[0][0].callback_data,
@@ -743,6 +769,7 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
                     if (args.file_id === 'html') assert.deepEqual(kinds, ['viewer-epub-meta']);
                 } finally { reader.close(); }
                 if (fail === 'download' && args.file_id === 'html') return ok({ file_path: 'missing' });
+                if (fail === 'ged-download') return ok({ file_path: 'missing' });
                 if (fail === 'cancel' && args.file_id === 'html') {
                     entered.resolve();
                     if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
@@ -768,13 +795,18 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
         assert.deepEqual(panel.reply_parameters, { message_id: update.message.message_id, allow_sending_without_reply: true });
         assert.equal(panel.message_thread_id, 42);
         assert.deepEqual(fetches, expected.includes('epub') || ['download', 'cancel'].includes(fail) ? ['ged', 'html'] : ['ged']);
-        const stages = logs.slice(logStart).filter(line => /^Telegram local: c(?:html|epub) /.test(line)).map(line => JSON.parse(line.slice(line.indexOf('{'))));
+        const stages = logs.slice(logStart).filter(line => /^Telegram local: (?:chtml|cepub|html0) /.test(line)).map(line => JSON.parse(line.slice(line.indexOf('{'))));
         const gedSent = stages.findIndex(entry => entry.stage === 'sent' && entry.phase === 'publish-gedcom');
         assert.ok(gedSent >= 0 && stages.findIndex(entry => entry.stage === 'start' && entry.phase === 'model') > gedSent);
         const data = text => JSON.parse(text.match(/<script id="tree-data"[^>]*>(?:<!\[CDATA\[)?(\{[\s\S]*?\})(?:\]\]>)?<\/script>/)[1]);
-        const html = data(strFromU8(uploaded.get('html')));
-        assert.equal(html.gedcom, strFromU8(uploaded.get('ged')));
-        assert.equal(html.gedcom.includes('Вера'), !cmd.includes('Анна'));
+        const gedcom = strFromU8(uploaded.get('ged'));
+        const html = uploaded.has('html') && data(strFromU8(uploaded.get('html')));
+        if (html) assert.equal(html.gedcom, gedcom);
+        assert.equal(gedcom.includes('Вера'), !cmd.includes('Анна') || cmd.startsWith('/html0'));
+        if (cmd.startsWith('/html0')) {
+            assert.equal(gedcom, await uploadedFocus[0][1].file.text());
+            assert.deepEqual(media.map(({ file }) => file.name), expected.map(ext => `Анна 1950-01-07.${ext}`));
+        }
         if (uploaded.has('epub')) {
             const epub = unzipSync(uploaded.get('epub'));
             assert.equal(strFromU8(epub.mimetype), 'application/epub+zip');

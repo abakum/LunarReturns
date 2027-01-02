@@ -74,7 +74,7 @@ function zipFiles(files, modified, check) {
 
 function epubBase(heroKey, radius = 1) {
     if (!heroKey) return 'Древо чата';
-    const prefix = radius + ' ';
+    const prefix = radius === 0 ? '' : radius + ' ';
     const space = / \d{4}(?:-(?:\d{2}-\d{2})?)?$/.exec(heroKey)?.index ?? heroKey.length;
     const date = heroKey.slice(space);
     const name = fileBaseOf(heroKey.slice(0, space).replace(/[\x00-\x1f\x7f]/g, ' '));

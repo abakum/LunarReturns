@@ -12,6 +12,76 @@ import vkTap from '../vk/handlers/message_event.js';
 const platforms = { vk: ['dev/vk-repl.mjs', '--long-poll'],
     tg: ['dev/repl.mjs', '--local', '--private'], wb: ['dev/repl.mjs', '--wb', '--private'] };
 const wbReplacement = '🧬 Идёт замена древа ⏳';
+
+test('local TG: /gedcom0 and /html0 by reply or address export only the unlimited focus', async t => {
+    const { trace, sent } = await run(t, 'tg', [
+        'Герой 1950-01-07', '>2 /gedcom9', '>2 /gedcom0', '/gedcom0 Герой 1950-01-07', '/gedcom',
+        '/gedcom0', '/gedcom0 Неизвестный 1900-01-01', '/gedcom0@other_bot Герой 1950-01-07',
+        '/gedcom0 Боковая родня+Супруга родни 1980-01-07', '/gedcom0 ТолькоГод 1800', '/gedcom0 Дубль 1900-01-01',
+        '>2 /html0', '/html0 Герой 1950-01-07', '/html0 Боковая родня+Супруга родни 1980-01-07',
+        '/html0', '/html0 Неизвестный 1900-01-01', '/html0 Дубль 1900-01-01',
+        '/hide1', '/gedcom0 Герой 1950-01-07', '/html0 Герой 1950-01-07', '',
+    ].join('\n'), {}, undefined, db => {
+        db.exec(`INSERT INTO lr_poll_state(id,bot_id,offset) VALUES(1,999,0);
+            INSERT INTO indi(chat,xref,name,birt_d,note) VALUES (1,'P0','Герой','1950-01-07','Секрет'),
+                (1,'PA','Предок','1920-01-07',NULL),(1,'PB','Боковая родня','1953-01-07',NULL),
+                (1,'PS','Супруга родни','1955-01-07',NULL),(1,'PP','Родитель супруги','1925-01-07',NULL),
+                (1,'PO','Посторонний','1960-01-07',NULL);
+            INSERT INTO indi(chat,xref,name) VALUES (1,'PN','Бездатная родня');
+            INSERT INTO indi(chat,xref,name,birt_d,birt_abt) VALUES (1,'PY','ТолькоГод','1800-01-01',2),
+                (1,'PD1','Дубль','1900-01-01',0),(1,'PD2','Дубль','1900-01-01',0);
+            INSERT INTO fam(chat,xref,husb,wife,marr_d) VALUES (1,'FA','PA',NULL,NULL),(1,'FB','PB','PS','1980-01-07'),(1,'FC','PP',NULL,NULL);
+            INSERT INTO chil(chat,fam,indi) VALUES (1,'FA','P0'),(1,'FA','PB'),(1,'FB','PN'),(1,'FC','PS');
+            INSERT INTO links(chat,p,c) VALUES (1,'Предок 1920-01-07','Герой 1950-01-07'),
+                (1,'Предок 1920-01-07','Боковая родня 1953-01-07'),(1,'Родитель супруги 1925-01-07','Супруга родни 1955-01-07');`);
+        const person = db.prepare('INSERT INTO indi(chat,xref,name,birt_d) VALUES(1,?,?,?)');
+        const family = db.prepare('INSERT INTO fam(chat,xref,husb) VALUES(1,?,?)');
+        const child = db.prepare('INSERT INTO chil(chat,fam,indi) VALUES(1,?,?)');
+        const edge = db.prepare('INSERT INTO links(chat,p,c) VALUES(1,?,?)');
+        for (let i = 1; i <= 11; i++) {
+            const date = `${1950 + 2 * i}-01-07`;
+            person.run('P' + i, 'Потомок ' + i, date);
+            family.run('F' + i, 'P' + (i - 1));
+            child.run('F' + i, 'P' + i);
+            edge.run(`${i === 1 ? 'Герой' : `Потомок ${i - 1}`} ${1950 + 2 * (i - 1)}-01-07`, `Потомок ${i} ${date}`);
+        }
+        db.prepare("INSERT OR REPLACE INTO meta(k,v) VALUES ('checkedDate',?)").run(new Date(Date.now() + 10800000).toISOString().slice(0, 10));
+    });
+    const attachments = trace.filter(row => row.method === 'editMessageMedia');
+    const html = attachments.filter(row => row.file.endsWith('.html'));
+    const originals = html.map(row => attachments.find(part => part.params.message_id === row.params.message_id && part.file.endsWith('.ged')));
+    const files = attachments.filter(row => row.file.endsWith('.ged') && !originals.includes(row));
+    assert.deepEqual(files.map(row => row.file), ['9 Герой 1950-01-07.ged', 'Герой 1950-01-07.ged',
+        'Герой 1950-01-07.ged', 'Древо чата.ged', 'Боковая родня+Супруга родни 1980-01-07.ged', 'ТолькоГод 1800-01-01.ged', 'Герой 1950-.ged']);
+    const [bounded, quoted, addressed, whole, family, approximate, hidden] = files.map(row => Buffer.from(row.base64, 'base64').toString());
+    assert.equal(quoted, addressed);
+    assert.doesNotMatch(bounded, /^1 NAME Потомок 11$/m);
+    for (const name of ['Предок', 'Боковая родня', 'Супруга родни', 'Бездатная родня', 'Потомок 11'])
+        assert.ok(quoted.includes(`1 NAME ${name}\n`), name);
+    assert.doesNotMatch(quoted, /Посторонний|Родитель супруги/);
+    assert.match(whole, /1 NAME Посторонний/);
+    assert.match(family, /1 NAME Родитель супруги/);
+    assert.match(family, /1 NAME Потомок 11\n/);
+    assert.doesNotMatch(family, /Посторонний/);
+    assert.match(approximate, /2 DATE 1800\n/);
+    assert.doesNotMatch(hidden, /Секрет/);
+    assert.ok(sent('Отправьте /gedcom0 в ответ на карточку'));
+    assert.ok(sent('Отправьте /html0 в ответ на карточку'));
+    assert.ok(sent('Найдено несколько записей.'));
+    assert.ok(!attachments.some(row => row.params.message_id === 2));
+    assert.deepEqual(html.map(row => row.file), ['Герой 1950-01-07.html', 'Герой 1950-01-07.html',
+        'Боковая родня+Супруга родни 1980-01-07.html', 'Герой 1950-.html']);
+    for (const [i, row] of html.entries()) {
+        const original = originals[i];
+        assert.equal(original.file, row.file.replace(/\.html$/, '.ged'));
+        assert.ok(attachments.indexOf(original) < attachments.indexOf(row));
+        const data = JSON.parse(Buffer.from(row.base64, 'base64').toString().match(/<script id="tree-data" type="application\/json">(.*?)<\/script>/s)[1]);
+        assert.equal(data.gedcom, Buffer.from(original.base64, 'base64').toString());
+        assert.equal(data.gedcom, [quoted, addressed, family, hidden][i]);
+        assert.equal(data.heroXref, i === 2 ? 'PB' : 'P0');
+    }
+});
+
 function worksheet(row) {
     let bytes = Buffer.from(row.base64, 'base64');
     if (row.method === 'upload') {

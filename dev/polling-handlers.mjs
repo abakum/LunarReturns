@@ -405,9 +405,9 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             }
         }
     }
-    async function cloudHtmlStand(incoming, command, radius, postRelay) {
+    async function runViewerRelay(incoming, command, radius, postRelay, resolved) {
         const budgetMs = gedcomBudget;
-        const commandName = postRelay === 'epub' ? 'cepub' : 'chtml';
+        const commandName = radius === 0 ? 'html0' : postRelay === 'epub' ? 'cepub' : 'chtml';
         const chatId = incoming.chat.id, user = incoming.from?.id, key = randomBytes(12).toString('hex');
         const reply = { chat_id: chatId, ...(incoming.message_thread_id > 0 && { message_thread_id: incoming.message_thread_id }),
             reply_parameters: { message_id: incoming.message_id, allow_sending_without_reply: true } };
@@ -421,10 +421,10 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             if (!file || file === ':memory:') return await call('sendMessage', { ...reply, text: `Для /${commandName} нужна SQLite-база на диске.` }, signal, true);
             const { wbViewerSchema, readWbViewerOutput } = await import('../runtime/wb-chtml.mjs');
             const quoted = incoming.reply_to_message;
-            const whole = !command && !quoted;
-            const card = !command && quoted?.from?.id === bot.id
+            const whole = !resolved && !command && !quoted;
+            const card = !resolved && !command && quoted?.from?.id === bot.id
                 ? quoted.reply_markup?.inline_keyboard?.flat().map(b => cards.decodeCard(b.callback_data)).find(c => c?.chat === chatId) : null;
-            const matches = await state.isolated(() => {
+            const matches = resolved ? [resolved] : await state.isolated(() => {
                 if (card) {
                     const rec = eventAt(state.connection, chatId, card.xref, card.kind);
                     return rec && cards.fingerprint(rec) === card.hash ? [rec] : [];
@@ -433,7 +433,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 return addressedEvents(state.connection, chatId, text);
             });
             const rec = matches[0];
-            if (!whole && (matches.length !== 1 || rec?.d == null)) return await call('sendMessage', { ...reply, text: matches.length > 1
+            if (!whole && (matches.length !== 1 || rec?.d == null && radius !== 0)) return await call('sendMessage', { ...reply, text: matches.length > 1
                 ? eventConflicts.report(matches) : `Для /${commandName} укажите однозначное имя и дату или ответьте на карточку.` }, signal, true);
             await state.isolated(() => state.connection.exec(`CREATE TABLE IF NOT EXISTS ged_export_job (
                 job_key TEXT PRIMARY KEY, progress TEXT NOT NULL, expires INTEGER NOT NULL); ${wbViewerSchema}`));
@@ -443,9 +443,10 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 UNION ALL SELECT 1 FROM chil WHERE chat=? LIMIT 1`).get(chatId, chatId)))
                 return await call('sendMessage', { ...reply, text: 'связей пока нет' }, signal, true);
             const settings = await getSettings(chatId);
-            let viewer = { format: 'html', stage: 'read', settings, input: whole ? { head: 'Древо чата', radius: 1 } : { heroKey: `${rec.n} ${rec.d}`,
+            let viewer = { format: 'html', stage: 'read', settings, input: whole ? { head: 'Древо чата', radius: 1 } : { heroKey: rec.d == null ? rec.n : `${rec.n} ${rec.d}`,
                 heroXref: rec.fx ?? rec.xref, family: !!rec.fx, radius, dd: rec.dd, dabt: rec.dabt }, ...(postRelay && { postRelay }) };
-            const label = `${whole ? viewer.input.head : postRelay && settings.hide ? 'Фрагмент древа' : `${radius} ${viewer.input.heroKey}`}\n${exportProgress(postRelay ?? 'html')}`;
+            const label = `${whole ? viewer.input.head : postRelay && settings.hide ? 'Фрагмент древа'
+                : (radius === 0 ? '' : `${radius} `) + viewer.input.heroKey}\n${exportProgress(postRelay ?? 'html')}`;
             const panel = await call('sendMessage', { ...reply, text: label, reply_markup: markup }, signal, true);
             if (!(Number.isSafeInteger(panel?.message_id) && panel.message_id > 0)) throw new Error('HTML panel not confirmed');
             target = { chat_id: chatId, message_id: panel.message_id };
@@ -561,7 +562,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                  reason: postRelay && /^(?:Viewer (?:input (?:size|metadata) mismatch|publication not confirmed)|Invalid relay (?:GEDCOM|HTML)|GEDCOM step deadline)$/.test(error.message) ? error.message : undefined });
             if (target && !signal.aborted) {
                 await dots.flush();
-                const text = publishing && postRelay ? `Стенд /${commandName}: не удалось подтвердить публикацию. Проверьте вложение перед повтором.`
+                const text = publishing && postRelay ? `/${commandName}: не удалось подтвердить публикацию. Проверьте вложение перед повтором.`
                     : /^VIEWER_DB_(?:READ|WRITE)$/.test(error.code) || /^(?:HTML|EPUB): лимит /.test(error.message) ? error.message
                         : `Не удалось завершить шаг ${postRelay?.toUpperCase() ?? 'HTML'} за заданный бюджет или подтвердить отправку.`;
                 if (postRelay && (lastFile || publishing)) {
@@ -613,7 +614,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             const arg = htmlStand[4] ?? '';
             if (/(?:^|\s)--(?:budget|profile)(?:=\S*)?(?:\s|$)/.test(arg)) return call('sendMessage', { chat_id: incoming.chat.id,
                 text: `Стенд /c${format} использует только облачный профиль и бюджет.`, ...(thread > 0 && { message_thread_id: thread }) });
-            return cloudHtmlStand(incoming, arg, +(htmlStand[2] ?? 1), platform === 'tg' ? format : undefined);
+            return runViewerRelay(incoming, arg, +(htmlStand[2] ?? 1), platform === 'tg' ? format : undefined);
         }
         if (platform === 'wb' && state && update.message && !incoming.reply_to_message && !incoming.from?.is_bot) {
             const today = /^\/ctoday(?:@(\w+))?(?:\s+(.*))?$/i.exec(incoming.text?.trim() ?? '');
@@ -998,6 +999,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             try {
                 const caption = await lease.step('public_head');
                 const result = await lease.step(format);
+                if (format === 'gedcom' && input.radius === 0 && result === null) return null;
                 const [name, bytes] = Array.isArray(result) ? result
                     : [await lease.step('filename_base') + (format === 'gedcom' ? '.ged' : '.pdf'), result];
                 return { caption, name, bytes: typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes, type: mime[format] };
@@ -1143,7 +1145,8 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             stopDna = state.watchWork?.();
         } : undefined, buildExport, openExport: dna ? (chat, settings, input, signal = exportSignal, onProgress = () => dnaProgress?.show()) =>
             openExport(chat, settings, input, signal, onProgress) : undefined }
-            : { ...local, buildExport, parseImport, buildFlat, ...spreadsheets, publishAttachment };
+            : { ...local, buildExport, parseImport, buildFlat, ...spreadsheets, publishAttachment,
+                ...(platform === 'tg' && state && { relayHtml0: rec => runViewerRelay(incoming, '', 0, 'html', rec) }) };
         if (local.focusBell) context.focusBell = focusWithProgress;
         let answered = false;
         const acknowledge = (text, params = {}) => {

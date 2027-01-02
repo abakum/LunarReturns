@@ -1,5 +1,5 @@
 'use strict';
-const { famsByGenerations, focusKeys, gedcomBacklinks } = require('./tree.cjs');
+const { famsByGenerations, focusKeys, unlimitedGedcomSelection, gedcomBacklinks } = require('./tree.cjs');
 const { gedNoteLines, NOT_FOR_GRAFT } = require('./parse.cjs');
 const { localRecord, DEAT_Y_ABT, familyEvent } = require('./event-time.cjs');
 const { flatTreeText, subsetBranch } = require('./flat.cjs');
@@ -477,7 +477,9 @@ function createExportData({ people, families, children, pairs, settings }, publi
         return flatTreeText(...(privacy ? privacy.rows([ordered, branch]) : [ordered, branch]));
     }
 
-    return { gedcomText, gedcomRecords, flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, filenameBase, exportFlatText,
+    return { gedcomText, gedcomRecords,
+        unlimitedGedcomSelection: (heroXref, familyXref) => unlimitedGedcomSelection(people, families, children, familyXref ?? heroXref, Boolean(familyXref)),
+        flatRows, chatFlatText, branchFlatText, prepareChart, publicHead, filenameBase, exportFlatText,
         exportBranchText: key => branchFlatText(key, privacyOf()),
         exportChart, exportViewer, personsOf, spousesOf, pairsOf };
 }

@@ -5,7 +5,7 @@ import { epubBase, epubFiles, epubViewerSections, viewerWithChart, zipCrc, zipEn
 import deflate from './epub-deflate.cjs';
 import { CHART_MAX, checkChartLimit, fileBaseOf } from './chart.cjs';
 import { exportPrivacy } from './export-privacy.cjs';
-import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, normalizeFocusRadius } from './tree.cjs';
+import { COMMAND_MAX_RADIUS, focusDepth, focusListKeys, normalizeFocusRadius, unlimitedGedcomSelection } from './tree.cjs';
 import { escapeViewerJson } from './viewer.cjs';
 import { readViewerPage, viewerPageRows, viewerPartSize, viewerParts, viewerReadBytes, writeViewerBlocks } from './viewer-io.js';
 
@@ -46,6 +46,12 @@ const limitError = (format, scope = 'preparation', detail = '') => {
 function selection(source, input, format, deadline) {
     if (!input.heroKey) return input;
     const { heroKey, heroXref, family, dd, dabt } = input;
+    if (input.radius === 0) {
+        const keys = unlimitedGedcomSelection(source.people, source.families, source.children, heroXref, family);
+        if (!keys) throw new Error('Viewer target no longer exists');
+        if (Date.now() >= deadline) throw limitError(format, 'selection_time');
+        return { heroKey, heroXref, radius: 0, head: focusHead(heroKey, 0, dd, dabt).slice(2), keys };
+    }
     const byXref = new Map(source.people.map(r => [r.xref, r]));
     const keyOf = r => r?.birtD == null ? null : `${r.name} ${r.birtD}`;
     const sex = new Map(source.people.filter(r => r.birtD != null).map(r => [keyOf(r), r.sex || null]));

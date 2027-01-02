@@ -38,18 +38,22 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "Замена всего древа из .ged (GEDCOM) или .gedcom (роспись) требует подтверждения (Нет / Да). При «Да» бот сначала выгружает резерв, если древо не пустое. Если резерв не удалось выгрузить, замена отменяется.\n\n"
     + "Формат росписи: https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md";
 
-function helpText(settings = {}, scheduled = true, xlsx = false) {
+const GEDCOM0_HELP = '/gedcom0 в ответ на карточку или /gedcom0 Имя ДР — родня без ограничения радиуса.\n';
+const HTML0_HELP = '/html0 в ответ на карточку или /html0 Имя ДР — та же родня, GEDCOM заменяется на HTML.\n';
+
+function helpText(settings = {}, scheduled = true, xlsx = false, gedcom0 = false) {
     const help = scheduled ? HELP : HELP.replace(DAILY_HELP, CLOUD_DAILY_HELP);
-    return (xlsx ? help.replace('🧾 — таблица CSV.', '🧾 — таблица XLSX.')
+    const formats = xlsx ? help.replace('🧾 — таблица CSV.', '🧾 — таблица XLSX.')
         .replace('/csv — та же роспись одним файлом .csv.', '/xlsx — роспись одним файлом .xlsx; /csv — прежняя таблица .csv.')
-        .replace('.epub и .csv оставлять', '.epub, .csv и .xlsx оставлять') : help)
+        .replace('.epub и .csv оставлять', '.epub, .csv и .xlsx оставлять') : help;
+    return (gedcom0 ? formats.replace(/(^\/gedcom[^\n]*\n)/m, '$1' + GEDCOM0_HELP + HTML0_HELP) : formats)
         .replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
         .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
         .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
 }
 
 function isHelpText(text) {
-    const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)');
+    const normalized = text?.replace(GEDCOM0_HELP, '').replace(HTML0_HELP, '').replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)');
     return normalized === HELP || normalized === helpText({}, false) || normalized === helpText({}, true, true) || normalized === HELP.replace(DAILY_HELP, '');
 }
 
@@ -108,6 +112,7 @@ function resolveReplyRecord(records, text, bot = false, context = null, strict =
 }
 
 const TREE_EXPORT_COMMAND = /^\/(gedcom|epub|pdf|html)([1-9])?(?:@\S+)?$/i;
+const UNLIMITED_EXPORT_COMMAND = /^\/(gedcom|html)0(?:@(\w+))?(?:[ \t]+([^\r\n\u2028\u2029]+))?$/i;
 const BELL_COMMAND = /^\/bell([1-9])?(?:@\S+)?$/i;
 const CHAT_SWITCH_COMMAND = /^\/(bell)([01])(?:@[a-z0-9_]+)?$/i;
 const CHAT_SWITCH_REPLY_ERROR = 'Отправьте переключатель без ответа на сообщение.';
@@ -125,7 +130,7 @@ function addressedExport(text) {
 function chatPersonKey(name, date, abt) {
     if (!name || name !== name.trim() || /^[\/+\-=]/.test(name) || /[#\x00-\x1f\x7f\u2028\u2029]/.test(name)) return null;
     const query = '/' + name + (date != null ? ' ' + approxOut(date, abt) : '');
-    if (TREE_EXPORT_COMMAND.test(query) || BELL_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
+    if (TREE_EXPORT_COMMAND.test(query) || UNLIMITED_EXPORT_COMMAND.test(query) || BELL_COMMAND.test(query) || CHAT_SWITCH_COMMAND.test(query)
         || /^\/(?:start|today|links|csv|trim[01]|fynny[01]|hide[01])(?:@\S+)?$/i.test(query)) return null;
     return query;
 }
@@ -182,5 +187,5 @@ function jubileeText(rec, note, detail = false, year) {
 }
 
 module.exports = { REPLY_TARGET_ERROR, GEDCOM_BACKUP_NAME, HELP, helpText, isHelpText, approxOut, eventDate, jubileeText, findShownRecord, replyHeader, resolveReplyRecord,
-    TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
+    TREE_EXPORT_COMMAND, UNLIMITED_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius, CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText,
     chatPersonKey, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport, telegramCaption };

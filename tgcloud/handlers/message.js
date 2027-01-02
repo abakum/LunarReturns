@@ -6,7 +6,7 @@ import { fileBaseOf } from '../lib/chart.cjs';
 import { parseSearchQuery, personSearchLines } from '../lib/flat.cjs';
 import { jubileeText } from '../lib/text.js';
 import { COMMAND_MAX_RADIUS, normalizeFocusRadius, focusListMessage, focusSearch, searchChain, searchRadius, searchProgressHead, prepareReplySearch } from '../lib/tree.cjs';
-import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
+import { REPLY_TARGET_ERROR, resolveReplyRecord, TREE_EXPORT_COMMAND, UNLIMITED_EXPORT_COMMAND, BELL_COMMAND, exportReplyRadius,
     CHAT_SWITCH_COMMAND, CHAT_SWITCH_REPLY_ERROR, chatSwitchText, findPersonSearch, weddingSearchKey, findWeddingSearch, addressedExport, replyHeader } from '../lib/text.cjs';
 import {
     helpText, startMarkup, chatAdmin, canDeleteChatTree, getSettings, patchSetting, todayMessages, jubileeMarkup, sendLong,
@@ -398,6 +398,26 @@ export async function handleMessage(message, ctx, journal) {
     const focus = local ?? fileExport;
     const listConflicts = rows => sendLong(chatId, conflictReport(rows), undefined, undefined, message.message_id, false, journal,
         { threadId: message.message_thread_id });
+    const unlimited = local?.platform === 'tg' && local.buildExport && UNLIMITED_EXPORT_COMMAND.exec(text);
+    if (unlimited) {
+        const [, kind, bot, target] = unlimited;
+        const format = kind.toLowerCase(), command = '/' + format + '0';
+        if (bot && bot.toLowerCase() !== (await api.getMe({})).username?.toLowerCase()) return;
+        let resolved;
+        if (target) {
+            const rows = await local.addressedEvents(chatId, target);
+            if (rows.length > 1) return listConflicts(rows);
+            resolved = rows[0];
+        } else if (message.reply_to_message) {
+            resolved = await resolveReply(chatId, message.reply_to_message, local.cards, false, conflicts, journal,
+                undefined, local.focusEventAt, local.addressedEvents);
+            if (resolved?.conflicts) return listConflicts(resolved.conflicts);
+        }
+        if (!resolved) return api.sendMessage({ chat_id: chatId, ...reply, text: target || message.reply_to_message
+            ? REPLY_TARGET_ERROR : `Отправьте ${command} в ответ на карточку или укажите ${command} Имя ДР.` });
+        if (format === 'html') return local.relayHtml0(resolved);
+        return runExportAction('gedcom', message, resolved, 0, ctx, journal);
+    }
     const addressed = focus?.addressedEvents && addressedExport(text);
     if (addressed) {
         const { bot, target, radius, format } = addressed;
@@ -558,7 +578,7 @@ export async function handleMessage(message, ctx, journal) {
         const canDelete = await canDeleteChatTree(message.chat, message.from?.id, journal);
         const settings = await getSettings(chatId);
         await api.sendMessage({
-            chat_id: chatId, text: helpText(settings, Boolean(local), Boolean(local?.buildXlsx)),
+            chat_id: chatId, text: helpText(settings, Boolean(local), Boolean(local?.buildXlsx), local?.platform === 'tg'),
             ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
             reply_markup: startMarkup(message.chat, canDelete, chatId, settings),
         });
@@ -658,6 +678,11 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         if (resolved) {
             await gedcomStage?.('focus.persons');
             const skey = resolved.n + ' ' + resolved.d;
+            if (format === 'gedcom' && radius === 0 && local?.platform === 'tg') {
+                const key = resolved.d == null ? resolved.n : skey;
+                return await sendGedcom(chatId, { familyXref: resolved.fx }, focusHead(key, 0, resolved.dd, resolved.dabt).slice(2),
+                    message, key, resolved.fx ?? resolved.xref, local, journal, fileExport, 0);
+            }
             if (fileExport?.startViewer && ['html', 'epub', 'pdf'].includes(format) && resolved.d != null) {
                 return await fileExport.startViewer(format, { heroKey: skey, heroXref: resolved.fx ?? resolved.xref, radius,
                     family: Boolean(resolved.fx), dd: resolved.dd, dabt: resolved.dabt });
