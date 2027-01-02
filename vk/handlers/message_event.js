@@ -159,7 +159,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         if (typeof globalFormat !== 'string' || !Object.hasOwn(vkExportLabel, globalFormat))
             return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
         await answer(exportToast(globalFormat));
-        return runVkExport(peerId, globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id) });
+        return runVkExport(peerId, globalFormat === 'csv' ? 'xlsx' : globalFormat, { cmid, keyboard: await peerKeyboard(peerId, o.user_id) });
     }
     if (['menu:calendar', 'menu:exports', 'menu:main'].includes(action)) {
         if (!personalCalendar) return answer('Календарь доступен только в личном чате');
@@ -170,7 +170,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
         const keyboard = calendar ? relKeyboard(peerId) : await peerKeyboard(peerId, o.user_id);
         if (action !== 'menu:exports') return editKeyboard(vkApi, peerId, cmid, keyboard);
         const current = await deps.cmidText(peerId, cmid);
-        const help = current?.startsWith('Отправьте событие') ? current : helpText(getSettings(peerId));
+        const help = current?.startsWith('Отправьте событие') ? current : helpText(getSettings(peerId), true, true);
         return editOrigin(o, help, keyboard);
     }
     const focusFormat = action === 'foc:export' ? p.f : typeof action === 'string' && action.startsWith('foc:') ? legacyExports.get(action.slice(4)) : null;
@@ -199,7 +199,7 @@ module.exports = async (o, { deps, peerId, ownerId, groupId, apply }) => {
                 return answerEvent(o.event_id || o.id, o.user_id, peerId, 'неизвестная кнопка');
             await answer(exportToast(focusFormat));
             const keyboard = await makeKeyboard(radius, depth);
-            return runVkExport(peerId, focusFormat, { hero: rec, radius, cmid, keyboard });
+            return runVkExport(peerId, focusFormat === 'csv' ? 'xlsx' : focusFormat, { hero: rec, radius, cmid, keyboard });
         }
         const job = cancelDnaExport(peerId, cmid);
         await answer(['det', 'mon'].includes(action) ? detailToast(detail) : `${radius}: ${focusLabel(radius)}`);

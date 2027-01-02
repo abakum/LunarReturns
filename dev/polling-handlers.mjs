@@ -390,6 +390,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 throw new Error('Document edit not confirmed');
             } catch (err) {
                 signal.throwIfAborted();
+                if (platform === 'tg' && file.filename.endsWith('.xlsx') && err.code !== 429) throw err;
                 if (err.code >= 400 && err.code < 500 && ![408, 429].includes(err.code)
                     && !/message is not modified/i.test(err.description ?? err.message)) {
                     if (onSource && uncertain) throw new Error('Document edit not confirmed', { cause: err });
@@ -1053,19 +1054,25 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
                 branch ? (keys?.xref ? { xref: keys.xref } : keys) : undefined); }
             finally { lease.release(); }
         };
-        const buildCsv = async (chat, key, head, settings, fileSignal, progress, radius) => {
+        const buildSpreadsheet = format => async (chat, key, head, settings, fileSignal, progress, radius) => {
             const signal = fileSignal || exportWork?.signal || state.pollSignal || new AbortController().signal;
             const heroKey = typeof key === 'string' ? key : key?.heroKey ?? null, heroXref = key?.xref ?? key?.familyXref;
             const lease = await openExport(chat, settings, { head: key ? head : 'Древо чата', heroKey, heroXref, radius, publicExport: true }, signal,
                 progress ?? (() => exportWork?.progress.show()));
             try {
-                const csv = await lease.step('csv', key?.familyXref ? { familyXref: key.familyXref } : heroXref ? { xref: heroXref } : heroKey || undefined);
-                if (!csv) return null;
+                const result = await lease.step(format, key?.familyXref ? { familyXref: key.familyXref } : heroXref ? { xref: heroXref } : heroKey || undefined);
+                if (!result) return null;
                 const title = key ? await lease.step('public_head') : 'Древо чата';
-                return { content: '\uFEFF' + csv, name: await lease.step('filename_base') + '.ged.csv', type: 'text/csv', title };
+                const base = await lease.step('filename_base');
+                if (format === 'xlsx') {
+                    const { XLSX_TYPE } = await import('../tgcloud/lib/xlsx.cjs');
+                    return { bytes: result, name: base + '.xlsx', type: XLSX_TYPE, title };
+                }
+                return { content: '\uFEFF' + result, name: base + '.ged.csv', type: 'text/csv', title };
             } finally { lease.release(); }
         };
-        const context = cq && state ? { ...local, parseImport, buildFlat, buildCsv,
+        const spreadsheets = { buildCsv: buildSpreadsheet('csv'), ...(state && { buildXlsx: buildSpreadsheet('xlsx') }) };
+        const context = cq && state ? { ...local, parseImport, buildFlat, ...spreadsheets,
             ...(source && { setFocusExportHead: head => { focusHead = head; } }),
             get publishAttachment() { return tgOrigin?.attachment ?? publishAttachment; },
             ...(tgKey && { runSourceExport }),
@@ -1136,7 +1143,7 @@ export function createPollingDispatch({ bot, call, download, state, file, platfo
             stopDna = state.watchWork?.();
         } : undefined, buildExport, openExport: dna ? (chat, settings, input, signal = exportSignal, onProgress = () => dnaProgress?.show()) =>
             openExport(chat, settings, input, signal, onProgress) : undefined }
-            : { ...local, buildExport, parseImport, buildFlat, buildCsv, publishAttachment };
+            : { ...local, buildExport, parseImport, buildFlat, ...spreadsheets, publishAttachment };
         if (local.focusBell) context.focusBell = focusWithProgress;
         let answered = false;
         const acknowledge = (text, params = {}) => {

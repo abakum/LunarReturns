@@ -427,7 +427,8 @@ export async function handleCallback(cq, ctx, journal) {
         const head = focused && ctx?.local ? focusHead(`${rec.n} ${rec.d}`, radius, rec.dd, rec.dabt) : undefined;
         if (focused && ctx?.local?.platform === 'wb') ctx.local.setFocusExportHead?.(head);
         const { chat, message_id, message_thread_id } = cq.message;
-        const run = () => runExportAction(format, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
+        const outputFormat = format === 'csv' && ctx?.local?.buildXlsx ? 'xlsx' : format;
+        const run = () => runExportAction(outputFormat, { chat, message_id, message_thread_id, ownerId: cq.from?.id,
             publishAttachment: ctx?.local?.publishAttachment }, rec, radius, ctx, journal);
         if (ctx?.local?.runSourceExport && (focused ? card && message_id > 0 : menuOrigin(cq.message)))
             return ctx.local.runSourceExport(format, run, head);

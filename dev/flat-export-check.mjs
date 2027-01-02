@@ -47,7 +47,7 @@ for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], 
     const edits = calls.filter(c => c.method === 'messages.edit' && c.params.attachment);
     const button = edits.filter(c => c.params.conversation_message_id);
     const links = edits.filter(c => c.params.message_id);
-    assert.equal(button.length, name === 'retry' ? 3 : name === 'csv-fail' ? 1 : 2, log);
+    assert.equal(button.length, name === 'retry' ? 3 : 2, log);
     assert.equal(links.length, name === 'csv-fail' ? 1 : 2, log);
     assert.ok(edits.every(c => c.params.attachment.split(',').length === 1));
     assert.ok(edits.every(c => c.params.message === 'Древо чата'));
@@ -56,14 +56,14 @@ for (const [name, extra] of [['normal', {}], ['retry', { LR_EDIT_FAIL1: '1' }], 
     if (name === 'retry') assert.deepEqual(button[0].params, button[1].params);
     if (name === 'csv-fail') assert.match(log, /Не удалось выгрузить CSV/);
     const uploads = calls.filter(c => c.method === 'upload');
-    assert.deepEqual(uploads.map(c => /\.(gedcom|csv)"/.exec(c.body)?.[1]), ['gedcom', 'csv', 'gedcom', 'csv']);
+    assert.deepEqual(uploads.map(c => /\.(gedcom|xlsx|csv)"/.exec(c.body)?.[1]), ['gedcom', 'xlsx', 'gedcom', 'csv']);
     assert.ok(uploads.every(c => !c.body.includes('.ged.csv"')));
     for (const ext of ['txt', 'csv']) {
         const bodies = uploads.filter(c => c.body.includes(ext === 'txt' ? '.gedcom"' : '.csv"'));
-        assert.equal(bodies.length, 2);
+        assert.equal(bodies.length, ext === 'txt' ? 2 : 1);
         const expected = ext === 'txt' ? '\uFEFF' + NOT_FOR_GRAFT : '\uFEFF';
         assert.ok(bodies.every(c => contentsOf(c.body).startsWith(expected)));
-        assert.equal(contentsOf(bodies[0].body), contentsOf(bodies[1].body));
+        if (ext === 'txt') assert.equal(contentsOf(bodies[0].body), contentsOf(bodies[1].body));
     }
     console.log('VK ' + name + ': buttons + /links and /csv OK');
 }
@@ -79,11 +79,13 @@ for (const platform of ['vk', 'tg']) {
 }
 const txtFail = run('vk', 'txt-fail', vkCommands, { LR_TXT_FAIL: '1' });
 assert.equal(txtFail.calls.filter(c => c.method === 'messages.edit' && c.params.message.startsWith('💥')).length, 2);
-assert.equal(txtFail.calls.filter(c => c.method === 'upload' && c.body.includes('.csv"')).length, 2);
+assert.deepEqual(txtFail.calls.filter(c => c.method === 'upload' && /\.(?:csv|xlsx)"/.test(c.body))
+    .map(c => /\.(csv|xlsx)"/.exec(c.body)[1]), ['xlsx', 'csv']);
 assert.match(txtFail.log, /Не удалось выложить роспись/);
 const tg = run('tg', 'tg-export', tgCommands);
 assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia):/g) || []).length, 4, tg.log);
-assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.csv/g) || []).length, 2, tg.log);
+assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.csv/g) || []).length, 1, tg.log);
+assert.equal((tg.log.match(/(?:sendDocument|editMessageMedia): Древо чата\.xlsx/g) || []).length, 1, tg.log);
 assert.match(tg.log, /\[4\.3\] 🔗/);
 const vkCalls = fs.readFileSync(path.join(tmp, 'normal.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
 for (const ext of ['txt', 'csv']) {

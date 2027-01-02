@@ -919,7 +919,7 @@ test('human slash and start use shared help; resumes the saved bot cursor', asyn
     const sent = requests.filter(([method]) => method === 'sendMessage').map(([, params]) => params);
     assert.match(sent[0].text, /Отправьте событие/);
     assert.match(sent[0].text, /^Блок «Сейчас» приходит ежедневно/m);
-    assert.match(sent[0].text, /🧬 — GEDCOM, 🔗 — роспись, 🧾 — таблица CSV/);
+    assert.match(sent[0].text, /🧬 — GEDCOM, 🔗 — роспись, 🧾 — таблица XLSX/);
     assert.equal(sent[0].message_thread_id, 9);
     assert.equal(sent[1].text, sent[0].text);
     assert.deepEqual(await s.cursor(), { botId: 22, offset: 8 });
@@ -1473,7 +1473,7 @@ for (const format of ['ged', 'gedcom']) test(`WB cancels a ${format} write from 
 });
 
 for (const [format, extension, icon, name] of [['gedcom', 'ged', '🧬', 'древа'],
-    ['links', 'gedcom', '🔗', 'родословной росписи'], ['csv', 'csv', '🧾', 'таблицы родословной росписи']])
+    ['links', 'gedcom', '🔗', 'родословной росписи'], ['csv', 'xlsx', '🧾', 'таблицы родословной росписи']])
 test(`WB cancels a ${format} button export from the next poll`, { timeout: 15000 }, async t => {
     const s = await setup(t);
     const publishing = Promise.withResolvers();

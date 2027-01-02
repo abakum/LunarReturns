@@ -12,6 +12,16 @@ import vkTap from '../vk/handlers/message_event.js';
 const platforms = { vk: ['dev/vk-repl.mjs', '--long-poll'],
     tg: ['dev/repl.mjs', '--local', '--private'], wb: ['dev/repl.mjs', '--wb', '--private'] };
 const wbReplacement = '🧬 Идёт замена древа ⏳';
+function worksheet(row) {
+    let bytes = Buffer.from(row.base64, 'base64');
+    if (row.method === 'upload') {
+        const start = bytes.indexOf(Buffer.from([80, 75, 3, 4]));
+        const end = bytes.lastIndexOf(Buffer.from([80, 75, 5, 6]));
+        assert.ok(start >= 0 && end > start);
+        bytes = bytes.subarray(start, end + 22);
+    }
+    return Buffer.from(unzipSync(bytes)['xl/worksheets/sheet1.xml']).toString();
+}
 
 async function run(t, platform, input, options = {}, group, seed) {
     const dir = await mkdtemp(join(tmpdir(), 'lr-command-interface-'));
@@ -583,14 +593,15 @@ for (const platform of Object.keys(platforms)) {
         finally { db.close(); }
     });
 
-    test(`${platform}: slash menu links and CSV buttons follow the GEDCOM panel flow`, async t => {
+    test(`${platform}: slash menu links and spreadsheet buttons follow the GEDCOM panel flow`, async t => {
         const { trace, sent } = await run(t, platform, '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n');
-        const docs = trace.filter(row => row.base64 && /\.(?:ged|gedcom|ged\.txt|csv)(?:"|$)/.test(row.file ?? row.body ?? ''));
+        const docs = trace.filter(row => row.base64 && /\.(?:ged|gedcom|ged\.txt|csv|xlsx)(?:"|$)/.test(row.file ?? row.body ?? ''));
         assert.equal(docs.length, 3);
-        for (const [file, suffix] of docs.map((doc, i) => [doc, ['.ged', '.gedcom', '.csv'][i]])) {
+        for (const [file, suffix] of docs.map((doc, i) => [doc, ['.ged', '.gedcom', '.xlsx'][i]])) {
             assert.doesNotMatch(file.file ?? file.body ?? '', /\.ged\.csv(?:"|$)/);
             assert.ok((file.file ?? file.body).includes('Древо чата' + suffix));
-            assert.match(Buffer.from(file.base64, 'base64').toString('utf8'), /Анна[\s\S]*Борис/);
+            assert.match(suffix === '.xlsx' ? worksheet(file) : Buffer.from(file.base64, 'base64').toString('utf8'), /Анна[\s\S]*Борис/);
+            if (suffix === '.xlsx') assert.match(worksheet(file), /<autoFilter ref="A1:[A-Z]+\d+"\/>/);
         }
         const menu = sent('Отправьте событие');
         if (platform === 'vk') {
@@ -629,7 +640,7 @@ for (const platform of Object.keys(platforms)) {
             '-Анна 1970-01-07\\n--Борис 2000-01-07\n/\n/4 2\n/4 3\n/4 4\n/4 5\n/4 6\n/4 7\n/4 8\n');
         const panel = sent('Отправьте событие');
         const files = trace.filter(row => row.method === 'editMessageMedia');
-        assert.deepEqual(files.map(row => row.file), ['.ged', '.gedcom', '.csv', '.html', '.epub', '.pdf']
+        assert.deepEqual(files.map(row => row.file), ['.ged', '.gedcom', '.xlsx', '.html', '.epub', '.pdf']
             .map(ext => 'Древо чата' + ext));
         assert.ok(files.every(row => row.params.message_id === panel.message_id));
         assert.match(Buffer.from(files[3].base64, 'base64').toString(), /Анна/);
@@ -646,6 +657,43 @@ for (const platform of Object.keys(platforms)) {
         assert.ok(!trace.slice(trace.indexOf(files.at(-1)) + 1).some(row => ['sendMessage', 'deleteMessage', 'editMessageMedia'].includes(row.method)));
     });
 
+    test(`${platform}: /xlsx and /csv retain whole-chat and reply scopes and privacy`, async t => {
+        const person = platform === 'vk' ? 7 : 6;
+        const { trace } = await run(t, platform,
+            '-Анна 1950-01-07 ^скрыто\\n--Борис 1970-01-07\nВера 2000-01-07\n/Анна\n/xlsx\n/csv\n'
+            + `>${person} /xlsx\n>${person} /csv\n/hide1\n>${person} /xlsx\n`);
+        const filename = row => row.file ?? /filename="([^"]+)"/.exec(row.body ?? '')?.[1];
+        const files = trace.filter(row => row.base64 && /\.(xlsx|csv)$/.test(filename(row)));
+        assert.deepEqual(files.map(filename), ['Древо чата.xlsx', 'Древо чата.csv', '1 Анна 1950-01-07.xlsx',
+            '1 Анна 1950-01-07.csv', '1 Анна 1950-.xlsx']);
+        assert.match(worksheet(files[0]), /Вера/);
+        assert.match(worksheet(files[2]), /Анна[\s\S]*скрыто[\s\S]*Борис/);
+        assert.doesNotMatch(worksheet(files[2]), /Вера/);
+        for (const i of [0, 2]) {
+            let csv = Buffer.from(files[i + 1].base64, 'base64').toString();
+            if (platform === 'vk') csv = csv.slice(csv.indexOf('\r\n\r\n') + 4, csv.lastIndexOf('\r\n--'));
+            const expected = csv.replace(/^\uFEFF/, '').split('\n').map(line => line.split('\t'));
+            const sheet = worksheet(files[i]);
+            const rows = [...sheet.matchAll(/<row r="\d+">(.*?)<\/row>/gs)];
+            const [, header] = rows.shift();
+            assert.match(header, /r="A1" t="inlineStr"[^>]*><is><t xml:space="preserve">00001<\/t>/);
+            assert.match(header, /r="B1" t="inlineStr"[^>]*><is><t xml:space="preserve">00000<\/t>/);
+            assert.match(header, /r="I1"[^>]*><is><t xml:space="preserve">ID семьи<\/t>/);
+            assert.ok(sheet.includes(`<autoFilter ref="A1:I${expected.length + 1}"/>`));
+            assert.equal(rows.length, expected.length);
+            for (const [j, [, row]] of rows.entries()) {
+                const actual = Array(expected[j].length).fill('');
+                for (const [, col, value] of row.matchAll(/<c r="([A-Z]+)\d+" t="inlineStr"><is><t xml:space="preserve">(.*?)<\/t><\/is><\/c>/gs)) {
+                    const index = [...col].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+                    actual[index] = value;
+                }
+                assert.deepEqual(actual, expected[j]);
+            }
+        }
+        assert.match(worksheet(files[4]), />1950</);
+        assert.doesNotMatch(worksheet(files[4]), /1950-01-07|скрыто|Вера/);
+    });
+
     if (platform === 'tg') test('tg: slash by reply keeps every focused export on its card', async t => {
         const { trace } = await run(t, platform,
             '-Анна 1950-01-07 2020-04-15\\n--Борис 1970-01-07\\n---Вера 2000-01-07\nПосторонний 1960-01-07\n/Анна\n>6 /\n'
@@ -655,8 +703,8 @@ for (const platform of Object.keys(platforms)) {
         const taps = trace.slice(opened + 1);
         assert.ok(!taps.some(row => ['sendMessage', 'sendDocument', 'deleteMessage'].includes(row.method)));
         const files = taps.filter(row => row.method === 'editMessageMedia');
-        const extensions = files.map(row => /\.(?:csv|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
-        assert.deepEqual(extensions, ['.ged', '.csv', '.html', '.epub', '.pdf', '.ged']);
+        const extensions = files.map(row => /\.(?:xlsx|ged|html|epub|pdf)$/.exec(row.file)?.[0]);
+        assert.deepEqual(extensions, ['.ged', '.xlsx', '.html', '.epub', '.pdf', '.ged']);
         assert.deepEqual(files.map(row => row.file), extensions.map((ext, i) => `${i === 5 ? 2 : 1} Анна 1950-01-07${ext}`));
         assert.match(files[0].caption, /2020-04-15/);
         const edits = taps.filter(row => row.method.startsWith('editMessage'));
@@ -670,8 +718,8 @@ for (const platform of Object.keys(platforms)) {
         const text = i => Buffer.from(files[i].base64, 'base64').toString();
         assert.match(text(0), /1 NAME Борис/);
         assert.doesNotMatch(text(0), /1 NAME (?:Вера|Посторонний)/);
-        assert.match(text(1), /Анна[\s\S]*Борис[\s\S]*Вера/);
-        assert.doesNotMatch(text(1), /Посторонний/);
+        assert.match(worksheet(files[1]), /Анна[\s\S]*Борис[\s\S]*Вера/);
+        assert.doesNotMatch(worksheet(files[1]), /Посторонний/);
         assert.match(text(5), /1 NAME Вера/);
         assert.doesNotMatch(text(5), /1 NAME Посторонний/);
         const captions = edits.filter(row => row.method === 'editMessageCaption').map(row => row.params.caption);

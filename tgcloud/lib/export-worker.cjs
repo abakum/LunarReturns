@@ -5,7 +5,7 @@ const { focusListKeys, focusListText, focusListMessage, focusSearch, prepareRepl
 const { checkEpubLimit } = require('./epub.cjs');
 const { createFlatAnnotationScope, datelessFocusList, datelessSearchLine, flatSearch, personSearchLines } = require('./flat.cjs');
 const { findPersonSearch } = require('./text.cjs');
-const { packToCsv } = require('./parse.cjs');
+const { packToCsv, packTableRows } = require('./parse.cjs');
 
 let job;
 parentPort.on('message', async ({ op, input }) => {
@@ -54,6 +54,14 @@ parentPort.on('message', async ({ op, input }) => {
         case 'export_flat': result = data.exportFlatText(job.fullPack ? null : job.keys); break;
         case 'branch': result = data.branchFlatText(input); break;
         case 'csv': result = packToCsv(input ? data.exportBranchText(input) : data.exportFlatText()); break;
+        case 'xlsx': {
+            const { tableXlsx } = require('./xlsx.cjs');
+            const pack = input ? data.exportBranchText(input) : data.exportFlatText();
+            progress?.('xlsx_table', 1, 1);
+            const lines = pack.replace(/^\uFEFF/, '').split(/\r?\n/);
+            result = tableXlsx(packTableRows(() => lines, undefined, { header: true }), progress);
+            break;
+        }
         case 'focus_keys': {
             const sex = new Map(data.personsOf().map(r => [r.n + ' ' + r.d, r.sex ?? null]));
             result = job.keys = focusListKeys(data.pairsOf(), data.spousesOf(), heroKey, radius, k => sex.get(k) ?? null);

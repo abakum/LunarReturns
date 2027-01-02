@@ -8,6 +8,8 @@ import test from 'node:test';
 import { pollingRuntimeScenario } from './runtime-scenario.mjs';
 import cards from '../tgcloud/lib/card-buttons.cjs';
 import { unzipSync, strFromU8 } from 'fflate';
+import { packTableRows, packToCsv } from '../tgcloud/lib/parse.cjs';
+import { tableXlsx } from '../tgcloud/lib/xlsx.cjs';
 
 test('installed Telegram handlers persist chat data and cursor in SQLite', { timeout: 15000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'lr-tg-local-'));
@@ -356,6 +358,51 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     assert.match(await calls.at(-1)[1].file.text(), /0 HEAD/);
     assert.deepEqual(JSON.parse(calls.at(-1)[1].reply_markup), markup);
 
+    for (const failure of ['refused', 'unconfirmed', 'cancelled']) {
+        const button = originTap('csv', { ...source, message_id: source.message_id + 200 });
+        const panel = button.callback_query.message;
+        const start = replies.length;
+        const uploading = Promise.withResolvers();
+        const close = failure === 'cancelled' ? originTap('close', panel) : undefined;
+        await run({ updates: [button], ...(close && { async next(offset) {
+            if (offset !== close.update_id) return;
+            await uploading.promise;
+            return [close];
+        } }), async onReply(method, args, signal) {
+            if (method !== 'editMessageMedia') return;
+            assert.equal(args.file.name, 'Древо чата.xlsx');
+            assert.equal(args.file.type, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            if (failure === 'refused') return sendFailure("message can't be edited");
+            if (close) {
+                uploading.resolve();
+                if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            }
+            return ok({});
+        } });
+        const events = sourceCalls(start, button, ...[close].filter(Boolean));
+        assert.equal(events.filter(([method]) => method === 'editMessageMedia').length, 1);
+        const separate = events.filter(([method]) => method === 'sendDocument');
+        assert.equal(separate.length, Number(failure === 'refused'));
+        if (separate.length) {
+            assert.equal(separate[0][1].document.name, 'Древо чата.xlsx');
+            assert.equal(JSON.parse(separate[0][1].reply_parameters).message_id, panel.message_id);
+            assert.equal(Number(separate[0][1].message_thread_id), 42);
+        }
+    }
+
+    const oversized = new DatabaseSync(file);
+    try { oversized.prepare("UPDATE indi SET note=? WHERE chat=44 AND xref='P1'").run('я'.repeat(32768)); }
+    finally { oversized.close(); }
+    const xlsxLimit = originTap('csv');
+    const limitStart = replies.length;
+    await run({ updates: [xlsxLimit] });
+    const limitEvents = sourceCalls(limitStart, xlsxLimit);
+    assert.match(limitEvents.at(-1)[1].text, /XLSX: лимит длины ячейки/);
+    assert.ok(!limitEvents.some(([method]) => ['editMessageMedia', 'sendDocument'].includes(method)));
+    const restoreNote = new DatabaseSync(file);
+    try { restoreNote.exec("UPDATE indi SET note=NULL WHERE chat=44 AND xref='P1'"); }
+    finally { restoreNote.close(); }
+
     for (const quote of [true, false]) {
         start = replies.length;
         const bell = originTap(quote ? 'export:bell' : 'bell', media(quote));
@@ -632,10 +679,13 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     await run({ updates: [ref, namedReply(20001, ref.message, 'branch.ged')], document: ged });
     assert.ok(replies.slice(checkStart).some(([method, args]) => method === 'sendMessage' && /Файл branch\.ged\. Заменить/.test(args.text)));
     const graftStart = replies.length;
-    await run({ updates: [namedReply(20002, ref.message)], document: '-Якорь 1971-04-03\n--Ребёнок 2020-01-01' });
+    await run({ updates: [namedReply(20002, ref.message)], document: '-Якорь 1971-04-03\n--Ребёнок 2020-01-01 ^Примечание\tпрививки' });
     assert.ok(replies.slice(graftStart).some(([method, args]) => method === 'sendMessage' && /ветвь (?:обновлена|срезана)/.test(args.text)),
         JSON.stringify(replies.slice(graftStart)));
     assert.ok(!replies.slice(graftStart).some(([, args]) => args.reply_markup?.inline_keyboard.flat().some(button => button.callback_data?.startsWith('doc:yes:'))));
+    const graftDb = new DatabaseSync(file, { readOnly: true });
+    try { assert.equal(graftDb.prepare("SELECT note FROM indi WHERE chat=11 AND name='Ребёнок'").get().note, 'Примечание прививки'); }
+    finally { graftDb.close(); }
 
     const rejected = replies.length, reads = fileReads;
     await run({ updates: [drop(20003, 'branch.ged.txt'), drop(20004, 'branch ged.txt'), namedReply(20005, ref.message, 'branch_ged.txt')],
@@ -644,6 +694,24 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
     assert.equal(replies.length, rejected);
 
     t.mock.timers.reset(); // The stand runs in a worker with a real clock.
+    for (const [id, name, payload, person] of [
+        [20010, 'tabs.ged', ged.replace('0 TRLR', '1 NOTE GED\tTAB \\t\n0 TRLR'), 'Импорт'],
+        [20013, 'tabs.gedcom', '-Корень 1971-04-03 ^Текст\tTAB \\t\n--Ребёнок 2020-01-01\n#' + 'x'.repeat(8200), 'Корень'],
+    ]) {
+        const from = replies.length;
+        await run({ updates: [drop(id, name)], document: payload });
+        const panel = replies.findIndex(([method, args], i) => i >= from && method === 'sendMessage' && /Заменить/.test(args.text));
+        assert.ok(panel >= from);
+        await run({ updates: [tap(id + 1, `doc:yes:${id}`, 101 + panel), message(id + 2, 11, '/csv')], document: payload });
+        const db = new DatabaseSync(file, { readOnly: true });
+        let note;
+        try { note = db.prepare('SELECT note FROM indi WHERE chat=11 AND name=?').get(person).note; }
+        finally { db.close(); }
+        assert.match(note, / TAB \\t/);
+        assert.ok(!note.includes('\t'));
+        const csv = replies.slice(from).findLast(([method, args]) => method === 'editMessageMedia' && args.file.name.endsWith('.csv'));
+        assert.match(await csv[1].file.text(), /\t(?:GED|Текст) TAB \\t/);
+    }
     const standChat = 135;
     await run({ updates: [message(21000, standChat, '-Анна 1950-01-07\n--Борис 1970-01-07\n---Вера 2000-01-07')] });
     for (const [i, cmd, expected, fail] of [
@@ -729,6 +797,35 @@ test('installed Telegram handlers persist chat data and cursor in SQLite', { tim
             for (const table of ['lr_chtml_job', 'lr_chtml_block']) assert.equal(db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
         } finally { db.close(); }
     }
+});
+
+test('XLSX encodes the existing table as text cells without treating data as delimiters or formulas', () => {
+    const lines = ['-Анна 1736-03-04~ ^ =<>&\t🙂 _x0041_ \r \u0001 ', '+1760-03-04 ~F1',
+        'Борис 1950-', '---Вера 2000-01-01'];
+    const rows = [...packTableRows(() => lines)];
+    assert.equal(packToCsv(lines.join('\n')), rows.map(r => r.join('\t')).join('\n'));
+    const files = unzipSync(tableXlsx([...packTableRows(() => lines, undefined, { header: true }), ['1950-', '  первая\nвторая  ']]));
+    assert.deepEqual(Object.keys(files), ['[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/worksheets/sheet1.xml']);
+    assert.match(strFromU8(files['xl/_rels/workbook.xml.rels']), /Target="worksheets\/sheet1.xml"/);
+    const sheet = strFromU8(files['xl/worksheets/sheet1.xml']);
+    const [, header] = /<row r="1">(.*?)<\/row>/.exec(sheet);
+    assert.deepEqual([...header.matchAll(/<t xml:space="preserve">(.*?)<\/t>/g)].map(([, value]) => value), [
+        '00002', '00001', '00000', 'Имя', 'Дата рождения / свадьбы', 'Место рождения / свадьбы',
+        'Дата смерти / развода', 'Место смерти / развода', 'Примечание', 'ID семьи',
+    ]);
+    assert.match(sheet, /<c r="I2" t="inlineStr"><is><t xml:space="preserve"> =&lt;&gt;&amp;\t🙂 _x005F_x0041_ _x000D_ _x0001_ <\/t>/);
+    assert.match(sheet, /<\/sheetData><autoFilter ref="A1:J6"\/>/);
+    assert.ok(strFromU8(files['xl/workbook.xml']).includes(`name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'Древо'!$A$1:$J$6`));
+    assert.match(sheet, />1736-03-04~<\/t>/);
+    assert.match(sheet, />1950-<\/t>/);
+    assert.ok(sheet.includes('>  первая\nвторая  </t>'));
+    assert.match(sheet, />~F1<\/t>/);
+    assert.doesNotMatch(sheet, /<f[ >]/);
+    assert.equal(tableXlsx(packTableRows(() => ['# нет данных'], undefined, { header: true })), null);
+    const wide = unzipSync(tableXlsx(packTableRows(() => ['-'.repeat(27) + 'Анна 1950'], undefined, { header: true })));
+    assert.match(strFromU8(wide['xl/worksheets/sheet1.xml']), /<autoFilter ref="A1:AH2"\/>/);
+    assert.throws(() => tableXlsx([['a'.repeat(32768)]]), /лимит длины ячейки/);
+    assert.throws(() => tableXlsx([Array(16385).fill('')]), /лимит столбцов/);
 });
 
 test('local attachment render resumes inside the saved GEDCOM and HTML byte streams', async () => {

@@ -2621,20 +2621,26 @@ export async function sendLong(chatId, text, replyMarkup, name, replyTo = 0, htm
     }
 }
 
-export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, csv, radius = 1) {
-    const format = csv ? 'ged.csv' : 'ged.txt';
+export function sendFlatDocument(chatId, key, head, message, local, journal, fileExport, output, radius = 1) {
+    const format = output === 'xlsx' ? 'xlsx' : output === 'csv' ? 'ged.csv' : 'ged.txt';
     const file = fileExport?.file ?? ((...args) => new InputFile(...args));
-    const makeFile = ({ content, name, type }) => file(new TextEncoder().encode(content), local || fileExport ? name : flatExportFilename(name), { type });
+    const makeFile = ({ bytes, content, name, type }) => file(bytes ?? new TextEncoder().encode(content), local || fileExport ? name : flatExportFilename(name), { type });
     const prefix = head ? head + '\n' : '';
     const empty = key === null ? 'связей пока нет' : prefix + 'ветвь пуста';
     return sendWorkDocument(chatId, message, format, async (signal, progress) => {
         if (key === null && fileExport?.buildFlatDocument) return fileExport.buildFlatDocument(format, empty);
         const heroKey = key?.heroKey ?? (typeof key === 'string' ? key : null);
         const heroXref = key?.xref ?? key?.familyXref;
-        if (csv) {
+        if (output === 'xlsx' || output === 'csv') {
             const settings = await getSettings(chatId);
-            if (!fileExport && local?.buildCsv) {
-                const artifact = await local.buildCsv(chatId, key, head, settings, signal, progress, radius);
+            const build = output === 'xlsx' ? local?.buildXlsx : local?.buildCsv;
+            if (!fileExport && build) {
+                let artifact;
+                try { artifact = await build(chatId, key, head, settings, signal, progress, radius); }
+                catch (error) {
+                    if (output !== 'xlsx' || !error.message?.startsWith('XLSX: лимит ')) throw error;
+                    return [null, null, prefix + error.message];
+                }
                 return artifact ? [key === null ? undefined : artifact.title, makeFile(artifact)] : [null, null, empty];
             }
             const source = await fileExport?.readFlat(key !== null);

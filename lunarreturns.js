@@ -1197,7 +1197,7 @@ function prepareChart(peerId, keys, title, heroKey, range, diagnose = false, fyn
 async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId, cmid, keyboard, bellView, current } = {}) {
     const heroKey = hero?.d == null ? null : pkey(hero);
     const heroXref = hero?.fx ?? hero?.xref;
-    const flat = format === 'links' || format === 'csv';
+    const flat = format === 'links' || format === 'csv' || format === 'xlsx';
     const links = format === 'links', bell = format === 'bell';
     const head = heroKey ? focusHead(heroKey, flat && !cmid ? 1 : radius, hero.dd, hero.dabt) : hero?.n ?? 'Древо чата';
     const branch = flat && hero ? (hero.fx ? { familyXref: hero.fx } : { xref: heroXref }) : undefined;
@@ -1257,6 +1257,9 @@ async function runVkExport(peerId, format, { hero, radius = 1, msgId, convMsgId,
                     if (format === 'csv') {
                         if (content) file = [base + '.ged.csv', '\uFEFF' + content];
                         else text = empty;
+                    } else if (format === 'xlsx') {
+                        if (content) file = [base + '.xlsx', content];
+                        else text = empty;
                     } else if (format === 'html' || format === 'epub') file = content;
                     else file = [base + (format === 'pdf' ? '.pdf' : '.ged'), content];
                 }
@@ -1313,7 +1316,7 @@ async function vkUploadDoc(peerId, title, content, signal, onRetry, backup = fal
     const file = await retry('upload', async () => {
         const up = await vkApi("docs.getMessagesUploadServer", { peer_id: peerId, group_id: groupId || undefined, type: "doc" }, signal);
         const fd = new FormData();
-        fd.append("file", new Blob([content]), title);
+        fd.append("file", new Blob([content], title.endsWith('.xlsx') ? { type: reqLib('xlsx').XLSX_TYPE } : undefined), title);
         const timeout = AbortSignal.timeout(timeoutMs);
         const res = await fetch(up.upload_url, { method: "POST", body: fd, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
         const text = await res.text();
@@ -1899,7 +1902,7 @@ async function deleteByCmid(peerId, cmid, wipeGroup = true) {
         try {
             const result = await vkApi("messages.edit", {
                 peer_id: peerId, conversation_message_id: cmid,
-                message: helpText(getSettings(peerId)), keyboard: JSON.stringify({ inline: true, buttons: [] })
+                message: helpText(getSettings(peerId), true, true), keyboard: JSON.stringify({ inline: true, buttons: [] })
             });
             wiped = result === 1 || result === true;
             if (wiped) console.log("message edit: затёрто", cmid);
@@ -2105,7 +2108,7 @@ const groupApproval = createGroupApproval({
             const group = approvalStore().get(id);
             if (group?.status !== 'approved' || group.messageId !== event.messageId) return;
             try {
-                const sent = await messagesSend(id, helpText(getSettings(id)), undefined, undefined, bellKeyboard(), undefined, true);
+                const sent = await messagesSend(id, helpText(getSettings(id), true, true), undefined, undefined, bellKeyboard(), undefined, true);
                 if (Array.isArray(sent) && sent.some(item => item.peer_id === id && !item.error
                     && Number.isSafeInteger(item.conversation_message_id) && item.conversation_message_id > 0)) return true;
                 vkProfileWarning('messages.send', id, 'welcome not confirmed');

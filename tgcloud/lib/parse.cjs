@@ -1093,6 +1093,10 @@ function packToCsv(pack) {
 }
 
 function* packCsvRecords(lines, check = () => {}) {
+    for (const cells of packTableRows(lines, check)) yield cells.join('\t');
+}
+
+function* packTableRows(lines, check = () => {}, { header = false } = {}) {
     const DATE = /(?:\d{4}(?:-\d{2}(?:-\d{2})?)?[?=<~>]?|\*(?=\s|$))/;
     const PAREN = /^\([^)]*\)/;
     // CSV needs the same column width for every row; keep only the depth on the first pass.
@@ -1110,12 +1114,17 @@ function* packCsvRecords(lines, check = () => {}) {
     }
     for (const [mm] of rows(true)) if (mm && mm[1].length > maxDepth) maxDepth = mm[1].length;
     for (const [mm, rest] of rows()) {
+        if (header) {
+            yield Array.from({ length: maxDepth }, (_, i) => String(maxDepth - 1 - i).padStart(5, '0'))
+                .concat('Имя', 'Дата рождения / свадьбы', 'Место рождения / свадьбы',
+                    'Дата смерти / развода', 'Место смерти / развода', 'Примечание', 'ID семьи');
+            header = false;
+        }
         // пустые ячейки до глубины, затем символы префикса по одному
         // («--» → «-\t-») и таб имени — имена в колонке maxDepth+1;
         // строка-половина без маркера — только pad, без таба имени
-        const lead = mm ? mm[1].split("").join("\t") : "";
-        const pad = "\t".repeat(mm ? maxDepth - mm[1].length : maxDepth);
-        const sep = mm ? "\t" : "";
+        const lead = mm ? mm[1].split('') : [];
+        const cells = Array(maxDepth - lead.length).fill('').concat(lead);
         // примечание: первый «^» — граница ячейки, дальше дословно
         const nIdx = rest.indexOf("^");
         let body = rest, note = "";
@@ -1145,15 +1154,16 @@ function* packCsvRecords(lines, check = () => {}) {
                 const pm2 = PAREN.exec(body.slice(i));
                 if (pm2) dp = pm2[0].slice(1, -1);
             }
-            yield pad + lead + sep + name + "\t" + bd + "\t" + bp + "\t" + dd + "\t" + dp + "\t" + note;
+            yield cells.concat(name, bd, bp, dd, dp, note);
         } else {
             const parsed = body.trim() ? weddingRecOf(body) : { rec: {} };
             const r = parsed.rec || {};
             const { approxOut } = require('./text.cjs');
             const wd = r.d ? approxOut(r.d, r.abt) : "", dv = r.dd ? approxOut(r.dd, r.dabt) : r.dabt === DIV_Y_ABT ? '/' : '';
             const wp = r.plac || "", dp = r.plac2 || "";
-            yield pad + lead + sep + "\t" + wd + "\t" + wp + "\t" + dv + "\t" + dp + "\t" + note
-                + (parsed.xref ? "\t~" + parsed.xref : "");
+            cells.push('', wd, wp, dv, dp, note);
+            if (parsed.xref) cells.push('~' + parsed.xref);
+            yield cells;
         }
     }
 }
@@ -1222,4 +1232,4 @@ function trimImport(data) {
 // NOT_FOR_GRAFT экспортируется: роспись метит платформенный chatFlatText
 // (bot.js для ТГ, инлайн ВК), sendGedArtifacts ВК режет перелив по метке;
 // у bot.js своя идентичная копия как точка реэкспорта для ТГ-хендлеров
-module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, FLAT_FILE_SUFFIX, flatExportFilename, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, packCsvRecords, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };
+module.exports = { zoneDiff, eventToMsk, localEvent, NOT_FOR_GRAFT, FLAT_FILE_SUFFIX, flatExportFilename, chatFlatArtifacts, decodeGedcom, eventMapLink, gedNoteLines, gedText, gedFictiveDates, gedStats, packToCsv, packCsvRecords, packTableRows, parseEventNote, parseGedcom, parseTree, parseTreeLine, parseTrigger, trimImport, withGraftMark, hideEventNotes, dateYearAbt };

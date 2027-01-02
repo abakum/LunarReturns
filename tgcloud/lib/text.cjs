@@ -38,8 +38,11 @@ const HELP = "Отправьте событие, покажу лунно-сол�
     + "Замена всего древа из .ged (GEDCOM) или .gedcom (роспись) требует подтверждения (Нет / Да). При «Да» бот сначала выгружает резерв, если древо не пустое. Если резерв не удалось выгрузить, замена отменяется.\n\n"
     + "Формат росписи: https://github.com/abakum/LunarReturns/blob/main/-%2B%3D.md";
 
-function helpText(settings = {}, scheduled = true) {
-    return (scheduled ? HELP : HELP.replace(DAILY_HELP, CLOUD_DAILY_HELP))
+function helpText(settings = {}, scheduled = true, xlsx = false) {
+    const help = scheduled ? HELP : HELP.replace(DAILY_HELP, CLOUD_DAILY_HELP);
+    return (xlsx ? help.replace('🧾 — таблица CSV.', '🧾 — таблица XLSX.')
+        .replace('/csv — та же роспись одним файлом .csv.', '/xlsx — роспись одним файлом .xlsx; /csv — прежняя таблица .csv.')
+        .replace('.epub и .csv оставлять', '.epub, .csv и .xlsx оставлять') : help)
         .replace('(fynny=0)', '(fynny=' + Number(!!settings.fynny) + ')')
         .replace('(trim=0)', '(trim=' + Number(!!settings.trim) + ')')
         .replace('(hide=0)', '(hide=' + Number(!!settings.hide) + ')');
@@ -47,7 +50,7 @@ function helpText(settings = {}, scheduled = true) {
 
 function isHelpText(text) {
     const normalized = text?.replace(/\((fynny|trim|hide)=[01]\)/g, '($1=0)');
-    return normalized === HELP || normalized === helpText({}, false) || normalized === HELP.replace(DAILY_HELP, '');
+    return normalized === HELP || normalized === helpText({}, false) || normalized === helpText({}, true, true) || normalized === HELP.replace(DAILY_HELP, '');
 }
 
 // примерная дата текстом: гранулярность G — урезание («1234», «1234-05»),

@@ -502,7 +502,7 @@ export async function handleMessage(message, ctx, journal) {
     } : undefined;
     const bm = BELL_COMMAND.exec(text);
     const viewerReply = Boolean(fileExport?.startViewer && /^(?:html|epub|pdf)$/i.test(exportCommand?.[1] ?? ''));
-    const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text)?.[1].toLowerCase()
+    const flatCommand = (local?.buildXlsx && /^\/xlsx(?:@\S+)?$/i.test(text) ? 'xlsx' : /^\/(links|csv)(?:@\S+)?$/i.exec(text)?.[1].toLowerCase())
         ?? (text.toLowerCase() === 'связи' ? 'links' : null);
     const scopedCommand = start || text === "/" || exportCommand || bm || flatCommand;
     const searchInput = /^\//.test(text.split(/\r?\n/).find(l => l.trim() && !l.trimStart().startsWith('#')) || "");
@@ -558,7 +558,7 @@ export async function handleMessage(message, ctx, journal) {
         const canDelete = await canDeleteChatTree(message.chat, message.from?.id, journal);
         const settings = await getSettings(chatId);
         await api.sendMessage({
-            chat_id: chatId, text: helpText(settings, Boolean(local)),
+            chat_id: chatId, text: helpText(settings, Boolean(local), Boolean(local?.buildXlsx)),
             ...(message.message_thread_id > 0 ? { message_thread_id: message.message_thread_id } : {}),
             reply_markup: startMarkup(message.chat, canDelete, chatId, settings),
         });
@@ -653,7 +653,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         }
     }
 
-    if (format !== 'links' && format !== 'csv') {
+    if (format !== 'links' && format !== 'csv' && format !== 'xlsx') {
         try {
         if (resolved) {
             await gedcomStage?.('focus.persons');
@@ -729,7 +729,7 @@ export async function runExportAction(format, message, resolved, radius, ctx, jo
         const branch = resolved?.fx && focus?.addressedEvents ? { familyXref: resolved.fx, heroKey: key }
             : resolved?.xref ? { xref: resolved.xref, heroKey: resolved.d ? key : resolved.n } : key;
         await sendFlatDocument(chatId, branch, head,
-            { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format === 'csv', radius);
+            { ...message, publishAttachment: local?.publishAttachment }, local, journal, fileExport, format, radius);
     } catch (error) {
         if (missingWorkMessage(error)) return;
         journal?.error('export.' + format, error);

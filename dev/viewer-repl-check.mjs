@@ -984,7 +984,7 @@ for (const platform of ['tg', 'vk']) {
 
     const formats = run(platform, 'direct-format-buttons', [...setup, '/',
         ...['🧬', '🔗', '🧾', '🌐', '📖', '🖨️'].map(label => buttonOf(chatMenu.log, label))]);
-    assert.deepEqual(filesOf(formats).sort(), ['.ged', flatSuffix, '.csv', htmlExt, '.epub', '.pdf'].sort(), formats.log);
+    assert.deepEqual(filesOf(formats).sort(), ['.ged', flatSuffix, '.xlsx', htmlExt, '.epub', '.pdf'].sort(), formats.log);
     assert.equal(checkPayloads(formats, false), outputs[platform]);
     checkRegisterFile(formats.files.find(f => f.name.endsWith(flatSuffix)));
     const directHtml = readHtml(platform, formats.files.find(f => f.name.endsWith(htmlExt)), chatTitle);

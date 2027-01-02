@@ -20,7 +20,7 @@ const calendarToast = key => {
 };
 
 const exportProgress = format => {
-    const key = { 'ged.txt': 'links', 'ged.csv': 'csv' }[format] ?? format;
+    const key = { 'ged.txt': 'links', 'ged.csv': 'csv', xlsx: 'csv' }[format] ?? format;
     const icon = Object.hasOwn(icons, key) ? icons[key] : null;
     return icon ? icon + '⏳.' : format + '⏳';
 };

@@ -32,7 +32,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
     if (msg.action) { // сервисное: вход/выход участника и т.п.
         console.log("action:", msg.action.type, "peer", peerId, "member", msg.action.member_id ?? "");
         if (msg.action.type === "chat_invite_user" && msg.action.member_id !== -groupId) {
-            await messagesSend(peerId, helpText(getSettings(peerId)), 0, msg.conversation_message_id,
+            await messagesSend(peerId, helpText(getSettings(peerId), true, true), 0, msg.conversation_message_id,
                 bellKeyboard());
         }
         return;
@@ -204,7 +204,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
         }
         const exportCommand = TREE_EXPORT_COMMAND.exec(text.trim());
         const bm = BELL_COMMAND.exec(text.trim());
-        const flatCommand = /^\/(links|csv)(?:@\S+)?$/i.exec(text.trim());
+        const flatCommand = /^\/(links|csv|xlsx)(?:@\S+)?$/i.exec(text.trim());
         const format = exportCommand?.[1].toLowerCase() ?? (bm ? 'bell'
             : flatCommand?.[1].toLowerCase() ?? (text.trim().toLowerCase() === 'связи' ? 'links' : null));
         const scopedCommand = isStart(text, payload) || format;
@@ -226,7 +226,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
                     return;
                 }
             }
-            await messagesSend(peerId, helpText(getSettings(peerId)), msgId, convMsgId, await peerKeyboard(peerId, fromId));
+            await messagesSend(peerId, helpText(getSettings(peerId), true, true), msgId, convMsgId, await peerKeyboard(peerId, fromId));
             return;
         }
         const t = text.trim().toLowerCase();
@@ -251,7 +251,7 @@ module.exports = async (msg, { deps, peerId, source, groupId, ownerId, apply }) 
             return exportAction(format, resolved, requested);
         }
         function exportAction(format, hero, requested) {
-            const radius = hero && format !== 'links' && format !== 'csv'
+            const radius = hero && !['links', 'csv', 'xlsx'].includes(format)
                 ? (format === 'bell' || hero.fx ? requested
                     : normalizeFocusRadius(requested, focusDepth(linkPairs(peerId), focusSpousePairs(peerId), pkey(hero), requested), COMMAND_MAX_RADIUS)) : 1;
             return runVkExport(peerId, format, { hero, radius, msgId, convMsgId });
